@@ -380,15 +380,18 @@ int main() {
     ParameterNode parameter_node(*server_node.value());
 
     // (1) typed topic.
-    // A Client Library waits for the peer before its first volatile write.
+    // A volatile first sample is only a valid transport fixture after both
+    // local endpoint match observations are established (not just the writer).
     for (int attempt = 0; attempt < 500; ++attempt) {
         const auto matched = publisher.value()->matched_subscriber_count();
         assert(matched);
-        if (matched.value() > 0) break;
+        const auto reverse = subscriber.value()->matched_publisher_count();
+        assert(reverse);
+        if (matched.value() > 0 && reverse.value() > 0) break;
         std::this_thread::sleep_for(10ms);
     }
     assert(publisher.value()->matched_subscriber_count().value() > 0);
-    assert(typed_publisher.publish(41));
+    assert(subscriber.value()->matched_publisher_count().value() > 0);
     std::vector<int> received;
     assert(executor.add(*subscriber.value(), [&](const dmw::ReadyWaitable&) {
         int sample = 0;
@@ -397,6 +400,8 @@ int main() {
         assert(read);
         if (read.value()) received.push_back(sample);
     }));
+
+    assert(typed_publisher.publish(41));
 
     // (2) service RequestId to Future.
     const auto availability_timeout = dmw::WaitTimeout::finite(15s);
@@ -552,6 +557,27 @@ int main() {
     assert(std::find(topics.begin(), topics.end(), "/prototype_topic") != topics.end());
     assert(std::find(topics.begin(), topics.end(), "/ros_discovery_info") == topics.end());
     assert(std::find(topics.begin(), topics.end(), "ros_discovery_info") == topics.end());
+
+    auto missing = client_node.value()->create_client(
+        service_type, "/prototype_missing_service", dmw::Qos::ros2_services_default(), {});
+    assert(missing);
+    auto poll = missing.value()->wait_for_service(dmw::WaitTimeout::poll());
+    assert(poll && !poll.value());
+    const auto short_timeout = dmw::WaitTimeout::finite(60ms);
+    assert(short_timeout);
+    const auto before = std::chrono::steady_clock::now();
+    auto timed = missing.value()->wait_for_service(short_timeout.value());
+    assert(timed && !timed.value());
+    assert(std::chrono::steady_clock::now() - before >= 60ms);
+    const auto token = missing.value()->prepare_availability_wait();
+    assert(token);
+    auto waiter = std::async(std::launch::async, [&] {
+        return missing.value()->wait_for_service(dmw::WaitTimeout::infinite(), token.value());
+    });
+    assert(missing.value()->interrupt_waits());
+    assert(waiter.wait_for(2s) == std::future_status::ready);
+    auto interrupted = waiter.get();
+    assert(!interrupted && interrupted.error().code() == dmw::ErrorCode::Interrupted);
 
     assert(client_context.value()->shutdown());
     assert(server_context.value()->shutdown());

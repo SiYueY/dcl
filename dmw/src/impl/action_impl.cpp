@@ -204,12 +204,19 @@ Result<bool> ActionClient::Impl::wait_for_server(
             return context_->is_shutdown() || state->interrupted(token) ||
                    state->revision != observed_revision;
         };
-        if (timeout.kind() == WaitTimeout::Kind::Finite) {
-            if (std::chrono::steady_clock::now() >= deadline) return Result<bool>::success(false);
-            if (!state->cv.wait_until(lock, deadline, changed)) return Result<bool>::success(false);
-        } else {
-            state->cv.wait(lock, changed);
+        const auto now = std::chrono::steady_clock::now();
+        if (timeout.kind() == WaitTimeout::Kind::Finite && now >= deadline) {
+            return Result<bool>::success(false);
         }
+        // DDS historical data/match notifications are wake hints, not a
+        // guarantee that every pending graph snapshot will wake this waiter.
+        // Reconcile on the caller's thread while waiting, preserving the
+        // original absolute deadline and immediate interruption/shutdown.
+        auto next_check = now + std::chrono::milliseconds(20);
+        if (timeout.kind() == WaitTimeout::Kind::Finite && deadline < next_check) {
+            next_check = deadline;
+        }
+        state->cv.wait_until(lock, next_check, changed);
     }
 }
 
