@@ -10,7 +10,7 @@ namespace dmw::impl {
 
 namespace {
 
-/// Goal FSM from dmw.md §8.4.  Any other transition is InvalidState.
+/// Goal state machine.  Any other transition is InvalidState.
 std::optional<GoalState> next_goal_state(GoalState state, GoalEvent event) noexcept {
     switch (state) {
         case GoalState::Accepted:

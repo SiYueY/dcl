@@ -588,7 +588,7 @@ if(BUILD_TESTING)
         COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_public_api_inventory.py
             --repo ${CMAKE_CURRENT_SOURCE_DIR}/..
-            --document ${CMAKE_CURRENT_SOURCE_DIR}/../docs/dmw/dmw_v1.0.md
+            --manifest ${CMAKE_CURRENT_SOURCE_DIR}/tools/public_api_headers.sha256
             --source-ref HEAD
     )
     set_tests_properties(dmw.public_api_inventory PROPERTIES LABELS "freeze")

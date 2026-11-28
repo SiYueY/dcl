@@ -1,6 +1,6 @@
 # Docker 开发与兼容性验证环境
 
-本文档说明 DCL 仓库当前 Docker 开发/测试环境，以及它在新的 Fast DDS 2.14.x / `rmw_fastrtps` Jazzy 参考策略中的角色。
+本文档说明 DCL 的 Docker 开发、构建、测试与兼容性验证环境。
 
 Docker 用于提供可重复的构建和 interoperability 环境，不替代宿主机日常开发，也不把 DCL 源码复制进镜像。
 
@@ -405,7 +405,7 @@ Docker uses rmw_fastrtps_cpp for ROS peer
 DMW depends on rmw_fastrtps
 ```
 
-DMW public/implementation contract分别以 `dmw/docs/dmw.md` 和 `dmw/docs/dmw_fastdds.md` 为准。
+DMW 的运行时合同见 [DMW 通信运行时设计](https://app.notion.com/p/41cda2b2a80f81e99753f61ab7e63a95)。
 
 ## 15. 推荐日常流程
 

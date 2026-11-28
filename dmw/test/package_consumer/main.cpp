@@ -1,5 +1,5 @@
 // An ordinary DMW consumer links dmw::dmw only: it must be able to use the
-// runtime API without including any Fast DDS header (dmw.md §11.5).
+// runtime API without including any Fast DDS header.
 
 #include <cassert>
 

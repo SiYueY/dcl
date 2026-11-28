@@ -17,7 +17,7 @@
 #include "dmw/server.hpp"
 #include "dmw/service_type.hpp"
 
-// Regression for the Server pending-request FSM error paths (dmw.md §5.8):
+// Regression for the Server pending-request FSM error paths:
 // an unknown or already-answered RequestId must surface as NotFound instead of
 // silently succeeding.
 

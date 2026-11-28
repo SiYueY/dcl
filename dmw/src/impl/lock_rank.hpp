@@ -9,7 +9,7 @@
 
 namespace dmw::impl {
 
-/// The fixed lock hierarchy from dmw_fastdds.md §10.1.  Process quarantine
+/// The fixed lock hierarchy.  Process quarantine
 /// locks deliberately do not participate: they may only be entered with no
 /// ordinary DMW lock held.
 enum class LockRank : unsigned char {

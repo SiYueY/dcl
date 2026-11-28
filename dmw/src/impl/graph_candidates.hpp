@@ -32,7 +32,7 @@ struct EndpointCandidate {
 bool candidate_is_publisher(const EndpointCandidate& candidate) noexcept;
 
 /// Opaque participant identity that keeps candidate composition inside one
-/// participant, as dmw.md §5.9 requires.
+/// participant.
 std::string participant_key(const eprosima::fastrtps::rtps::GuidPrefix_t& prefix);
 
 /// Composition identity within one participant. Known Node identity is always

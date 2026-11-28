@@ -9,7 +9,7 @@
 #include "impl/identity.hpp"
 
 // A DiscoveryGraph unit test (no DDS): the public GraphRevision may only move
-// when the public-observable graph state actually changes (dmw.md §7.3).
+// when the public-observable graph state actually changes.
 
 namespace {
 
