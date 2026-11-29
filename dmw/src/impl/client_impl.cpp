@@ -11,6 +11,7 @@
 #include "impl/identity.hpp"
 #include "impl/deadline.hpp"
 #include "impl/process_lifetime.hpp"
+#include "impl/native_endpoint_cleanup.hpp"
 #include "impl/qos.hpp"
 #include "impl/return_code.hpp"
 #include "impl/temporary_sample.hpp"
@@ -23,46 +24,17 @@ Client::Impl::~Impl() noexcept {
         context_->unregister_shutdown_callback(shutdown_callback_id_);
         shutdown_callback_id_ = 0;
     }
-    if (response_reader_ != nullptr) {
-        bool listener_detached = false;
-        try {
-            listener_detached = response_reader_->set_listener(nullptr) ==
-                                eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK;
-            if (listener_detached) response_listener_->close_and_drain();
-        } catch (...) {
-            listener_detached = false;
-        }
-        // WaitSet detachment is independent of listener ownership.
-        const bool reader_closed = response_wait_state_->close();
-        if (listener_detached && reader_closed) {
-            try {
-                context_->subscriber()->delete_datareader(response_reader_);
-            } catch (...) {
-                // The Context container remains the conservative ownership barrier.
-            }
-        }
-        if (!listener_detached) {
-            impl::ProcessLifetime::instance().retain_reader_listener(std::move(response_listener_));
-        }
-        response_reader_ = nullptr;
+    if (!response_wait_state_->close()) context_->record_native_fault();
+    if (!impl::release_reader(
+            *context_, response_reader_, [this] { response_listener_->close_and_drain(); })) {
+        impl::ProcessLifetime::instance().retain_reader_listener(std::move(response_listener_));
     }
-    if (request_writer_ != nullptr) {
-        bool listener_detached = false;
-        try {
-            listener_detached = request_writer_->set_listener(nullptr) ==
-                                eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK;
-            if (listener_detached) {
-                request_listener_->close_and_drain();
-                context_->publisher()->delete_datawriter(request_writer_);
-            }
-        } catch (...) {
-            listener_detached = false;
-        }
-        if (!listener_detached) {
-            impl::ProcessLifetime::instance().retain_writer_listener(std::move(request_listener_));
-        }
-        request_writer_ = nullptr;
+    response_reader_ = nullptr;
+    if (!impl::release_writer(
+            *context_, request_writer_, [this] { request_listener_->close_and_drain(); })) {
+        impl::ProcessLifetime::instance().retain_writer_listener(std::move(request_listener_));
     }
+    request_writer_ = nullptr;
 }
 
 Result<RequestId> Client::Impl::write_request(const void* request) {

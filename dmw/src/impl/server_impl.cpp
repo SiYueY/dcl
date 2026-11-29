@@ -16,6 +16,7 @@
 #include "dmw/error.hpp"
 #include "impl/identity.hpp"
 #include "impl/process_lifetime.hpp"
+#include "impl/native_endpoint_cleanup.hpp"
 #include "impl/qos.hpp"
 #include "impl/return_code.hpp"
 #include "impl/temporary_sample.hpp"
@@ -67,36 +68,14 @@ Result<std::chrono::steady_clock::time_point> response_target_deadline(
 }  // namespace
 
 Server::Impl::~Impl() noexcept {
-    if (response_writer_ != nullptr) {
-        bool listener_detached = false;
-        try {
-            listener_detached = response_writer_->set_listener(nullptr) ==
-                                eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK;
-            if (listener_detached) response_listener_->close_and_drain();
-        } catch (...) {
-            listener_detached = false;
-        }
-        if (listener_detached) {
-            try {
-                context_->publisher()->delete_datawriter(response_writer_);
-            } catch (...) {
-                // The Context container remains the conservative ownership barrier.
-            }
-        } else {
-            impl::ProcessLifetime::instance().retain_writer_listener(std::move(response_listener_));
-        }
-        response_writer_ = nullptr;
+    if (!impl::release_writer(
+            *context_, response_writer_, [this] { response_listener_->close_and_drain(); })) {
+        impl::ProcessLifetime::instance().retain_writer_listener(std::move(response_listener_));
     }
-    if (request_reader_ != nullptr) {
-        try {
-            if (request_wait_state_->close()) {
-                context_->subscriber()->delete_datareader(request_reader_);
-            }
-        } catch (...) {
-            // The Context container remains the conservative ownership barrier.
-        }
-        request_reader_ = nullptr;
-    }
+    response_writer_ = nullptr;
+    if (!request_wait_state_->close()) context_->record_native_fault();
+    (void)impl::release_reader(*context_, request_reader_, [] {});
+    request_reader_ = nullptr;
 }
 
 Result<Qos> Server::Impl::request_actual_qos() const {

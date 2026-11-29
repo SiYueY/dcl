@@ -31,8 +31,12 @@ public:
     ParticipantCreationGuard(
         eprosima::fastdds::dds::DomainParticipantFactory* factory,
         eprosima::fastdds::dds::DomainParticipant* participant,
-        std::unique_ptr<impl::DiscoveryListener>& listener) noexcept
-    : factory_(factory), participant_(participant), listener_(&listener) {}
+        std::unique_ptr<impl::DiscoveryListener>& listener,
+        impl::ProcessLifetime::RootReservation& reservation) noexcept
+    : factory_(factory),
+      participant_(participant),
+      listener_(&listener),
+      reservation_(&reservation) {}
 
     ~ParticipantCreationGuard() noexcept {
         if (participant_ == nullptr) return;
@@ -48,6 +52,20 @@ public:
             listener_detached = false;
         }
 
+        if (!listener_detached) {
+            // An unconfirmed detach can leave callbacks entering the listener.
+            // Retain its participant and backing without attempting native
+            // deletion, just as the normal Context teardown does.
+            if (listener_ != nullptr) {
+                impl::ProcessLifetime::instance().retain_participant(
+                    std::move(*reservation_), participant_, std::move(*listener_));
+            } else {
+                impl::ProcessLifetime::instance().retain_participant(
+                    std::move(*reservation_), participant_);
+            }
+            return;
+        }
+
         bool deleted = false;
         try {
             const auto contained = participant_->delete_contained_entities();
@@ -60,12 +78,8 @@ public:
             deleted = false;
         }
         if (!deleted) {
-            if (!listener_detached && listener_ != nullptr) {
-                impl::ProcessLifetime::instance().retain_participant(
-                    participant_, std::move(*listener_));
-            } else {
-                impl::ProcessLifetime::instance().retain_participant(participant_);
-            }
+            impl::ProcessLifetime::instance().retain_participant(
+                std::move(*reservation_), participant_);
         }
     }
 
@@ -81,6 +95,7 @@ private:
     eprosima::fastdds::dds::DomainParticipantFactory* factory_;
     eprosima::fastdds::dds::DomainParticipant* participant_;
     std::unique_ptr<impl::DiscoveryListener>* listener_;
+    impl::ProcessLifetime::RootReservation* reservation_;
 };
 
 }  // namespace
@@ -116,7 +131,7 @@ Context::Context(
     std::uint32_t domain_id, RuntimeMode runtime_mode,
     eprosima::fastdds::dds::DataWriterQos writer_qos_baseline,
     eprosima::fastdds::dds::DataReaderQos reader_qos_baseline,
-    std::shared_ptr<DiscoveryGraph> discovery_graph)
+    std::shared_ptr<DiscoveryGraph> discovery_graph, std::shared_ptr<ContextOutcome> outcome)
 : factory_(factory),
   participant_(participant),
   publisher_(publisher),
@@ -125,13 +140,40 @@ Context::Context(
   runtime_mode_(runtime_mode),
   writer_qos_baseline_(std::move(writer_qos_baseline)),
   reader_qos_baseline_(std::move(reader_qos_baseline)),
-  discovery_graph_(std::move(discovery_graph)) {}
+  discovery_graph_(std::move(discovery_graph)),
+  outcome_(outcome ? std::move(outcome) : std::make_shared<ContextOutcome>()) {}
 
 Context::~Context() noexcept {
+    shutdown();
+    finalize_native();
+}
+
+void Context::destroy(Context* context) noexcept {
+    if (context == nullptr) return;
+    context->shutdown();
+    context->finalize_native();
+    if (!context->outcome_->has_fault()) delete context;
+}
+
+void Context::finalize_native() noexcept {
+    std::lock_guard teardown_lock(teardown_mutex_);
+    // Metadata cleanup can itself report a native fault. Its root transfer
+    // uses native_root_mutex_, independently of this finalization owner.
+    close_graph_metadata_transport();
+    std::lock_guard root_lock(native_root_mutex_);
+    if (native_finalized_) return;
+    native_finalized_ = true;
     if (participant_ != nullptr) {
         // The graph metadata transport must stop publishing and drain its
         // reader listener before any contained entity is deleted.
-        close_graph_metadata_transport();
+        if (outcome_->has_fault()) {
+            ProcessLifetime::instance().retain_participant(
+                std::move(root_reservation_), participant_, std::move(participant_listener_), this);
+            participant_ = nullptr;
+            publisher_ = nullptr;
+            subscriber_ = nullptr;
+            return;
+        }
         bool listener_safe_to_destroy = participant_listener_ == nullptr;
         if (participant_listener_) {
             try {
@@ -147,7 +189,7 @@ Context::~Context() noexcept {
             // listener.  Do not attempt contained-entity or participant
             // deletion in that context: retain both at the process barrier.
             ProcessLifetime::instance().retain_participant(
-                participant_, std::move(participant_listener_));
+                std::move(root_reservation_), participant_, std::move(participant_listener_), this);
             participant_ = nullptr;
             publisher_ = nullptr;
             subscriber_ = nullptr;
@@ -164,13 +206,17 @@ Context::~Context() noexcept {
         }
         if (!deleted) {
             ProcessLifetime::instance().retain_participant(
-                participant_, std::move(participant_listener_));
+                std::move(root_reservation_), participant_, std::move(participant_listener_), this);
         } else {
             participant_listener_.reset();
         }
         participant_ = nullptr;
         publisher_ = nullptr;
         subscriber_ = nullptr;
+    }
+    if (!outcome_->has_fault()) {
+        root_reservation_ = {};
+        outcome_->destroyed();
     }
 }
 
@@ -287,15 +333,17 @@ void Topic::reset() noexcept {
     type_registration_.reset();
 }
 
-bool Context::is_shutdown() const noexcept { return shutdown_.load(std::memory_order_acquire); }
+bool Context::is_shutdown() const noexcept {
+    return shutdown_.load(std::memory_order_acquire) || outcome_->has_fault();
+}
+
+bool Context::is_shutdown_complete() const noexcept {
+    return shutdown_complete_.load(std::memory_order_acquire);
+}
 
 Context::OperationGuard::~OperationGuard() noexcept {
     if (context_ != nullptr) {
-        std::lock_guard lock(context_->operation_mutex_);
-        --context_->active_operations_;
-        if (context_->active_operations_ == 0) {
-            context_->operation_cv_.notify_all();
-        }
+        context_->retire_operation();
     }
 }
 
@@ -305,11 +353,7 @@ Context::OperationGuard::OperationGuard(OperationGuard&& other) noexcept
 Context::OperationGuard& Context::OperationGuard::operator=(OperationGuard&& other) noexcept {
     if (this != &other) {
         if (context_ != nullptr) {
-            std::lock_guard lock(context_->operation_mutex_);
-            --context_->active_operations_;
-            if (context_->active_operations_ == 0) {
-                context_->operation_cv_.notify_all();
-            }
+            context_->retire_operation();
         }
         context_ = std::exchange(other.context_, nullptr);
     }
@@ -318,21 +362,41 @@ Context::OperationGuard& Context::OperationGuard::operator=(OperationGuard&& oth
 
 Context::OperationGuard Context::try_acquire_operation() noexcept {
     std::lock_guard lock(operation_mutex_);
-    if (shutdown_.load(std::memory_order_acquire)) {
+    if (is_shutdown()) {
         return OperationGuard{};
     }
     ++active_operations_;
     return OperationGuard(this);
 }
 
-void Context::shutdown() noexcept {
+bool Context::try_commit_creation(const OperationGuard& creation) noexcept {
+    std::lock_guard lock(operation_mutex_);
+    return creation.context_ == this && !is_shutdown();
+}
+
+void Context::complete_shutdown_if_drained() noexcept {
+    // The caller holds operation_mutex_. Notifications and admitted operations
+    // must both settle before a logical terminal becomes observable.
+    if (shutdown_notifications_complete_ && active_operations_ == 0) {
+        outcome_->complete_shutdown();
+        shutdown_complete_.store(true, std::memory_order_release);
+        operation_cv_.notify_all();
+    }
+}
+
+void Context::retire_operation() noexcept {
+    std::lock_guard lock(operation_mutex_);
+    --active_operations_;
+    complete_shutdown_if_drained();
+}
+
+void Context::request_shutdown() noexcept {
     {
-        std::unique_lock lock(operation_mutex_);
-        if (shutdown_.load(std::memory_order_acquire)) {
-            operation_cv_.wait(lock, [this] { return shutdown_complete_; });
-            return;
-        }
+        std::lock_guard lock(operation_mutex_);
+        if (shutdown_started_) return;
+        shutdown_started_ = true;
         shutdown_.store(true, std::memory_order_release);
+        outcome_->begin_shutdown();
     }
 
     decltype(shutdown_children_) children;
@@ -365,16 +429,40 @@ void Context::shutdown() noexcept {
         shutdown_execution_state_ = ShutdownExecutionState::Draining;
         shutdown_execution_state_ = ShutdownExecutionState::Complete;
     }
+    std::lock_guard lock(operation_mutex_);
+    shutdown_notifications_complete_ = true;
+    complete_shutdown_if_drained();
+}
+
+void Context::shutdown() noexcept {
+    request_shutdown();
     std::unique_lock lock(operation_mutex_);
-    operation_cv_.wait(lock, [this] { return active_operations_ == 0; });
-    shutdown_complete_ = true;
-    lock.unlock();
-    operation_cv_.notify_all();
+    operation_cv_.wait(lock, [this] { return is_shutdown_complete(); });
+}
+
+void Context::record_native_fault() noexcept {
+    {
+        // Fault closure and factory publication share the admission domain.
+        std::lock_guard lock(operation_mutex_);
+        outcome_->record_fault();
+        shutdown_.store(true, std::memory_order_release);
+    }
+    // Serialize the root transfer against explicit finalization. The transfer
+    // owns no native calls and uses only bookkeeping reserved before creation.
+    {
+        std::lock_guard root_lock(native_root_mutex_);
+        if (root_reservation_ && participant_ != nullptr) {
+            ProcessLifetime::instance().retain_participant(
+                std::move(root_reservation_), participant_, std::move(participant_listener_), this);
+            native_finalized_ = true;
+        }
+    }
+    request_shutdown();
 }
 
 std::uint64_t Context::register_shutdown_callback(std::function<void()> callback) {
     std::lock_guard lock(shutdown_children_mutex_);
-    if (shutdown_.load(std::memory_order_acquire) || next_shutdown_callback_id_ == 0) {
+    if (is_shutdown() || next_shutdown_callback_id_ == 0) {
         return 0;
     }
     const auto id = next_shutdown_callback_id_++;
@@ -429,6 +517,7 @@ Result<TypeRegistration> Context::acquire_type(const MessageType& type) {
             }
         }
         type_registry_cv_.notify_all();
+        record_native_fault();
         throw;
     }
 
@@ -505,6 +594,7 @@ Result<Topic> Context::acquire_topic(
             // A throwing Fast DDS create call can leave an indeterminate DDS
             // side effect.  Retain its TypeSupport until Context teardown.
             type_registration.value().disarm();
+            record_native_fault();
             throw;
         }
 
@@ -533,6 +623,7 @@ Result<Topic> Context::acquire_topic(
 }
 
 bool Context::release_topic(std::string topic_name) noexcept {
+    if (outcome_->has_fault()) return false;
     eprosima::fastdds::dds::Topic* topic = nullptr;
     {
         std::lock_guard lock(topic_registry_mutex_);
@@ -565,6 +656,7 @@ bool Context::release_topic(std::string topic_name) noexcept {
             }
         }
         topic_registry_cv_.notify_all();
+        record_native_fault();
         return false;
     }
 
@@ -580,6 +672,7 @@ bool Context::release_topic(std::string topic_name) noexcept {
 }
 
 void Context::release_type(std::string type_name) noexcept {
+    if (outcome_->has_fault()) return;
     bool unregister_type = false;
     {
         std::lock_guard lock(type_registry_mutex_);
@@ -617,11 +710,17 @@ void Context::release_type(std::string type_name) noexcept {
         }
     }
     type_registry_cv_.notify_all();
+    if (!unregistered) record_native_fault();
 }
 
 }  // namespace impl
 
 Result<std::unique_ptr<Context>> Context::Impl::create(const ContextOptions& options) {
+    auto reservation = impl::ProcessLifetime::instance().reserve_root();
+    if (!reservation) {
+        return Result<std::unique_ptr<Context>>::failure(
+            Error(ErrorCode::ProtocolFault, "Native resource fault prevents new Context creation"));
+    }
     auto* factory = eprosima::fastdds::dds::DomainParticipantFactory::get_instance();
     eprosima::fastdds::dds::DomainParticipantQos qos;
     if (options.runtime_mode == RuntimeMode::ROS2) {
@@ -644,7 +743,8 @@ Result<std::unique_ptr<Context>> Context::Impl::create(const ContextOptions& opt
         return Result<std::unique_ptr<Context>>::failure(
             Error(ErrorCode::DDSError, "Fast DDS failed to create a DomainParticipant"));
     }
-    ParticipantCreationGuard participant_guard(factory, participant, participant_listener);
+    ParticipantCreationGuard participant_guard(
+        factory, participant, participant_listener, reservation);
 
     auto* publisher = participant->create_publisher(eprosima::fastdds::dds::PUBLISHER_QOS_DEFAULT);
     auto* subscriber =
@@ -664,29 +764,52 @@ Result<std::unique_ptr<Context>> Context::Impl::create(const ContextOptions& opt
             Error(ErrorCode::DDSError, "Fast DDS failed to capture Context QoS baselines"));
     }
 
-    auto context = std::make_shared<impl::Context>(
-        factory, participant, publisher, subscriber, options.domain_id, options.runtime_mode,
-        std::move(writer_qos_baseline), std::move(reader_qos_baseline),
-        std::move(discovery_graph));
+    auto prepared = std::unique_ptr<impl::Context, decltype(&impl::Context::destroy)>(
+        new impl::Context(
+            factory, participant, publisher, subscriber, options.domain_id, options.runtime_mode,
+            std::move(writer_qos_baseline), std::move(reader_qos_baseline),
+            std::move(discovery_graph), reservation.outcome()),
+        &impl::Context::destroy);
     // The listener was installed atomically with participant creation.  Only
     // after Context allocation succeeds do we transfer callback ownership.
-    context->adopt_discovery_listener(std::move(participant_listener));
+    prepared->adopt_discovery_listener(std::move(participant_listener));
+    prepared->adopt_root_reservation(std::move(reservation));
     participant_guard.release();
+    std::shared_ptr<impl::Context> context(std::move(prepared));
     auto metadata = context->install_graph_metadata_transport();
     if (!metadata) {
         return Result<std::unique_ptr<Context>>::failure(std::move(metadata.error()));
     }
-    auto impl = std::make_unique<Impl>(std::move(context), options.arguments);
-    return Result<std::unique_ptr<Context>>::success(
-        std::unique_ptr<Context>(new Context(std::move(impl))));
+    auto impl = std::make_unique<Impl>(context, options.arguments);
+    auto facade = std::unique_ptr<Context>(new Context(std::move(impl)));
+    if (!context->commit_root_creation()) {
+        return Result<std::unique_ptr<Context>>::failure(
+            Error(ErrorCode::ProtocolFault, "Native resource fault won Context publication"));
+    }
+    return Result<std::unique_ptr<Context>>::success(std::move(facade));
 }
 
 std::uint32_t Context::Impl::domain_id() const noexcept { return context_->domain_id(); }
 RuntimeMode Context::Impl::runtime_mode() const noexcept { return context_->runtime_mode(); }
-bool Context::Impl::is_shutdown() const noexcept { return context_->is_shutdown(); }
+bool Context::Impl::is_shutdown() const noexcept { return context_->is_logically_terminal(); }
 Result<void> Context::Impl::shutdown() {
     context_->shutdown();
-    return Result<void>::success();
+    return context_->shutdown_result();
+}
+
+Result<void> Context::Impl::finalize() {
+    auto outcome = context_->shutdown_result();
+    if (!outcome) return outcome;
+    if (!context_->is_shutdown_complete()) {
+        return Result<void>::failure(
+            Error(ErrorCode::InvalidState, "Context is not logically shut down"));
+    }
+    if (context_.use_count() != 1) {
+        return Result<void>::failure(
+            Error(ErrorCode::Busy, "Context children or backing leases are still live"));
+    }
+    context_->finalize_native();
+    return context_->shutdown_result();
 }
 
 Result<std::unique_ptr<Node>> Context::Impl::create_node(const NodeOptions& options) {
@@ -733,8 +856,8 @@ Result<std::unique_ptr<Node>> Context::Impl::create_node(const NodeOptions& opti
         return Result<std::unique_ptr<Node>>::failure(
             Error(ErrorCode::DDSError, "Failed to register Node in the discovery graph"));
     }
-    return Result<std::unique_ptr<Node>>::success(
-        std::unique_ptr<Node>(new Node(std::move(node_impl))));
+    return context_->publish_created(
+        operation, std::unique_ptr<Node>(new Node(std::move(node_impl))));
 }
 
 Result<std::unique_ptr<Clock>> Context::Impl::create_clock(ClockType type) {
@@ -744,8 +867,8 @@ Result<std::unique_ptr<Clock>> Context::Impl::create_clock(ClockType type) {
             Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
     auto clock_impl = std::make_unique<Clock::Impl>(context_, type);
-    return Result<std::unique_ptr<Clock>>::success(
-        std::unique_ptr<Clock>(new Clock(std::move(clock_impl))));
+    return context_->publish_created(
+        operation, std::unique_ptr<Clock>(new Clock(std::move(clock_impl))));
 }
 
 Result<std::unique_ptr<Timer>> Context::Impl::create_timer(
@@ -766,8 +889,8 @@ Result<std::unique_ptr<Timer>> Context::Impl::create_timer(
     }
     auto timer_impl = std::make_unique<Timer::Impl>(
         context_, std::move(clock_state), options.period, options.autostart);
-    return Result<std::unique_ptr<Timer>>::success(
-        std::unique_ptr<Timer>(new Timer(std::move(timer_impl))));
+    return context_->publish_created(
+        operation, std::unique_ptr<Timer>(new Timer(std::move(timer_impl))));
 }
 
 Result<std::unique_ptr<GuardCondition>> Context::Impl::create_guard_condition(
@@ -778,8 +901,8 @@ Result<std::unique_ptr<GuardCondition>> Context::Impl::create_guard_condition(
             Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
     auto guard_impl = std::make_unique<GuardCondition::Impl>(context_);
-    return Result<std::unique_ptr<GuardCondition>>::success(
-        std::unique_ptr<GuardCondition>(new GuardCondition(std::move(guard_impl))));
+    return context_->publish_created(
+        operation, std::unique_ptr<GuardCondition>(new GuardCondition(std::move(guard_impl))));
 }
 
 }  // namespace dmw

@@ -1,6 +1,8 @@
 #ifndef DMW_IMPL__REQUEST_HPP_
 #define DMW_IMPL__REQUEST_HPP_
 
+#include "impl/retained_listener.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -210,7 +212,8 @@ private:
     std::size_t callbacks_in_flight_{0};
 };
 
-class RequestWriterListener final : public eprosima::fastdds::dds::DataWriterListener {
+class RequestWriterListener final : public eprosima::fastdds::dds::DataWriterListener,
+                                    public RetainedListener {
 public:
     explicit RequestWriterListener(std::weak_ptr<RequestState> state) noexcept
     : state_(std::move(state)) {}

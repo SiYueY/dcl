@@ -1,12 +1,15 @@
 #ifndef DMW_IMPL__RESPONSE_HPP_
 #define DMW_IMPL__RESPONSE_HPP_
 
+#include "impl/retained_listener.hpp"
+
 #include "impl/request.hpp"
 
 namespace dmw {
 namespace impl {
 
-class ResponseReaderListener final : public eprosima::fastdds::dds::DataReaderListener {
+class ResponseReaderListener final : public eprosima::fastdds::dds::DataReaderListener,
+                                     public RetainedListener {
 public:
     explicit ResponseReaderListener(std::weak_ptr<RequestState> state) noexcept
     : state_(std::move(state)) {}
@@ -161,7 +164,8 @@ private:
     DiscoveryGraph::Subscription subscription_;
 };
 
-class ResponseWriterListener final : public eprosima::fastdds::dds::DataWriterListener {
+class ResponseWriterListener final : public eprosima::fastdds::dds::DataWriterListener,
+                                     public RetainedListener {
 public:
     explicit ResponseWriterListener(std::weak_ptr<ResponseState> state) noexcept
     : state_(std::move(state)) {}

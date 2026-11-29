@@ -1,4 +1,7 @@
 #include "impl/graph_metadata.hpp"
+
+#include "impl/retained_listener.hpp"
+#include "impl/native_endpoint_cleanup.hpp"
 #include "impl/process_lifetime.hpp"
 
 #include <algorithm>
@@ -152,7 +155,8 @@ public:
 }  // namespace
 
 /// Reader listener that folds one remote participant snapshot into the graph.
-class GraphMetadataListener final : public eprosima::fastdds::dds::DataReaderListener {
+class GraphMetadataListener final : public eprosima::fastdds::dds::DataReaderListener,
+                                    public RetainedListener {
 public:
     GraphMetadataListener(
         std::weak_ptr<DiscoveryGraph> graph, eprosima::fastrtps::rtps::GuidPrefix_t local_prefix,
@@ -338,6 +342,7 @@ Result<std::shared_ptr<GraphMetadataTransport>> GraphMetadataTransport::create(
     reader_qos.keep_all().reliable().transient_local();
 
     auto transport = std::shared_ptr<GraphMetadataTransport>(new GraphMetadataTransport());
+    transport->context_ = &context;
     transport->graph_ = graph;
 
     auto topic = context.acquire_topic(
@@ -395,25 +400,15 @@ Result<std::shared_ptr<GraphMetadataTransport>> GraphMetadataTransport::create(
 }
 
 GraphMetadataTransport::~GraphMetadataTransport() noexcept {
-    if (listener_) {
-        bool detached = false;
-        try {
-            if (reader_ != nullptr) {
-                detached = reader_->set_listener(nullptr) ==
-                           eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK;
-            }
-        } catch (...) {
-            detached = false;
-        }
-        listener_->close_and_drain();
-        if (!detached) {
-            // Fast DDS may still retain the raw listener pointer after a
-            // failed detach.  Retain the closed listener for process lifetime
-            // rather than releasing it and turning that failure into UAF.
-            ProcessLifetime::instance().retain_reader_listener(std::move(listener_));
-            return;
-        }
+    if (context_ == nullptr) return;
+    if (!release_reader(*context_, reader_, [this] {
+            if (listener_) listener_->close_and_drain();
+        })) {
+        ProcessLifetime::instance().retain_reader_listener(std::move(listener_));
     }
+    reader_ = nullptr;
+    (void)release_writer(*context_, writer_, [] {});
+    writer_ = nullptr;
     listener_.reset();
 }
 

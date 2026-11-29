@@ -28,6 +28,7 @@
 #include "impl/discovery_graph.hpp"
 #include "impl/graph_metadata.hpp"
 #include "impl/topic.hpp"
+#include "impl/process_lifetime.hpp"
 
 namespace dmw {
 
@@ -76,8 +77,12 @@ public:
         eprosima::fastdds::dds::Subscriber* subscriber, std::uint32_t domain_id,
         RuntimeMode runtime_mode, eprosima::fastdds::dds::DataWriterQos writer_qos_baseline,
         eprosima::fastdds::dds::DataReaderQos reader_qos_baseline,
-        std::shared_ptr<DiscoveryGraph> discovery_graph);
+        std::shared_ptr<DiscoveryGraph> discovery_graph,
+        std::shared_ptr<ContextOutcome> outcome = {});
     ~Context() noexcept;
+    /// Shared-root deleter: native teardown precedes C++ backing destruction.
+    /// Fault-retained backings are owned by the immortal root retention node.
+    static void destroy(Context* context) noexcept;
 
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
@@ -89,14 +94,48 @@ public:
     RuntimeMode runtime_mode() const noexcept;
     const eprosima::fastdds::dds::DataWriterQos& writer_qos_baseline() const noexcept;
     const eprosima::fastdds::dds::DataReaderQos& reader_qos_baseline() const noexcept;
+    /// Internal admission/interrupt state, including the draining interval.
     bool is_shutdown() const noexcept;
+    /// Logical terminal is published only after admitted work has drained.
+    bool is_shutdown_complete() const noexcept;
+    bool is_logically_terminal() const noexcept { return outcome_->is_terminal(); }
+
+    ShutdownInfo shutdown_info() const { return outcome_->snapshot(); }
+
+    Result<void> shutdown_result() const { return outcome_->result(); }
+
+    void finalize_native() noexcept;
+    /// Called without ordinary DMW locks after an unconfirmed native release.
+    /// Transfers the preallocated root and requests shutdown without waiting
+    /// for the calling operation to retire.
+    void record_native_fault() noexcept;
+    bool has_native_fault() const noexcept { return outcome_->has_fault(); }
     OperationGuard try_acquire_operation() noexcept;
+    /// Commit a fully prepared facade against the same admission domain as
+    /// shutdown. Rejected facades roll back while the caller's lease is live.
+    template <class T>
+    Result<std::unique_ptr<T>> publish_created(
+        const OperationGuard& creation, std::unique_ptr<T> facade) {
+        if (!try_commit_creation(creation)) {
+            return Result<std::unique_ptr<T>>::failure(
+                Error(ErrorCode::ContextShutdown, "Context closed before factory publication"));
+        }
+        return Result<std::unique_ptr<T>>::success(std::move(facade));
+    }
+
     void shutdown() noexcept;
     std::uint64_t register_shutdown_callback(std::function<void()> callback);
     void unregister_shutdown_callback(std::uint64_t id) noexcept;
     void adopt_discovery_listener(std::unique_ptr<DiscoveryListener> listener) noexcept {
         participant_listener_ = std::move(listener);
     }
+
+    void adopt_root_reservation(ProcessLifetime::RootReservation reservation) noexcept {
+        root_reservation_ = std::move(reservation);
+    }
+
+    bool commit_root_creation() const noexcept { return root_reservation_.commit(); }
+
     std::shared_ptr<DiscoveryGraph> discovery_graph() const noexcept { return discovery_graph_; }
 
     /// Create the ROS 2 graph metadata transport; no-op in DDS mode.
@@ -113,6 +152,10 @@ public:
 private:
     friend class Topic;
     friend class TypeRegistration;
+    bool try_commit_creation(const OperationGuard& creation) noexcept;
+    void request_shutdown() noexcept;
+    void retire_operation() noexcept;
+    void complete_shutdown_if_drained() noexcept;
     enum class ShutdownExecutionState { Running, RequestingChildren, Draining, Complete };
     enum class RegistryEntryPhase { Creating, Active, Retiring, Orphaned };
 
@@ -147,6 +190,7 @@ private:
     void release_type(std::string type_name) noexcept;
 
     eprosima::fastdds::dds::DomainParticipantFactory* factory_;
+    ProcessLifetime::RootReservation root_reservation_;
     eprosima::fastdds::dds::DomainParticipant* participant_;
     eprosima::fastdds::dds::Publisher* publisher_;
     eprosima::fastdds::dds::Subscriber* subscriber_;
@@ -155,7 +199,12 @@ private:
     const eprosima::fastdds::dds::DataWriterQos writer_qos_baseline_;
     const eprosima::fastdds::dds::DataReaderQos reader_qos_baseline_;
     std::atomic<bool> shutdown_{false};
-    bool shutdown_complete_{false};
+    std::atomic<bool> shutdown_complete_{false};
+    bool shutdown_started_{false};
+    bool shutdown_notifications_complete_{false};
+    std::mutex teardown_mutex_;
+    std::mutex native_root_mutex_;
+    bool native_finalized_{false};
     RankedMutex<LockRank::ContextRuntime> operation_mutex_;
     std::condition_variable_any operation_cv_;
     std::size_t active_operations_{0};
@@ -171,6 +220,7 @@ private:
     std::unordered_map<std::string, RegisteredType> registered_types_;
     std::unordered_map<std::string, RegisteredTopic> topics_;
     std::shared_ptr<DiscoveryGraph> discovery_graph_{std::make_shared<DiscoveryGraph>()};
+    std::shared_ptr<ContextOutcome> outcome_;
     std::unique_ptr<DiscoveryListener> participant_listener_;
     std::shared_ptr<GraphMetadataTransport> graph_metadata_;
     DiscoveryGraph::Subscription graph_metadata_subscription_;

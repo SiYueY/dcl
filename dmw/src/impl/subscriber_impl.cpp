@@ -10,6 +10,7 @@
 #include "impl/event_impl.hpp"
 #include "impl/identity.hpp"
 #include "impl/process_lifetime.hpp"
+#include "impl/native_endpoint_cleanup.hpp"
 #include "impl/qos.hpp"
 #include "impl/return_code.hpp"
 #include "impl/temporary_sample.hpp"
@@ -33,27 +34,11 @@ std::int64_t to_nanoseconds(const eprosima::fastrtps::rtps::Time_t& time) noexce
 
 Subscriber::Impl::~Impl() noexcept {
     event_parent_->close();
-    if (reader_ != nullptr) {
-        bool listener_detached = false;
-        try {
-            listener_detached = reader_->set_listener(nullptr) ==
-                                eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK;
-            if (listener_detached) event_parent_->drain_listeners();
-        } catch (...) {
-            listener_detached = false;
-        }
-        if (!listener_detached) event_parent_->quarantine_listeners();
-        const bool reader_closed = wait_state_->close();
-        if (listener_detached && reader_closed) {
-            try {
-                context_->subscriber()->delete_datareader(reader_);
-            } catch (...) {
-                // See Publisher::Impl::~Impl(): a Context container is the
-                // final ownership barrier when individual deletion fails.
-            }
-        }
-        reader_ = nullptr;
+    if (!wait_state_->close()) context_->record_native_fault();
+    if (!impl::release_reader(*context_, reader_, [this] { event_parent_->drain_listeners(); })) {
+        event_parent_->quarantine_listeners();
     }
+    reader_ = nullptr;
 }
 
 Result<bool> Subscriber::Impl::read(void* message, MessageInfo& info) {

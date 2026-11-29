@@ -1,11 +1,26 @@
 #include <cassert>
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <memory>
 #include <thread>
 
 #include "impl/context.hpp"
 #include "impl/reader_wait_state.hpp"
+
+namespace {
+
+class RollbackProbe {
+public:
+    explicit RollbackProbe(bool& destroyed) noexcept : destroyed_(destroyed) {}
+
+    ~RollbackProbe() noexcept { destroyed_ = true; }
+
+private:
+    bool& destroyed_;
+};
+
+}  // namespace
 
 namespace dmw {
 
@@ -13,6 +28,9 @@ namespace impl {
 
 class ReaderWaitStateTestAccess {
 public:
+    static bool is_closing(const std::shared_ptr<ReaderWaitState>& state) noexcept {
+        return state->closing.load(std::memory_order_acquire);
+    }
     static void set_claim_in_progress(const std::shared_ptr<ReaderWaitState>& state, bool value) {
         std::lock_guard lock(state->callback_mutex);
         state->claim_in_progress = value;
@@ -45,8 +63,19 @@ int main() {
     assert(reentrant != 0);
     assert(last != 0);
 
+    auto creation = state->try_acquire_operation();
+    bool retired = false;
+    auto published = state->publish_created(creation, std::make_unique<RollbackProbe>(retired));
+    assert(published);
+    assert(!retired);
+    published.value().reset();
+    assert(retired);
+    creation = {};
+
+    assert(!state->is_shutdown_complete());
     state->shutdown();
     assert(state->is_shutdown());
+    assert(state->is_shutdown_complete());
     assert(first_count == 1);
     assert(removed_count == 0);
     assert(last_count == 1);
@@ -61,27 +90,48 @@ int main() {
         eprosima::fastdds::dds::DATAREADER_QOS_DEFAULT);
     auto operation = second_state->try_acquire_operation();
     assert(operation);
+    std::promise<void> shutdown_requested;
+    auto requested = shutdown_requested.get_future();
+    std::atomic<unsigned> shutdown_notifications{0};
+    const auto shutdown_observer = second_state->register_shutdown_callback([&] {
+        shutdown_notifications.fetch_add(1, std::memory_order_relaxed);
+        shutdown_requested.set_value();
+    });
+    assert(shutdown_observer != 0);
     std::atomic<bool> shutdown_complete{false};
     std::atomic<bool> concurrent_shutdown_complete{false};
     std::thread shutdown_thread([&] {
         second_state->shutdown();
         shutdown_complete.store(true, std::memory_order_release);
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    requested.wait();
     assert(second_state->is_shutdown());
+    assert(!second_state->is_shutdown_complete());
     assert(!second_state->try_acquire_operation());
     assert(!shutdown_complete.load(std::memory_order_acquire));
+    bool rolled_back = false;
+    auto rejected =
+        second_state->publish_created(operation, std::make_unique<RollbackProbe>(rolled_back));
+    assert(!rejected);
+    assert(rejected.error().code() == dmw::ErrorCode::ContextShutdown);
+    assert(rolled_back);
+    assert(!second_state->is_shutdown_complete());
+    std::promise<void> concurrent_caller_started;
+    auto concurrent_started = concurrent_caller_started.get_future();
     std::thread concurrent_shutdown_thread([&] {
+        concurrent_caller_started.set_value();
         second_state->shutdown();
         concurrent_shutdown_complete.store(true, std::memory_order_release);
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    concurrent_started.wait();
     assert(!concurrent_shutdown_complete.load(std::memory_order_acquire));
     operation = {};
     shutdown_thread.join();
     concurrent_shutdown_thread.join();
     assert(shutdown_complete.load(std::memory_order_acquire));
     assert(concurrent_shutdown_complete.load(std::memory_order_acquire));
+    assert(second_state->is_shutdown_complete());
+    assert(shutdown_notifications.load(std::memory_order_relaxed) == 1);
 
     eprosima::fastrtps::rtps::GuidPrefix_t prefix;
     prefix.value[0] = 42;
@@ -99,7 +149,9 @@ int main() {
         assert(reader_wait_state->close());
         reader_closed.store(true, std::memory_order_release);
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    while (!dmw::impl::ReaderWaitStateTestAccess::is_closing(reader_wait_state)) {
+        std::this_thread::yield();
+    }
     assert(!reader_closed.load(std::memory_order_acquire));
     dmw::impl::ReaderWaitStateTestAccess::set_claim_in_progress(reader_wait_state, false);
     reader_close_thread.join();

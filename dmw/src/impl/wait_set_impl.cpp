@@ -17,8 +17,8 @@ Result<std::unique_ptr<WaitSet>> Context::Impl::create_wait_set(const WaitSetOpt
     auto initialized = context->initialize_shutdown_callback();
     if (!initialized)
         return Result<std::unique_ptr<WaitSet>>::failure(std::move(initialized.error()));
-    return Result<std::unique_ptr<WaitSet>>::success(
-        std::unique_ptr<WaitSet>(new WaitSet(std::make_unique<WaitSet::Impl>(context))));
+    return context_->publish_created(
+        operation, std::unique_ptr<WaitSet>(new WaitSet(std::make_unique<WaitSet::Impl>(context))));
 }
 
 Result<WaitableRegistration> WaitSet::Impl::add(

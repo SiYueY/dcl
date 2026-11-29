@@ -32,8 +32,10 @@ if(DMW_ENABLE_TSAN)
     # Kernels with 32-bit mmap randomization additionally need ASLR disabled;
     # see cmake/tsan_suppressions.txt for the documented targeted-TSan command
     # (which also suppresses uninstrumented Fast DDS internals).
-    add_compile_options(-fsanitize=thread -fno-omit-frame-pointer -fno-pie)
-    add_link_options(-fsanitize=thread -no-pie)
+    add_compile_options(-fsanitize=thread -fno-omit-frame-pointer
+        $<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:-fno-pie>)
+    add_link_options(-fsanitize=thread
+        $<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:-no-pie>)
 endif()
 
 find_package(fastrtps 2.6.10 CONFIG REQUIRED)
@@ -123,7 +125,8 @@ if(DMW_ENABLE_SANITIZERS)
     target_link_options(dmw INTERFACE -fsanitize=address,undefined)
 endif()
 if(DMW_ENABLE_TSAN)
-    target_link_options(dmw INTERFACE -fsanitize=thread -no-pie)
+    target_link_options(dmw INTERFACE -fsanitize=thread
+        $<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:-no-pie>)
 endif()
 target_compile_features(fastdds_binding INTERFACE cxx_std_17)
 target_include_directories(fastdds_binding
@@ -169,6 +172,12 @@ install(
 )
 
 if(BUILD_TESTING)
+    add_executable(dmw_value_test test/value_test.cpp)
+    target_include_directories(dmw_value_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(dmw_value_test PRIVATE dmw::dmw)
+    add_test(NAME dmw.value COMMAND dmw_value_test)
+    set_tests_properties(dmw.value PROPERTIES LABELS "unit")
+
     add_executable(dmw_message_type_test test/message_type_test.cpp)
     target_link_libraries(dmw_message_type_test PRIVATE dmw::fastdds_binding)
     add_test(NAME dmw.message_type COMMAND dmw_message_type_test)
@@ -200,6 +209,44 @@ if(BUILD_TESTING)
     target_link_libraries(dmw_context_state_test PRIVATE dmw::dmw)
     add_test(NAME dmw.context_state COMMAND dmw_context_state_test)
     set_tests_properties(dmw.context_state PROPERTIES LABELS "unit")
+
+    add_executable(dmw_process_lifetime_test test/process_lifetime_test.cpp)
+    target_include_directories(dmw_process_lifetime_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(dmw_process_lifetime_test PRIVATE dmw::dmw)
+    add_test(NAME dmw.process_lifetime COMMAND dmw_process_lifetime_test)
+    set_tests_properties(dmw.process_lifetime PROPERTIES LABELS "unit" TIMEOUT 30)
+
+    add_library(dmw_test_native_fault SHARED test/native_fault.cpp)
+    target_link_libraries(dmw_test_native_fault PRIVATE dmw::fastdds_binding ${CMAKE_DL_LIBS})
+    target_compile_options(dmw_test_native_fault PRIVATE -fPIC)
+    add_executable(dmw_context_fault_test test/context_fault_test.cpp)
+    target_include_directories(dmw_context_fault_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(dmw_context_fault_test PRIVATE dmw::dmw dmw_test_native_fault)
+    add_test(NAME dmw.context_fault COMMAND dmw_context_fault_test)
+    set_tests_properties(dmw.context_fault PROPERTIES LABELS "unit" TIMEOUT 30)
+    foreach(fault_mode RANGE 2 6)
+        add_test(NAME dmw.context_fault.${fault_mode} COMMAND dmw_context_fault_test ${fault_mode})
+        set_tests_properties(dmw.context_fault.${fault_mode} PROPERTIES LABELS "unit" TIMEOUT 30)
+    endforeach()
+
+    foreach(fault_mode RANGE 19 24)
+        add_test(NAME dmw.context_creation_fault.${fault_mode}
+            COMMAND dmw_context_fault_test ${fault_mode})
+        set_tests_properties(dmw.context_creation_fault.${fault_mode} PROPERTIES LABELS "unit" TIMEOUT 30)
+    endforeach()
+
+    add_executable(dmw_context_child_fault_test test/context_child_fault_test.cpp)
+    target_link_libraries(dmw_context_child_fault_test PRIVATE dmw::fastdds_binding dmw_test_native_fault)
+    foreach(fault_mode RANGE 7 18)
+        add_test(NAME dmw.context_child_fault.${fault_mode}
+            COMMAND dmw_context_child_fault_test ${fault_mode})
+        set_tests_properties(dmw.context_child_fault.${fault_mode} PROPERTIES LABELS "unit" TIMEOUT 30)
+    endforeach()
+
+    add_executable(dmw_context_shutdown_test test/context_shutdown_test.cpp)
+    target_link_libraries(dmw_context_shutdown_test PRIVATE dmw::fastdds_binding)
+    add_test(NAME dmw.context_shutdown COMMAND dmw_context_shutdown_test)
+    set_tests_properties(dmw.context_shutdown PROPERTIES LABELS "unit" TIMEOUT 30)
 
     add_executable(dmw_identity_test test/identity_test.cpp)
     target_include_directories(dmw_identity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

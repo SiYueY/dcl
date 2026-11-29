@@ -1,5 +1,7 @@
 #include "impl/event_parent_state.hpp"
 
+#include "impl/retained_listener.hpp"
+
 #include <algorithm>
 #include <limits>
 #include <utility>
@@ -126,7 +128,8 @@ private:
 
 }  // namespace
 
-class EventParentState::WriterListener final : public eprosima::fastdds::dds::DataWriterListener {
+class EventParentState::WriterListener final : public eprosima::fastdds::dds::DataWriterListener,
+                                               public RetainedListener {
 public:
     explicit WriterListener(std::weak_ptr<EventParentState> source) noexcept
     : source_(std::move(source)) {}
@@ -181,7 +184,8 @@ private:
     CallbackInFlightGate callbacks_;
 };
 
-class EventParentState::ReaderListener final : public eprosima::fastdds::dds::DataReaderListener {
+class EventParentState::ReaderListener final : public eprosima::fastdds::dds::DataReaderListener,
+                                               public RetainedListener {
 public:
     explicit ReaderListener(std::weak_ptr<EventParentState> source) noexcept
     : source_(std::move(source)) {}

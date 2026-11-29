@@ -9,6 +9,7 @@
 #include "impl/event_impl.hpp"
 #include "impl/deadline.hpp"
 #include "impl/process_lifetime.hpp"
+#include "impl/native_endpoint_cleanup.hpp"
 #include "impl/qos.hpp"
 #include "impl/return_code.hpp"
 
@@ -18,23 +19,10 @@ namespace dmw {
 
 Publisher::Impl::~Impl() noexcept {
     event_parent_->close();
-    if (writer_ != nullptr) {
-        bool listener_detached = false;
-        try {
-            listener_detached = writer_->set_listener(nullptr) ==
-                                eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK;
-            if (listener_detached) {
-                event_parent_->drain_listeners();
-                context_->publisher()->delete_datawriter(writer_);
-            }
-        } catch (...) {
-            listener_detached = false;
-        }
-        if (!listener_detached) {
-            event_parent_->quarantine_listeners();
-        }
-        writer_ = nullptr;
+    if (!impl::release_writer(*context_, writer_, [this] { event_parent_->drain_listeners(); })) {
+        event_parent_->quarantine_listeners();
     }
+    writer_ = nullptr;
 }
 
 Result<void> Publisher::Impl::write(const void* message) {

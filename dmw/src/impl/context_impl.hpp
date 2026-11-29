@@ -20,6 +20,11 @@ public:
     RuntimeMode runtime_mode() const noexcept;
     bool is_shutdown() const noexcept;
     Result<void> shutdown();
+    void shutdown_noexcept() noexcept { context_->shutdown(); }
+
+    ShutdownInfo shutdown_info() const { return context_->shutdown_info(); }
+
+    Result<void> finalize();
     Result<std::unique_ptr<Node>> create_node(const NodeOptions& options);
     Result<std::unique_ptr<Clock>> create_clock(ClockType type);
     Result<std::unique_ptr<Timer>> create_timer(Clock& clock, const TimerOptions& options);

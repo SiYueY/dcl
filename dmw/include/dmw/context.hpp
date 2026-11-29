@@ -1,8 +1,10 @@
 #ifndef DMW_CONTEXT_HPP_
 #define DMW_CONTEXT_HPP_
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -19,6 +21,14 @@
 #include "dmw/wait_set.hpp"
 
 namespace dmw {
+
+enum class ShutdownState { Active, ShuttingDown, Shutdown, Destroyed, FaultRetained };
+
+struct ShutdownInfo {
+    ShutdownState state;
+    std::optional<Error> first_error;
+    std::size_t retained_native_roots;
+};
 
 struct ContextOptions {
     std::uint32_t domain_id{0};
@@ -47,6 +57,9 @@ public:
 
     /// Irreversibly transition the runtime from Active to Shutdown.
     Result<void> shutdown();
+    ShutdownInfo shutdown_info() const;
+    /// Release native resources after logical shutdown; live children yield Busy.
+    Result<void> finalize();
 
     /// Create a child only while the Context is active.
     Result<std::unique_ptr<Node>> create_node(const NodeOptions& options);

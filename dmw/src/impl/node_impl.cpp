@@ -16,6 +16,7 @@
 #include "impl/subscriber_impl.hpp"
 #include "impl/qos.hpp"
 #include "impl/process_lifetime.hpp"
+#include "impl/native_endpoint_cleanup.hpp"
 #include "impl/name.hpp"
 #include "impl/client_impl.hpp"
 #include "impl/server_impl.hpp"
@@ -27,40 +28,21 @@ namespace {
 
 void delete_writer_noexcept(
     impl::Context& context, eprosima::fastdds::dds::DataWriter* writer) noexcept {
-    if (writer == nullptr) return;
-    try {
-        context.publisher()->delete_datawriter(writer);
-    } catch (...) {
-        // The Context container is the final ownership barrier for a writer
-        // whose individual deletion cannot be confirmed during rollback.
-    }
+    (void)impl::release_writer(context, writer, [] {});
 }
 
 void delete_reader_noexcept(
     impl::Context& context, eprosima::fastdds::dds::DataReader* reader) noexcept {
-    if (reader == nullptr) return;
-    try {
-        context.subscriber()->delete_datareader(reader);
-    } catch (...) {
-        // See delete_writer_noexcept().
-    }
+    (void)impl::release_reader(context, reader, [] {});
 }
 
 template <typename Listener>
 void delete_writer_listener_noexcept(
     impl::Context& context, eprosima::fastdds::dds::DataWriter* writer,
     std::unique_ptr<Listener>& listener) noexcept {
-    if (writer == nullptr) return;
-    bool detached = false;
-    try {
-        detached =
-            writer->set_listener(nullptr) == eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK;
-        if (detached && listener) listener->close_and_drain();
-        if (detached) context.publisher()->delete_datawriter(writer);
-    } catch (...) {
-        detached = false;
-    }
-    if (!detached) {
+    if (!impl::release_writer(context, writer, [&listener] {
+            if (listener) listener->close_and_drain();
+        })) {
         impl::ProcessLifetime::instance().retain_writer_listener(std::move(listener));
     }
 }
@@ -69,17 +51,9 @@ template <typename Listener>
 void delete_reader_listener_noexcept(
     impl::Context& context, eprosima::fastdds::dds::DataReader* reader,
     std::unique_ptr<Listener>& listener) noexcept {
-    if (reader == nullptr) return;
-    bool detached = false;
-    try {
-        detached =
-            reader->set_listener(nullptr) == eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK;
-        if (detached && listener) listener->close_and_drain();
-        if (detached) context.subscriber()->delete_datareader(reader);
-    } catch (...) {
-        detached = false;
-    }
-    if (!detached) {
+    if (!impl::release_reader(context, reader, [&listener] {
+            if (listener) listener->close_and_drain();
+        })) {
         impl::ProcessLifetime::instance().retain_reader_listener(std::move(listener));
     }
 }
@@ -348,8 +322,8 @@ Result<std::unique_ptr<Publisher>> Node::Impl::create_publisher(
         delete_writer_noexcept(*impl_->context_, writer);
         throw;
     }
-    return Result<std::unique_ptr<Publisher>>::success(
-        std::unique_ptr<Publisher>(new Publisher(std::move(publisher_impl))));
+    return impl_->context_->publish_created(
+        operation, std::unique_ptr<Publisher>(new Publisher(std::move(publisher_impl))));
 }
 
 Result<std::unique_ptr<Subscriber>> Node::Impl::create_subscriber(
@@ -391,8 +365,8 @@ Result<std::unique_ptr<Subscriber>> Node::Impl::create_subscriber(
         delete_reader_noexcept(*impl_->context_, reader);
         throw;
     }
-    return Result<std::unique_ptr<Subscriber>>::success(
-        std::unique_ptr<Subscriber>(new Subscriber(std::move(subscriber_impl))));
+    return impl_->context_->publish_created(
+        operation, std::unique_ptr<Subscriber>(new Subscriber(std::move(subscriber_impl))));
 }
 
 Result<std::unique_ptr<Client>> Node::Impl::create_client(
@@ -472,8 +446,8 @@ Result<std::unique_ptr<Client>> Node::Impl::create_client(
         return Result<std::unique_ptr<Client>>::failure(
             Error(ErrorCode::DDSError, "Client discovery wait registration failed"));
     }
-    return Result<std::unique_ptr<Client>>::success(
-        std::unique_ptr<Client>(new Client(std::move(client_impl))));
+    return impl_->context_->publish_created(
+        operation, std::unique_ptr<Client>(new Client(std::move(client_impl))));
 }
 
 Result<std::unique_ptr<Server>> Node::Impl::create_server(
@@ -547,8 +521,8 @@ Result<std::unique_ptr<Server>> Node::Impl::create_server(
         delete_reader_noexcept(*impl_->context_, reader);
         throw;
     }
-    return Result<std::unique_ptr<Server>>::success(
-        std::unique_ptr<Server>(new Server(std::move(server_impl))));
+    return impl_->context_->publish_created(
+        operation, std::unique_ptr<Server>(new Server(std::move(server_impl))));
 }
 
 Result<std::unique_ptr<ActionClient>> Node::Impl::create_action_client(
@@ -604,8 +578,8 @@ Result<std::unique_ptr<ActionClient>> Node::Impl::create_action_client(
         return Result<std::unique_ptr<ActionClient>>::failure(
             Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
-    return Result<std::unique_ptr<ActionClient>>::success(
-        std::unique_ptr<ActionClient>(new ActionClient(std::move(client_impl))));
+    return impl_->context_->publish_created(
+        operation, std::unique_ptr<ActionClient>(new ActionClient(std::move(client_impl))));
 }
 
 Result<std::unique_ptr<ActionServer>> Node::Impl::create_action_server(
@@ -655,8 +629,8 @@ Result<std::unique_ptr<ActionServer>> Node::Impl::create_action_server(
         return Result<std::unique_ptr<ActionServer>>::failure(
             Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
-    return Result<std::unique_ptr<ActionServer>>::success(
-        std::unique_ptr<ActionServer>(new ActionServer(std::move(server_impl))));
+    return impl_->context_->publish_created(
+        operation, std::unique_ptr<ActionServer>(new ActionServer(std::move(server_impl))));
 }
 
 #undef impl_

@@ -123,6 +123,7 @@ public:
 private:
     GraphMetadataTransport() = default;
 
+    Context* context_{nullptr};
     std::shared_ptr<DiscoveryGraph> graph_;
     Topic topic_;
     eprosima::fastdds::dds::DataWriter* writer_{nullptr};

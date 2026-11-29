@@ -1,9 +1,13 @@
 #ifndef DMW_IMPL__FASTDDS__PROCESS_RUNTIME_HPP_
 #define DMW_IMPL__FASTDDS__PROCESS_RUNTIME_HPP_
 
+#include <cassert>
+#include <cstddef>
 #include <memory>
 #include <mutex>
-#include <vector>
+#include <new>
+#include <type_traits>
+#include <utility>
 
 #include <fastdds/dds/domain/DomainParticipant.hpp>
 #include <fastdds/dds/domain/DomainParticipantListener.hpp>
@@ -11,10 +15,14 @@
 #include <fastdds/dds/subscriber/DataReaderListener.hpp>
 
 #include "impl/discovery_graph.hpp"
+#include "impl/context_outcome.hpp"
+#include "impl/retained_listener.hpp"
 
 namespace dmw {
 
 namespace impl {
+
+class Context;
 
 /// Process-lifetime owner for DDS objects whose deletion was not confirmed.
 ///
@@ -24,80 +32,135 @@ namespace impl {
 /// has process lifetime: quarantined objects are only safe to release at the
 /// Fast DDS process termination barrier.
 class ProcessLifetime final {
+    struct QuarantinedParticipant {
+        eprosima::fastdds::dds::DomainParticipant* participant{nullptr};
+        std::unique_ptr<DiscoveryListener> listener;
+        QuarantinedParticipant* next{nullptr};
+        std::shared_ptr<ContextOutcome> outcome{std::make_shared<ContextOutcome>()};
+        Context* backing{nullptr};
+    };
+
 public:
+    class RootReservation {
+    public:
+        RootReservation() noexcept = default;
+        ~RootReservation() noexcept { reset(); }
+        RootReservation(const RootReservation&) = delete;
+        RootReservation& operator=(const RootReservation&) = delete;
+        RootReservation(RootReservation&& other) noexcept
+        : owner_(std::exchange(other.owner_, nullptr)), node_(std::move(other.node_)) {}
+        RootReservation& operator=(RootReservation&& other) noexcept {
+            if (this != &other) {
+                reset();
+                owner_ = std::exchange(other.owner_, nullptr);
+                node_ = std::move(other.node_);
+            }
+            return *this;
+        }
+        explicit operator bool() const noexcept { return owner_ != nullptr; }
+        const std::shared_ptr<ContextOutcome>& outcome() const noexcept { return node_->outcome; }
+        bool commit() const noexcept {
+            if (owner_ == nullptr) return false;
+            std::lock_guard<std::mutex> lock(owner_->mutex_);
+            return !owner_->fault_latched_;
+        }
+
+    private:
+        friend class ProcessLifetime;
+        RootReservation(
+            ProcessLifetime& owner, std::unique_ptr<QuarantinedParticipant> node) noexcept
+        : owner_(&owner), node_(std::move(node)) {}
+        void reset() noexcept {
+            if (owner_ != nullptr) {
+                {
+                    std::lock_guard<std::mutex> lock(owner_->mutex_);
+                    --owner_->live_roots_;
+                }
+                owner_ = nullptr;
+            }
+            node_.reset();
+        }
+        ProcessLifetime* owner_{nullptr};
+        std::unique_ptr<QuarantinedParticipant> node_;
+    };
+
     static ProcessLifetime& instance() noexcept {
-        static auto* lifetime = new ProcessLifetime();
+        // Immortal storage without a first-use heap allocation in noexcept
+        // cleanup. Its retained native objects must not run static destructors.
+        alignas(ProcessLifetime) static unsigned char storage[sizeof(ProcessLifetime)];
+        static auto* lifetime = new (static_cast<void*>(storage)) ProcessLifetime();
         return *lifetime;
     }
 
-    void retain_participant(
-        eprosima::fastdds::dds::DomainParticipant* participant,
-        std::unique_ptr<DiscoveryListener> listener = {}) noexcept {
-        if (participant == nullptr) return;
-        try {
+    RootReservation reserve_root() {
+        {
             std::lock_guard<std::mutex> lock(mutex_);
-            participants_.push_back(QuarantinedParticipant{participant, std::move(listener)});
-        } catch (...) {
-            // The terminal fallback deliberately leaks all three objects.
-            // This preserves callback and DDS binding validity even if the
-            // quarantine bookkeeping itself cannot allocate.
-            (void)participant;
-            (void)listener.release();
+            if (fault_latched_) return {};
         }
+        auto node = std::make_unique<QuarantinedParticipant>();
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (fault_latched_) return {};
+        ++live_roots_;
+        return RootReservation(*this, std::move(node));
+    }
+
+    void retain_participant(
+        RootReservation reservation, eprosima::fastdds::dds::DomainParticipant* participant,
+        std::unique_ptr<DiscoveryListener> listener = {}, Context* backing = nullptr) noexcept {
+        if (participant == nullptr) return;
+        assert(reservation.owner_ == this && reservation.node_);
+        auto outcome = reservation.node_->outcome;
+        outcome->record_fault();
+        reservation.node_->participant = participant;
+        reservation.node_->listener = std::move(listener);
+        reservation.node_->backing = backing;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            fault_latched_ = true;
+            reservation.node_->next = participants_;
+            participants_ = reservation.node_.release();
+            reservation.owner_ = nullptr;
+            ++retained_roots_;
+        }
+        outcome->retained();
     }
 
     std::size_t quarantined_participant_count() const noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
-        return participants_.size();
+        return retained_roots_;
     }
 
-    void retain_writer_listener(
-        std::unique_ptr<eprosima::fastdds::dds::DataWriterListener> listener) noexcept {
-        if (!listener) return;
-        try {
-            std::lock_guard<std::mutex> lock(mutex_);
-            writer_listeners_.push_back(std::move(listener));
-        } catch (...) {
-            (void)listener.release();
-        }
+    template <class Listener>
+    void retain_writer_listener(std::unique_ptr<Listener> listener) noexcept {
+        retain_listener(std::move(listener));
     }
 
-    void retain_reader_listener(
-        std::unique_ptr<eprosima::fastdds::dds::DataReaderListener> listener) noexcept {
-        if (!listener) return;
-        try {
-            std::lock_guard<std::mutex> lock(mutex_);
-            reader_listeners_.push_back(std::move(listener));
-        } catch (...) {
-            (void)listener.release();
-        }
-    }
-
-    void retain_participant_listener(
-        std::unique_ptr<eprosima::fastdds::dds::DomainParticipantListener> listener) noexcept {
-        if (!listener) return;
-        try {
-            std::lock_guard<std::mutex> lock(mutex_);
-            participant_listeners_.push_back(std::move(listener));
-        } catch (...) {
-            (void)listener.release();
-        }
+    template <class Listener>
+    void retain_reader_listener(std::unique_ptr<Listener> listener) noexcept {
+        retain_listener(std::move(listener));
     }
 
 private:
-    struct QuarantinedParticipant {
-        eprosima::fastdds::dds::DomainParticipant* participant;
-        std::unique_ptr<DiscoveryListener> listener;
-    };
-
+    friend class ProcessLifetimeTestAccess;
     ProcessLifetime() = default;
 
     mutable std::mutex mutex_;
-    std::vector<QuarantinedParticipant> participants_;
-    std::vector<std::unique_ptr<eprosima::fastdds::dds::DataWriterListener>> writer_listeners_;
-    std::vector<std::unique_ptr<eprosima::fastdds::dds::DataReaderListener>> reader_listeners_;
-    std::vector<std::unique_ptr<eprosima::fastdds::dds::DomainParticipantListener>>
-        participant_listeners_;
+    bool fault_latched_{false};
+    std::size_t live_roots_{0};
+    std::size_t retained_roots_{0};
+    QuarantinedParticipant* participants_{nullptr};
+    RetainedListener* listeners_{nullptr};
+
+    template <class Listener>
+    void retain_listener(std::unique_ptr<Listener> listener) noexcept {
+        static_assert(std::is_base_of_v<RetainedListener, Listener>);
+        if (!listener) return;
+        auto* node = static_cast<RetainedListener*>(listener.get());
+        std::lock_guard<std::mutex> lock(mutex_);
+        node->next_ = listeners_;
+        listeners_ = node;
+        (void)listener.release();
+    }
 };
 
 }  // namespace impl

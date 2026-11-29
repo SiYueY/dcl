@@ -264,8 +264,8 @@ Result<std::unique_ptr<GraphEvent>> Context::Impl::create_graph_event() {
     if (!initialized) {
         return Result<std::unique_ptr<GraphEvent>>::failure(std::move(initialized.error()));
     }
-    return Result<std::unique_ptr<GraphEvent>>::success(
-        std::unique_ptr<GraphEvent>(new GraphEvent(std::move(event_impl))));
+    return context_->publish_created(
+        operation, std::unique_ptr<GraphEvent>(new GraphEvent(std::move(event_impl))));
 }
 
 }  // namespace dmw

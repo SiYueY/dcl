@@ -14,7 +14,9 @@ inline std::chrono::steady_clock::time_point saturating_steady_add(
 
     using WideDuration = std::chrono::duration<long double>;
     const WideDuration requested(duration);
-    const WideDuration available(std::chrono::steady_clock::time_point::max() - base);
+    const auto available =
+        WideDuration(std::chrono::steady_clock::time_point::max().time_since_epoch()) -
+        WideDuration(base.time_since_epoch());
     if (requested >= available) return std::chrono::steady_clock::time_point::max();
 
     return base + std::chrono::duration_cast<std::chrono::steady_clock::duration>(duration);

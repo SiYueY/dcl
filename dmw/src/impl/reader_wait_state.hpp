@@ -66,7 +66,8 @@ public:
     /// Failure remains a conservative Context-teardown retention; no raw DDS
     /// pointer is released until Fast DDS confirms deletion.
     void complete_deferred_delete() noexcept {
-        if (lifecycle.load(std::memory_order_acquire) != Lifecycle::DeleteDeferredByWaitSet ||
+        if (context_->has_native_fault() ||
+            lifecycle.load(std::memory_order_acquire) != Lifecycle::DeleteDeferredByWaitSet ||
             wait_set_id.load(std::memory_order_acquire) != 0) {
             return;
         }
