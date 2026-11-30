@@ -9,6 +9,10 @@
 
 namespace dmw {
 
+Result<EffectiveDeployment> Context::effective_deployment() const {
+    return impl_->effective_deployment();
+}
+
 Result<std::unique_ptr<Context>> Context::create(const ContextOptions& options) {
     return Impl::create(options);
 }

@@ -19,6 +19,7 @@
 namespace dmw {
 
 Client::Impl::~Impl() noexcept {
+    cleanup_ = context_->acquire_cleanup();
     service_subscription_.close_and_drain();
     if (shutdown_callback_id_ != 0) {
         context_->unregister_shutdown_callback(shutdown_callback_id_);
@@ -206,8 +207,7 @@ Result<bool> Client::Impl::wait_for_service(
 
         std::unique_lock lock(state->mutex);
         if (context_->is_shutdown()) {
-            return Result<bool>::failure(
-                Error(ErrorCode::ContextShutdown, "Context is shut down"));
+            return Result<bool>::failure(Error(ErrorCode::ContextShutdown, "Context is shut down"));
         }
         if (state->interrupted(token)) {
             return Result<bool>::failure(

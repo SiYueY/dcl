@@ -133,6 +133,24 @@ int main() {
     assert(second_state->is_shutdown_complete());
     assert(shutdown_notifications.load(std::memory_order_relaxed) == 1);
 
+    // Pure state coverage for a fault found during deferred cleanup after an
+    // earlier logical shutdown. Safety transfer does not retire the actor.
+    auto cleanup_outcome = std::make_shared<dmw::impl::ContextOutcome>();
+    auto cleanup_state = std::make_shared<dmw::impl::Context>(
+        nullptr, nullptr, nullptr, nullptr, 19U, dmw::RuntimeMode::DDS,
+        eprosima::fastdds::dds::DATAWRITER_QOS_DEFAULT,
+        eprosima::fastdds::dds::DATAREADER_QOS_DEFAULT,
+        std::make_shared<dmw::impl::DiscoveryGraph>(), cleanup_outcome);
+    cleanup_state->shutdown();
+    auto cleanup = cleanup_state->acquire_cleanup();
+    cleanup_state->record_native_fault();
+    cleanup_outcome->retained();  // Simulated safety transfer; no native object exists.
+    assert(!cleanup_state->is_logically_terminal());
+    assert(!cleanup_state->is_shutdown_complete());
+    cleanup = {};
+    assert(cleanup_state->is_logically_terminal());
+    assert(cleanup_state->shutdown_info().state == dmw::ShutdownState::FaultRetained);
+
     eprosima::fastrtps::rtps::GuidPrefix_t prefix;
     prefix.value[0] = 42;
     const auto graph = second_state->discovery_graph();

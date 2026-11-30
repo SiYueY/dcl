@@ -52,7 +52,8 @@ std::string candidate_composition_key(RuntimeMode mode, const EndpointCandidate&
     // isolated rather than allowing it to compose with a different Node.
     if (mode == RuntimeMode::ROS2) {
         return std::string("?") + std::string(
-            reinterpret_cast<const char*>(candidate.gid.data.data()), candidate.gid.data.size());
+                                      reinterpret_cast<const char*>(candidate.gid.data.data()),
+                                      candidate.gid.data.size());
     }
     return {};
 }
@@ -139,11 +140,11 @@ std::vector<ActionCandidate> compose_action_candidates(
         const NormalizedEndpointName normalized{candidate.logical_name, candidate.role};
         const auto classified = classify_action_endpoint(normalized);
         if (!classified) continue;
-        auto& group = groups[candidate.participant_key + "|" + classified->action_name + "|" +
-                             candidate_composition_key(mode, candidate)];
+        auto& group = groups
+            [candidate.participant_key + "|" + classified->action_name + "|" +
+             candidate_composition_key(mode, candidate)];
         group.action_name = classified->action_name;
-        group.endpoints.insert(
-            {ActionRoleKey{classified->role, candidate.native_kind}, candidate});
+        group.endpoints.insert({ActionRoleKey{classified->role, candidate.native_kind}, candidate});
     }
 
     std::vector<ActionCandidate> result;
@@ -171,10 +172,10 @@ std::vector<ActionCandidate> compose_action_candidates(
         if (send_goal_reader && send_goal_writer && cancel_goal_reader && cancel_goal_writer &&
             get_result_reader && get_result_writer && feedback_writer && status_writer) {
             candidate.has_server = true;
-            candidate.server_gids = {
-                send_goal_reader->gid, send_goal_writer->gid, cancel_goal_reader->gid,
-                cancel_goal_writer->gid, get_result_reader->gid, get_result_writer->gid,
-                feedback_writer->gid, status_writer->gid};
+            candidate.server_gids = {send_goal_reader->gid,   send_goal_writer->gid,
+                                     cancel_goal_reader->gid, cancel_goal_writer->gid,
+                                     get_result_reader->gid,  get_result_writer->gid,
+                                     feedback_writer->gid,    status_writer->gid};
             if (send_goal_reader->has_node) {
                 candidate.server_node_name = send_goal_reader->node_name;
                 candidate.server_node_namespace = send_goal_reader->node_namespace;
@@ -201,10 +202,14 @@ std::vector<ActionCandidate> compose_action_candidates(
             get_result_response_reader && feedback_reader && status_reader) {
             candidate.has_client = true;
             candidate.client_gids = {
-                send_goal_request_writer->gid, send_goal_response_reader->gid,
-                cancel_goal_request_writer->gid, cancel_goal_response_reader->gid,
-                get_result_request_writer->gid, get_result_response_reader->gid,
-                feedback_reader->gid, status_reader->gid};
+                send_goal_request_writer->gid,
+                send_goal_response_reader->gid,
+                cancel_goal_request_writer->gid,
+                cancel_goal_response_reader->gid,
+                get_result_request_writer->gid,
+                get_result_response_reader->gid,
+                feedback_reader->gid,
+                status_reader->gid};
             if (send_goal_request_writer->has_node) {
                 candidate.client_node_name = send_goal_request_writer->node_name;
                 candidate.client_node_namespace = send_goal_request_writer->node_namespace;
@@ -234,7 +239,7 @@ const EndpointCandidate* find_endpoint(
 
 bool qos_compatible(const Qos& publisher, const Qos& subscriber) {
     const auto compatibility = check_qos_compatibility(publisher, subscriber);
-    return compatibility && compatibility.value().compatibility != QosCompatibility::Incompatible;
+    return compatibility.compatibility != QosCompatibility::Incompatible;
 }
 
 bool action_server_composition_complete(
@@ -242,31 +247,32 @@ bool action_server_composition_complete(
     const ActionEndpointNames& names, const ActionEndpointTypes& types, RuntimeMode mode,
     const std::string& composition_key, const ActionClientEndpointQos* client_qos) {
     const auto* send_goal_request = find_endpoint(
-               candidates, participant, names.send_goal, GraphEndpointRole::ServiceRequest,
-               EndpointKind::Reader, types.send_goal_request, mode, composition_key);
+        candidates, participant, names.send_goal, GraphEndpointRole::ServiceRequest,
+        EndpointKind::Reader, types.send_goal_request, mode, composition_key);
     const auto* send_goal_response = find_endpoint(
-               candidates, participant, names.send_goal, GraphEndpointRole::ServiceResponse,
-               EndpointKind::Writer, types.send_goal_response, mode, composition_key);
+        candidates, participant, names.send_goal, GraphEndpointRole::ServiceResponse,
+        EndpointKind::Writer, types.send_goal_response, mode, composition_key);
     const auto* cancel_goal_request = find_endpoint(
-               candidates, participant, names.cancel_goal, GraphEndpointRole::ServiceRequest,
-               EndpointKind::Reader, types.cancel_goal_request, mode, composition_key);
+        candidates, participant, names.cancel_goal, GraphEndpointRole::ServiceRequest,
+        EndpointKind::Reader, types.cancel_goal_request, mode, composition_key);
     const auto* cancel_goal_response = find_endpoint(
-               candidates, participant, names.cancel_goal, GraphEndpointRole::ServiceResponse,
-               EndpointKind::Writer, types.cancel_goal_response, mode, composition_key);
+        candidates, participant, names.cancel_goal, GraphEndpointRole::ServiceResponse,
+        EndpointKind::Writer, types.cancel_goal_response, mode, composition_key);
     const auto* get_result_request = find_endpoint(
-               candidates, participant, names.get_result, GraphEndpointRole::ServiceRequest,
-               EndpointKind::Reader, types.get_result_request, mode, composition_key);
+        candidates, participant, names.get_result, GraphEndpointRole::ServiceRequest,
+        EndpointKind::Reader, types.get_result_request, mode, composition_key);
     const auto* get_result_response = find_endpoint(
-               candidates, participant, names.get_result, GraphEndpointRole::ServiceResponse,
-               EndpointKind::Writer, types.get_result_response, mode, composition_key);
+        candidates, participant, names.get_result, GraphEndpointRole::ServiceResponse,
+        EndpointKind::Writer, types.get_result_response, mode, composition_key);
     const auto* feedback = find_endpoint(
-               candidates, participant, names.feedback, GraphEndpointRole::Topic,
-               EndpointKind::Writer, types.feedback, mode, composition_key);
+        candidates, participant, names.feedback, GraphEndpointRole::Topic, EndpointKind::Writer,
+        types.feedback, mode, composition_key);
     const auto* status = find_endpoint(
-               candidates, participant, names.status, GraphEndpointRole::Topic,
-               EndpointKind::Writer, types.status, mode, composition_key);
+        candidates, participant, names.status, GraphEndpointRole::Topic, EndpointKind::Writer,
+        types.status, mode, composition_key);
     if (!(send_goal_request && send_goal_response && cancel_goal_request && cancel_goal_response &&
-          get_result_request && get_result_response && feedback && status)) return false;
+          get_result_request && get_result_response && feedback && status))
+        return false;
     if (!client_qos) return true;
     return qos_compatible(client_qos->send_goal_request_writer, send_goal_request->qos) &&
            qos_compatible(send_goal_response->qos, client_qos->send_goal_response_reader) &&
@@ -302,7 +308,8 @@ bool has_action_server(
     std::set<std::string> participants;
     for (const auto& candidate : candidates) participants.insert(candidate.participant_key);
     for (const auto& participant : participants) {
-        if (participant_has_action_server(candidates, participant, names, types, mode, client_qos)) return true;
+        if (participant_has_action_server(candidates, participant, names, types, mode, client_qos))
+            return true;
     }
     return false;
 }

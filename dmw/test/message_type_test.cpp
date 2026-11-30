@@ -43,8 +43,7 @@ public:
 #else
         constexpr auto cdr_version = eprosima::fastcdr::Cdr::DDS_CDR;
 #endif
-        eprosima::fastcdr::Cdr cdr(
-            buffer, eprosima::fastcdr::Cdr::DEFAULT_ENDIAN, cdr_version);
+        eprosima::fastcdr::Cdr cdr(buffer, eprosima::fastcdr::Cdr::DEFAULT_ENDIAN, cdr_version);
         cdr.serialize_encapsulation();
         cdr << *static_cast<int*>(data);
 #if FASTCDR_VERSION_MAJOR >= 2
@@ -63,8 +62,7 @@ public:
 #else
         constexpr auto cdr_version = eprosima::fastcdr::Cdr::DDS_CDR;
 #endif
-        eprosima::fastcdr::Cdr cdr(
-            buffer, eprosima::fastcdr::Cdr::DEFAULT_ENDIAN, cdr_version);
+        eprosima::fastcdr::Cdr cdr(buffer, eprosima::fastcdr::Cdr::DEFAULT_ENDIAN, cdr_version);
         cdr.read_encapsulation();
         cdr >> *static_cast<int*>(data);
         return true;
@@ -189,9 +187,9 @@ int main() {
     // therefore allowed to share the same Topic object.
     {
         dmw::Qos reliable_qos;
-        reliable_qos.reliable();
+        assert(reliable_qos.set_reliability(dmw::ReliabilityKind::Reliable));
         dmw::Qos best_effort_qos;
-        best_effort_qos.best_effort();
+        assert(best_effort_qos.set_reliability(dmw::ReliabilityKind::BestEffort));
         auto reliable_publisher = node.value()->create_publisher(
             generated.value(), "endpoint_qos_is_not_topic_qos", reliable_qos);
         assert(reliable_publisher);
@@ -807,7 +805,9 @@ int main() {
     assert(capacity_reattach_wait_result && *capacity_reattach_wait_result);
     assert(capacity_reattach_wait_result->value().status() == dmw::WaitStatus::Ready);
     assert(capacity_reattach_wait_result->value().ready().size() == 1);
-    assert(capacity_reattach_wait_result->value().ready().front().registration == capacity_wait_token.value());
+    assert(
+        capacity_reattach_wait_result->value().ready().front().registration ==
+        capacity_wait_token.value());
     bool second_capacity_taken = false;
     for (int attempt = 0; attempt < 30 && !second_capacity_taken; ++attempt) {
         auto take =
@@ -864,7 +864,7 @@ int main() {
         conflict_node.value()->create_publisher(generated.value(), "fingerprint", dmw::Qos{});
     assert(conflict_publisher);
     dmw::Qos conflicting_topic_qos;
-    conflicting_topic_qos.reliable();
+    assert(conflicting_topic_qos.set_reliability(dmw::ReliabilityKind::Reliable));
     auto differently_configured_subscriber = conflict_node.value()->create_subscriber(
         generated.value(), "fingerprint", conflicting_topic_qos);
     assert(differently_configured_subscriber);

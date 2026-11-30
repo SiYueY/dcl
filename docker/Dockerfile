@@ -58,7 +58,10 @@ RUN apt-get update \
         git \
         iproute2 \
         iputils-ping \
+        libssl-dev \
+        libtinyxml2-dev \
         ninja-build \
+        pkg-config \
         procps \
         python3-colcon-common-extensions \
         python3-rosdep \

@@ -1,8 +1,10 @@
 #include "impl/context_impl.hpp"
 
+#include <cassert>
 #include <memory>
 #include <string>
 #include <utility>
+#include <unordered_set>
 
 #include <fastdds/dds/domain/DomainParticipant.hpp>
 #include <fastdds/dds/domain/DomainParticipantFactory.hpp>
@@ -14,12 +16,16 @@
 #include "dmw/error.hpp"
 #include "dmw/fastdds/message_type.hpp"
 #include "impl/context.hpp"
+#include "impl/history_limits.hpp"
 #include "impl/process_lifetime.hpp"
 #include "impl/return_code.hpp"
 #include "impl/clock_impl.hpp"
 #include "impl/guard_condition_impl.hpp"
 #include "impl/name.hpp"
+#include "impl/native_deployment.hpp"
+#include "impl/remap.hpp"
 #include "impl/node_impl.hpp"
+#include "impl/parameter_store.hpp"
 #include "impl/timer_impl.hpp"
 
 namespace dmw {
@@ -131,13 +137,15 @@ Context::Context(
     std::uint32_t domain_id, RuntimeMode runtime_mode,
     eprosima::fastdds::dds::DataWriterQos writer_qos_baseline,
     eprosima::fastdds::dds::DataReaderQos reader_qos_baseline,
-    std::shared_ptr<DiscoveryGraph> discovery_graph, std::shared_ptr<ContextOutcome> outcome)
+    std::shared_ptr<DiscoveryGraph> discovery_graph, std::shared_ptr<ContextOutcome> outcome,
+    EffectiveDeployment deployment)
 : factory_(factory),
   participant_(participant),
   publisher_(publisher),
   subscriber_(subscriber),
   domain_id_(domain_id),
   runtime_mode_(runtime_mode),
+  deployment_(std::move(deployment)),
   writer_qos_baseline_(std::move(writer_qos_baseline)),
   reader_qos_baseline_(std::move(reader_qos_baseline)),
   discovery_graph_(std::move(discovery_graph)),
@@ -222,6 +230,10 @@ void Context::finalize_native() noexcept {
 
 Result<void> Context::install_graph_metadata_transport() {
     if (runtime_mode_ != RuntimeMode::ROS2) return Result<void>::success();
+    const auto operation = try_acquire_operation();
+    if (!operation) {
+        return Result<void>::failure(Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    }
     auto transport = GraphMetadataTransport::create(*this, discovery_graph_);
     if (!transport) {
         return Result<void>::failure(std::move(transport.error()));
@@ -230,20 +242,19 @@ Result<void> Context::install_graph_metadata_transport() {
     // Every committed local graph change republishes the complete participant
     // snapshot; the payload is self-contained, so no delta replay is needed.
     const std::weak_ptr<GraphMetadataTransport> weak_transport = graph_metadata_;
-    graph_metadata_subscription_ = discovery_graph_->subscribe(
-        [weak_transport](std::uint64_t) {
-            // A remote snapshot only changes remote state, so it must not
-            // trigger a republish of our own snapshot (and must never publish
-            // from the Fast DDS listener thread).
-            if (graph_metadata_remote_update_in_progress()) return;
-            if (const auto transport = weak_transport.lock()) {
-                transport->publish_local_snapshot();
-            }
-        });
+    graph_metadata_subscription_ = discovery_graph_->subscribe([weak_transport](std::uint64_t) {
+        // A remote snapshot only changes remote state, so it must not
+        // trigger a republish of our own snapshot (and must never publish
+        // from the Fast DDS listener thread).
+        if (graph_metadata_remote_update_in_progress()) return;
+        if (const auto transport = weak_transport.lock()) {
+            transport->publish_local_snapshot();
+        }
+    });
     if (!graph_metadata_subscription_) {
-        graph_metadata_.reset();
-        return Result<void>::failure(
-            Error(ErrorCode::ResourceExhausted, "DiscoveryGraph rejected the metadata subscription"));
+        close_graph_metadata_transport();
+        return Result<void>::failure(Error(
+            ErrorCode::ResourceExhausted, "DiscoveryGraph rejected the metadata subscription"));
     }
     graph_metadata_->publish_local_snapshot();
     return Result<void>::success();
@@ -251,6 +262,7 @@ Result<void> Context::install_graph_metadata_transport() {
 
 void Context::close_graph_metadata_transport() noexcept {
     graph_metadata_subscription_ = DiscoveryGraph::Subscription{};
+    if (graph_metadata_) graph_metadata_->close();
     graph_metadata_.reset();
 }
 
@@ -360,6 +372,30 @@ Context::OperationGuard& Context::OperationGuard::operator=(OperationGuard&& oth
     return *this;
 }
 
+Result<eprosima::fastdds::dds::DataWriterQos> Context::writer_qos(
+    const MessageType& type, const Qos& requested) const {
+    auto qos = to_writer_qos(requested, runtime_mode_, writer_qos_baseline_);
+    if (!qos) return qos;
+    auto result = apply_history_count_limits(
+        qos.value(), deployment_.native_limits,
+        dmw::fastdds::MessageTypeAdapter::type_support(type)->m_isGetKeyDefined,
+        requested.max_blocking_time());
+    if (!result) return decltype(qos)::failure(std::move(result.error()));
+    return qos;
+}
+
+Result<eprosima::fastdds::dds::DataReaderQos> Context::reader_qos(
+    const MessageType& type, const Qos& requested) const {
+    auto qos = to_reader_qos(requested, runtime_mode_, reader_qos_baseline_);
+    if (!qos) return qos;
+    auto result = apply_history_count_limits(
+        qos.value(), deployment_.native_limits,
+        dmw::fastdds::MessageTypeAdapter::type_support(type)->m_isGetKeyDefined,
+        requested.max_blocking_time());
+    if (!result) return decltype(qos)::failure(std::move(result.error()));
+    return qos;
+}
+
 Context::OperationGuard Context::try_acquire_operation() noexcept {
     std::lock_guard lock(operation_mutex_);
     if (is_shutdown()) {
@@ -372,6 +408,62 @@ Context::OperationGuard Context::try_acquire_operation() noexcept {
 bool Context::try_commit_creation(const OperationGuard& creation) noexcept {
     std::lock_guard lock(operation_mutex_);
     return creation.context_ == this && !is_shutdown();
+}
+
+Context::OperationGuard Context::acquire_cleanup() noexcept {
+    std::lock_guard lock(operation_mutex_);
+    ++active_operations_;
+    return OperationGuard(this);
+}
+
+EntityReservation::~EntityReservation() noexcept { reset(); }
+
+EntityReservation& EntityReservation::operator=(EntityReservation&& other) noexcept {
+    if (this != &other) {
+        reset();
+        context_ = std::exchange(other.context_, nullptr);
+        kind_ = other.kind_;
+        count_ = other.count_;
+    }
+    return *this;
+}
+
+void EntityReservation::reset() noexcept {
+    if (context_) {
+        context_->release_entities(kind_, count_);
+        context_ = nullptr;
+    }
+}
+
+Result<EntityReservation> Context::reserve_entities(EntityKind kind, std::size_t count) {
+    std::lock_guard lock(operation_mutex_);
+    if (is_shutdown()) {
+        return Result<EntityReservation>::failure(
+            Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    }
+    if (count == 0 || (kind != EntityKind::Node && kind != EntityKind::Endpoint)) {
+        return Result<EntityReservation>::failure(
+            Error(ErrorCode::InvalidArgument, "Invalid entity reservation"));
+    }
+    auto& used = kind == EntityKind::Node ? reserved_nodes_ : reserved_endpoints_;
+    const auto limit = kind == EntityKind::Node ? deployment_.native_limits.max_nodes
+                                                : deployment_.native_limits.max_endpoints;
+    if (count > limit - used) {
+        return Result<EntityReservation>::failure(
+            Error(ErrorCode::ResourceExhausted, "Context entity quota is exhausted"));
+    }
+    used += count;
+    return Result<EntityReservation>::success(EntityReservation(*this, kind, count));
+}
+
+void Context::release_entities(EntityKind kind, std::size_t count) noexcept {
+    std::lock_guard lock(operation_mutex_);
+    // A failed release transfers the native root to its safety owner. Its
+    // native entities remain charged instead of making capacity reusable.
+    if (outcome_->has_fault()) return;
+    auto& used = kind == EntityKind::Node ? reserved_nodes_ : reserved_endpoints_;
+    assert(used >= count);
+    used -= count;
 }
 
 void Context::complete_shutdown_if_drained() noexcept {
@@ -444,7 +536,9 @@ void Context::record_native_fault() noexcept {
     {
         // Fault closure and factory publication share the admission domain.
         std::lock_guard lock(operation_mutex_);
-        outcome_->record_fault();
+        const bool pending_work = active_operations_ != 0;
+        outcome_->record_fault(pending_work);
+        if (pending_work) shutdown_complete_.store(false, std::memory_order_release);
         shutdown_.store(true, std::memory_order_release);
     }
     // Serialize the root transfer against explicit finalization. The transfer
@@ -716,19 +810,20 @@ void Context::release_type(std::string type_name) noexcept {
 }  // namespace impl
 
 Result<std::unique_ptr<Context>> Context::Impl::create(const ContextOptions& options) {
+    if (options.runtime_mode != RuntimeMode::DDS && options.runtime_mode != RuntimeMode::ROS2) {
+        return Result<std::unique_ptr<Context>>::failure(
+            Error(ErrorCode::InvalidArgument, "Invalid RuntimeMode"));
+    }
     auto reservation = impl::ProcessLifetime::instance().reserve_root();
     if (!reservation) {
         return Result<std::unique_ptr<Context>>::failure(
             Error(ErrorCode::ProtocolFault, "Native resource fault prevents new Context creation"));
     }
-    auto* factory = eprosima::fastdds::dds::DomainParticipantFactory::get_instance();
-    eprosima::fastdds::dds::DomainParticipantQos qos;
-    if (options.runtime_mode == RuntimeMode::ROS2) {
-        qos.wire_protocol().builtin.readerHistoryMemoryPolicy =
-            eprosima::fastrtps::rtps::PREALLOCATED_WITH_REALLOC_MEMORY_MODE;
-        qos.wire_protocol().builtin.writerHistoryMemoryPolicy =
-            eprosima::fastrtps::rtps::PREALLOCATED_WITH_REALLOC_MEMORY_MODE;
-    }
+    auto deployment =
+        impl::prepare_deployment(options.deployment, options.native_limits, options.runtime_mode);
+    if (!deployment)
+        return Result<std::unique_ptr<Context>>::failure(std::move(deployment.error()));
+    auto& qos = deployment.value().qos;
     if (!options.participant_name.empty()) {
         qos.name(options.participant_name);
     }
@@ -737,8 +832,26 @@ Result<std::unique_ptr<Context>> Context::Impl::create(const ContextOptions& opt
     auto participant_listener = std::make_unique<impl::DiscoveryListener>(discovery_graph);
     participant_listener->activate();
 
-    auto* participant =
-        factory->create_participant(options.domain_id, qos, participant_listener.get());
+    eprosima::fastdds::dds::DomainParticipantFactory* factory;
+    eprosima::fastdds::dds::DomainParticipant* participant;
+    bool native_creation_started = false;
+    try {
+        // Fast DDS 2.6 loads factory defaults on first use without its own
+        // load-once mutex. Serialize DCL factory configuration transactions.
+        // This is independent of the process retention/admission mutex.
+        static std::mutex factory_configuration_mutex;
+        std::lock_guard lock(factory_configuration_mutex);
+        factory = eprosima::fastdds::dds::DomainParticipantFactory::get_instance();
+        native_creation_started = true;
+        participant =
+            factory->create_participant(options.domain_id, qos, participant_listener.get());
+    } catch (...) {
+        if (native_creation_started) {
+            impl::ProcessLifetime::instance().retain_unknown_participant(
+                std::move(reservation), std::move(participant_listener));
+        }
+        throw;
+    }
     if (participant == nullptr) {
         return Result<std::unique_ptr<Context>>::failure(
             Error(ErrorCode::DDSError, "Fast DDS failed to create a DomainParticipant"));
@@ -768,7 +881,8 @@ Result<std::unique_ptr<Context>> Context::Impl::create(const ContextOptions& opt
         new impl::Context(
             factory, participant, publisher, subscriber, options.domain_id, options.runtime_mode,
             std::move(writer_qos_baseline), std::move(reader_qos_baseline),
-            std::move(discovery_graph), reservation.outcome()),
+            std::move(discovery_graph), reservation.outcome(),
+            std::move(deployment.value().effective)),
         &impl::Context::destroy);
     // The listener was installed atomically with participant creation.  Only
     // after Context allocation succeeds do we transfer callback ownership.
@@ -817,25 +931,29 @@ Result<std::unique_ptr<Node>> Context::Impl::create_node(const NodeOptions& opti
     std::string node_namespace = options.node_namespace;
     std::vector<RemapRule> remaps;
     std::vector<ParameterOverride> parameter_overrides;
+    std::unordered_set<std::string> explicit_names;
+    for (const auto& parameter : options.parameter_overrides) {
+        auto valid = impl::validate_parameter_name(parameter.name);
+        if (!valid) return Result<std::unique_ptr<Node>>::failure(std::move(valid.error()));
+        if (!explicit_names.insert(parameter.name).second)
+            return Result<std::unique_ptr<Node>>::failure(
+                Error(ErrorCode::InvalidArgument, "Duplicate explicit parameter override"));
+    }
+    // Name remapping is local-first and first-match. Parameter overrides use
+    // their separate global-then-local last-wins contract.
+    remaps = options.arguments.remaps();
     if (options.use_global_arguments) {
-        node_name = arguments_.node_name_remap().empty() ? node_name
-                                                          : std::string(arguments_.node_name_remap());
-        node_namespace = arguments_.namespace_remap().empty()
-                             ? node_namespace
-                             : std::string(arguments_.namespace_remap());
-        remaps = arguments_.remaps();
+        remaps.insert(remaps.end(), arguments_.remaps().begin(), arguments_.remaps().end());
         parameter_overrides = arguments_.parameter_overrides();
     }
-    if (!options.arguments.node_name_remap().empty())
-        node_name = std::string(options.arguments.node_name_remap());
-    if (!options.arguments.namespace_remap().empty())
-        node_namespace = std::string(options.arguments.namespace_remap());
-    remaps.insert(remaps.end(), options.arguments.remaps().begin(), options.arguments.remaps().end());
+    if (const auto mapped = impl::special_remap(remaps, node_name, true)) node_name = *mapped;
+    if (const auto mapped = impl::special_remap(remaps, node_name, false)) node_namespace = *mapped;
     parameter_overrides.insert(
         parameter_overrides.end(), options.arguments.parameter_overrides().begin(),
         options.arguments.parameter_overrides().end());
-    if (node_name.empty() || impl::has_invalid_name_syntax(node_name) ||
-        node_name.find('/') != std::string::npos) {
+    for (const auto& parameter : options.parameter_overrides)
+        parameter_overrides.push_back({parameter.name, parameter.value, {}});
+    if (!impl::valid_name_token(node_name)) {
         return Result<std::unique_ptr<Node>>::failure(
             Error(ErrorCode::InvalidName, "Node name contains unsupported syntax"));
     }
@@ -843,15 +961,25 @@ Result<std::unique_ptr<Node>> Context::Impl::create_node(const NodeOptions& opti
     if (!normalized_namespace) {
         return Result<std::unique_ptr<Node>>::failure(std::move(normalized_namespace.error()));
     }
+    if (normalized_namespace.value() != "/" &&
+        !impl::valid_remap_name(normalized_namespace.value())) {
+        return Result<std::unique_ptr<Node>>::failure(
+            Error(ErrorCode::InvalidName, "Invalid Node namespace"));
+    }
     const auto operation = context_->try_acquire_operation();
     if (!operation) {
         return Result<std::unique_ptr<Node>>::failure(
             Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
 
+    auto entities = context_->reserve_entities(impl::EntityKind::Node, 1);
+    if (!entities) return Result<std::unique_ptr<Node>>::failure(std::move(entities.error()));
+
+    auto node_entities = std::make_shared<impl::EntityReservation>(std::move(entities.value()));
     auto node_impl = std::make_unique<Node::Impl>(
         context_, std::move(node_name), std::move(normalized_namespace.value()), std::move(remaps),
         std::move(parameter_overrides), options.allow_undeclared_parameters);
+    node_impl->adopt_entity_reservation(std::move(node_entities));
     if (!node_impl->graph_registered()) {
         return Result<std::unique_ptr<Node>>::failure(
             Error(ErrorCode::DDSError, "Failed to register Node in the discovery graph"));

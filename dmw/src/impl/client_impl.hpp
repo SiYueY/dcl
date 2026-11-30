@@ -68,6 +68,14 @@ public:
     }
     ~Impl() noexcept;
 
+    void retain_node_entities(std::shared_ptr<impl::EntityReservation> reservation) noexcept {
+        node_entities_ = std::move(reservation);
+    }
+
+    void adopt_entity_reservation(impl::EntityReservation reservation) noexcept {
+        entities_ = std::move(reservation);
+    }
+
     std::string_view service_name() const noexcept { return service_name_; }
     Result<RequestId> write_request(const void* request);
     Result<bool> read_response(void* response, RequestId& request_id);
@@ -87,6 +95,9 @@ public:
 
 private:
     std::shared_ptr<impl::Context> context_;
+    impl::Context::OperationGuard cleanup_;
+    std::shared_ptr<impl::EntityReservation> node_entities_;
+    impl::EntityReservation entities_;
     std::string service_name_;
     MessageType response_type_;
     std::shared_ptr<impl::RequestState> request_state_;

@@ -3,236 +3,102 @@
 
 #include <chrono>
 #include <cstddef>
-#include <exception>
 #include <string>
 
-#include "dmw/error.hpp"
 #include "dmw/result.hpp"
+#include "dmw/visibility_control.hpp"
 
 namespace dmw {
+namespace impl {
+class QosAccess;
+}
 
-enum class HistoryPolicy { SystemDefault, KeepLast, KeepAll };
+enum class HistoryKind { SystemDefault, KeepLast, KeepAll, Unknown };
+enum class ReliabilityKind { SystemDefault, BestEffort, Reliable, Unknown };
+enum class DurabilityKind { SystemDefault, Volatile, TransientLocal, Unknown };
+enum class LivelinessKind { SystemDefault, Automatic, ManualByTopic, Unknown };
 
-enum class ReliabilityPolicy { SystemDefault, Reliable, BestEffort };
+struct HistoryPolicy {
+    HistoryKind kind;
+    std::size_t depth;
+};
 
-enum class DurabilityPolicy { SystemDefault, Volatile, TransientLocal };
-
-enum class LivelinessPolicy { SystemDefault, Automatic, ManualByTopic };
-
-/// Duration value used by QoS policies without magic sentinel values.
-class QosDuration {
+/// Unknown is produced only by reverse mapping unavailable native information.
+class DMW_PUBLIC QosDuration {
 public:
-    enum class Kind { SystemDefault, Infinite, Finite };
-
-    static QosDuration system_default() noexcept {
-        return QosDuration(Kind::SystemDefault, std::chrono::nanoseconds::zero());
-    }
-
-    static QosDuration infinite() noexcept {
-        return QosDuration(Kind::Infinite, std::chrono::nanoseconds::zero());
-    }
-
-    static Result<QosDuration> finite(std::chrono::nanoseconds value) {
-        if (value < std::chrono::nanoseconds::zero()) {
-            return Result<QosDuration>::failure(
-                Error(ErrorCode::InvalidArgument, "QoS duration must not be negative"));
-        }
-        return Result<QosDuration>::success(QosDuration(Kind::Finite, value));
-    }
-
+    enum class Kind { SystemDefault, Infinite, Finite, Unknown };
+    static QosDuration system_default() noexcept;
+    static QosDuration infinite() noexcept;
+    static Result<QosDuration> finite(std::chrono::nanoseconds value);
     Kind kind() const noexcept { return kind_; }
 
-    std::chrono::nanoseconds value() const noexcept {
-        if (kind_ != Kind::Finite) {
-            std::terminate();
-        }
-        return value_;
-    }
+    std::chrono::nanoseconds value() const;
 
 private:
+    friend class impl::QosAccess;
     QosDuration(Kind kind, std::chrono::nanoseconds value) noexcept : kind_(kind), value_(value) {}
 
     Kind kind_;
     std::chrono::nanoseconds value_;
 };
 
-/// Middleware-neutral QoS descriptor.
-class Qos {
+/// Middleware-neutral requested or observed QoS value.
+class DMW_PUBLIC Qos {
 public:
     Qos() = default;
-
-    static Qos system_default() { return Qos(); }
-
-    static Qos ros2_default() {
-        Qos qos;
-        qos.history_ = HistoryPolicy::KeepLast;
-        qos.depth_ = 10;
-        qos.reliability_ = ReliabilityPolicy::Reliable;
-        qos.durability_ = DurabilityPolicy::Volatile;
-        return qos;
-    }
-
-    static Qos ros2_services_default() { return ros2_default(); }
-
-    static Qos ros2_sensor_data() {
-        Qos qos;
-        qos.history_ = HistoryPolicy::KeepLast;
-        qos.depth_ = 5;
-        qos.reliability_ = ReliabilityPolicy::BestEffort;
-        qos.durability_ = DurabilityPolicy::Volatile;
-        return qos;
-    }
-
-    static Qos ros2_parameters() {
-        Qos qos;
-        qos.history_ = HistoryPolicy::KeepLast;
-        qos.depth_ = 1000;
-        qos.reliability_ = ReliabilityPolicy::Reliable;
-        qos.durability_ = DurabilityPolicy::Volatile;
-        return qos;
-    }
-
-    static Qos ros2_parameter_events() { return ros2_parameters(); }
-
-    static Qos ros2_action_status_default() {
-        Qos qos;
-        qos.history_ = HistoryPolicy::KeepLast;
-        qos.depth_ = 1;
-        qos.reliability_ = ReliabilityPolicy::Reliable;
-        qos.durability_ = DurabilityPolicy::TransientLocal;
-        return qos;
-    }
-
-    Result<void> keep_last(std::size_t depth) {
-        if (depth == 0) {
-            return Result<void>::failure(
-                Error(ErrorCode::InvalidArgument, "KeepLast depth must be greater than zero"));
-        }
-        history_ = HistoryPolicy::KeepLast;
-        depth_ = depth;
-        return Result<void>::success();
-    }
-
-    Qos& keep_all() noexcept {
-        history_ = HistoryPolicy::KeepAll;
-        depth_ = 0;
-        return *this;
-    }
-
-    Qos& history_system_default() noexcept {
-        history_ = HistoryPolicy::SystemDefault;
-        depth_ = 0;
-        return *this;
-    }
-
-    Qos& reliable() noexcept {
-        reliability_ = ReliabilityPolicy::Reliable;
-        return *this;
-    }
-
-    Qos& best_effort() noexcept {
-        reliability_ = ReliabilityPolicy::BestEffort;
-        return *this;
-    }
-
-    Qos& transient_local() noexcept {
-        durability_ = DurabilityPolicy::TransientLocal;
-        return *this;
-    }
-
-    Qos& volatile_() noexcept {
-        durability_ = DurabilityPolicy::Volatile;
-        return *this;
-    }
-
-    Qos& reliability_system_default() noexcept {
-        reliability_ = ReliabilityPolicy::SystemDefault;
-        return *this;
-    }
-
-    Qos& durability_system_default() noexcept {
-        durability_ = DurabilityPolicy::SystemDefault;
-        return *this;
-    }
-
-    Qos& deadline(QosDuration value) noexcept {
-        deadline_ = value;
-        return *this;
-    }
-
-    Qos& lifespan(QosDuration value) noexcept {
-        lifespan_ = value;
-        return *this;
-    }
-
-    Qos& liveliness(LivelinessPolicy value) noexcept {
-        liveliness_ = value;
-        return *this;
-    }
-
-    Qos& liveliness_lease_duration(QosDuration value) noexcept {
-        liveliness_lease_duration_ = value;
-        return *this;
-    }
+    static Qos system_default();
+    static Qos ros2_default();
+    static Result<Qos> keep_last(std::size_t depth);
+    static Qos ros2_services_default();
+    static Qos ros2_sensor_data();
+    static Qos ros2_parameters();
+    static Qos ros2_parameter_events();
+    static Qos ros2_action_status_default();
 
     HistoryPolicy history() const noexcept { return history_; }
 
-    std::size_t depth() const noexcept { return depth_; }
+    ReliabilityKind reliability() const noexcept { return reliability_; }
 
-    ReliabilityPolicy reliability() const noexcept { return reliability_; }
+    DurabilityKind durability() const noexcept { return durability_; }
 
-    DurabilityPolicy durability() const noexcept { return durability_; }
+    LivelinessKind liveliness() const noexcept { return liveliness_; }
 
     QosDuration deadline() const noexcept { return deadline_; }
 
     QosDuration lifespan() const noexcept { return lifespan_; }
 
-    LivelinessPolicy liveliness() const noexcept { return liveliness_; }
+    QosDuration liveliness_lease_duration() const noexcept { return lease_; }
 
-    QosDuration liveliness_lease_duration() const noexcept { return liveliness_lease_duration_; }
+    QosDuration max_blocking_time() const noexcept { return blocking_; }
+
+    Result<void> set_history(HistoryPolicy value);
+    Result<void> set_reliability(ReliabilityKind value);
+    Result<void> set_durability(DurabilityKind value);
+    Result<void> set_liveliness(LivelinessKind value);
+    Result<void> set_deadline(QosDuration value);
+    Result<void> set_lifespan(QosDuration value);
+    Result<void> set_liveliness_lease_duration(QosDuration value);
+    Result<void> set_max_blocking_time(QosDuration value);
 
 private:
-    HistoryPolicy history_{HistoryPolicy::SystemDefault};
-    std::size_t depth_{0};
-    ReliabilityPolicy reliability_{ReliabilityPolicy::SystemDefault};
-    DurabilityPolicy durability_{DurabilityPolicy::SystemDefault};
+    friend class impl::QosAccess;
+    HistoryPolicy history_{HistoryKind::SystemDefault, 0};
+    ReliabilityKind reliability_{ReliabilityKind::SystemDefault};
+    DurabilityKind durability_{DurabilityKind::SystemDefault};
+    LivelinessKind liveliness_{LivelinessKind::SystemDefault};
     QosDuration deadline_{QosDuration::system_default()};
     QosDuration lifespan_{QosDuration::system_default()};
-    LivelinessPolicy liveliness_{LivelinessPolicy::SystemDefault};
-    QosDuration liveliness_lease_duration_{QosDuration::system_default()};
+    QosDuration lease_{QosDuration::system_default()};
+    QosDuration blocking_{QosDuration::system_default()};
 };
 
 enum class QosCompatibility { Compatible, Warning, Incompatible };
-
 struct QosCompatibilityResult {
-    QosCompatibility compatibility{QosCompatibility::Compatible};
+    QosCompatibility compatibility;
     std::string reason;
 };
 
-inline Result<QosCompatibilityResult> check_qos_compatibility(
-    const Qos& publisher_qos, const Qos& subscriber_qos) {
-    if (publisher_qos.reliability() == ReliabilityPolicy::BestEffort &&
-        subscriber_qos.reliability() == ReliabilityPolicy::Reliable) {
-        return Result<QosCompatibilityResult>::success(
-            {QosCompatibility::Incompatible,
-             "A best-effort publisher cannot satisfy a reliable subscriber"});
-    }
-    if (publisher_qos.durability() == DurabilityPolicy::Volatile &&
-        subscriber_qos.durability() == DurabilityPolicy::TransientLocal) {
-        return Result<QosCompatibilityResult>::success(
-            {QosCompatibility::Incompatible,
-             "A volatile publisher cannot satisfy a transient-local subscriber"});
-    }
-    if (publisher_qos.reliability() == ReliabilityPolicy::SystemDefault ||
-        subscriber_qos.reliability() == ReliabilityPolicy::SystemDefault ||
-        publisher_qos.durability() == DurabilityPolicy::SystemDefault ||
-        subscriber_qos.durability() == DurabilityPolicy::SystemDefault) {
-        return Result<QosCompatibilityResult>::success(
-            {QosCompatibility::Warning,
-             "Compatibility depends on middleware values selected for SystemDefault policies"});
-    }
-    return Result<QosCompatibilityResult>::success({QosCompatibility::Compatible, {}});
-}
+DMW_PUBLIC QosCompatibilityResult check_qos_compatibility(const Qos& offered, const Qos& requested);
 
 }  // namespace dmw
 

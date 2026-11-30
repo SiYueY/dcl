@@ -3,8 +3,11 @@
 #include <cstdlib>
 #include <dlfcn.h>
 
+#include <fastrtps/config.h>
 #include <fastdds/dds/domain/DomainParticipant.hpp>
 #include <fastdds/dds/domain/DomainParticipantFactory.hpp>
+#include <fastdds/dds/domain/DomainParticipantListener.hpp>
+#include <fastdds/dds/publisher/DataWriterListener.hpp>
 #include <fastdds/dds/publisher/Publisher.hpp>
 #include <fastdds/dds/publisher/DataWriter.hpp>
 #include <fastdds/dds/subscriber/Subscriber.hpp>
@@ -16,6 +19,9 @@ std::atomic<unsigned> participant_calls{0};
 std::atomic<unsigned> detach_calls{0};
 std::atomic<unsigned> fault_mode{0};
 std::atomic<unsigned> child_fault_calls{0};
+std::atomic<eprosima::fastdds::dds::DomainParticipant*> created_participant{nullptr};
+std::atomic<eprosima::fastdds::dds::DataWriter*> created_writer{nullptr};
+std::atomic<eprosima::fastdds::dds::DataReader*> created_reader{nullptr};
 
 template <class Function>
 Function original(const char* name) {
@@ -27,9 +33,76 @@ Function original(const char* name) {
 
 namespace eprosima::fastdds::dds {
 
+DomainParticipant* DomainParticipantFactory::create_participant(
+    DomainId_t domain, const DomainParticipantQos& qos, DomainParticipantListener* listener,
+    const StatusMask& mask) {
+    using Function =
+        DomainParticipant* (*)(DomainParticipantFactory*, DomainId_t, const DomainParticipantQos&, DomainParticipantListener*, const StatusMask&);
+    static auto real = original<Function>(
+        "_ZN8eprosima7fastdds3dds24DomainParticipantFactory18create_participantEjRKNS1_"
+        "20DomainParticipantQosEPNS1_25DomainParticipantListenerERKNS1_10StatusMaskE");
+    auto* result = real(this, domain, qos, listener, mask);
+    created_participant.store(result);
+    if (fault_mode.load() == 25) throw 25;
+    return result;
+}
+
+#if FASTRTPS_VERSION_MINOR >= 14
+DataWriter* Publisher::create_datawriter(
+    Topic* topic, const DataWriterQos& qos, DataWriterListener* listener, const StatusMask& mask,
+    std::shared_ptr<eprosima::fastrtps::rtps::IPayloadPool> pool) {
+    using Function =
+        DataWriter* (*)(Publisher*, Topic*, const DataWriterQos&, DataWriterListener*, const StatusMask&, std::shared_ptr<eprosima::fastrtps::rtps::IPayloadPool>);
+    static auto real = original<Function>(
+        "_ZN8eprosima7fastdds3dds9Publisher17create_datawriterEPNS1_5TopicERKNS1_"
+        "13DataWriterQosEPNS1_18DataWriterListenerERKNS1_10StatusMaskE"
+        "St10shared_ptrINS_8fastrtps4rtps12IPayloadPoolEE");
+    auto* result = real(this, topic, qos, listener, mask, std::move(pool));
+#else
+DataWriter* Publisher::create_datawriter(
+    Topic* topic, const DataWriterQos& qos, DataWriterListener* listener, const StatusMask& mask) {
+    using Function =
+        DataWriter* (*)(Publisher*, Topic*, const DataWriterQos&, DataWriterListener*, const StatusMask&);
+    static auto real = original<Function>(
+        "_ZN8eprosima7fastdds3dds9Publisher17create_datawriterEPNS1_5TopicERKNS1_"
+        "13DataWriterQosEPNS1_18DataWriterListenerERKNS1_10StatusMaskE");
+    auto* result = real(this, topic, qos, listener, mask);
+#endif
+    created_writer.store(result);
+    if (fault_mode.load() == 26) throw 26;
+    return result;
+}
+
+#if FASTRTPS_VERSION_MINOR >= 14
+DataReader* Subscriber::create_datareader(
+    TopicDescription* topic, const DataReaderQos& qos, DataReaderListener* listener,
+    const StatusMask& mask, std::shared_ptr<eprosima::fastrtps::rtps::IPayloadPool> pool) {
+    using Function =
+        DataReader* (*)(Subscriber*, TopicDescription*, const DataReaderQos&, DataReaderListener*, const StatusMask&, std::shared_ptr<eprosima::fastrtps::rtps::IPayloadPool>);
+    static auto real = original<Function>(
+        "_ZN8eprosima7fastdds3dds10Subscriber17create_datareaderEPNS1_16TopicDescriptionERKNS1_"
+        "13DataReaderQosEPNS1_18DataReaderListenerERKNS1_10StatusMaskE"
+        "St10shared_ptrINS_8fastrtps4rtps12IPayloadPoolEE");
+    auto* result = real(this, topic, qos, listener, mask, std::move(pool));
+#else
+DataReader* Subscriber::create_datareader(
+    TopicDescription* topic, const DataReaderQos& qos, DataReaderListener* listener,
+    const StatusMask& mask) {
+    using Function =
+        DataReader* (*)(Subscriber*, TopicDescription*, const DataReaderQos&, DataReaderListener*, const StatusMask&);
+    static auto real = original<Function>(
+        "_ZN8eprosima7fastdds3dds10Subscriber17create_datareaderEPNS1_16TopicDescriptionERKNS1_"
+        "13DataReaderQosEPNS1_18DataReaderListenerERKNS1_10StatusMaskE");
+    auto* result = real(this, topic, qos, listener, mask);
+#endif
+    created_reader.store(result);
+    if (fault_mode.load() == 27) throw 27;
+    return result;
+}
+
 Subscriber* DomainParticipant::create_subscriber(
     const SubscriberQos& qos, SubscriberListener* listener, const StatusMask& mask) {
-    if (fault_mode.load() >= 19) return nullptr;
+    if (fault_mode.load() >= 19 && fault_mode.load() <= 24) return nullptr;
     using Function =
         Subscriber* (*)(DomainParticipant*, const SubscriberQos&, SubscriberListener*, const StatusMask&);
     static auto real = original<Function>(
@@ -41,7 +114,7 @@ Subscriber* DomainParticipant::create_subscriber(
 ReturnCode_t DomainParticipant::delete_contained_entities() {
     contained_calls.fetch_add(1, std::memory_order_relaxed);
     const auto armed = fault_mode.load();
-    const auto mode = armed >= 19 ? armed - 18 : armed;
+    const auto mode = armed >= 19 && armed <= 24 ? armed - 18 : armed;
     if (mode == 1) return ReturnCode_t::RETCODE_ERROR;
     if (mode == 5) throw 1;
     using Function = ReturnCode_t (*)(DomainParticipant*);
@@ -53,7 +126,7 @@ ReturnCode_t DomainParticipant::delete_contained_entities() {
 ReturnCode_t DomainParticipantFactory::delete_participant(DomainParticipant* participant) {
     participant_calls.fetch_add(1, std::memory_order_relaxed);
     const auto armed = fault_mode.load();
-    const auto mode = armed >= 19 ? armed - 18 : armed;
+    const auto mode = armed >= 19 && armed <= 24 ? armed - 18 : armed;
     if (mode == 3) return ReturnCode_t::RETCODE_ERROR;
     if (mode == 6) throw 1;
     using Function = ReturnCode_t (*)(DomainParticipantFactory*, DomainParticipant*);
@@ -67,7 +140,7 @@ ReturnCode_t DomainParticipant::set_listener(DomainParticipantListener* listener
     if (listener == nullptr) {
         detach_calls.fetch_add(1, std::memory_order_relaxed);
         const auto armed = fault_mode.load();
-        const auto mode = armed >= 19 ? armed - 18 : armed;
+        const auto mode = armed >= 19 && armed <= 24 ? armed - 18 : armed;
         if (mode == 2) return ReturnCode_t::RETCODE_ERROR;
         if (mode == 4) throw 1;
     }
@@ -168,5 +241,37 @@ extern "C" void dmw_test_fault_mode(unsigned mode) noexcept {
     participant_calls.store(0);
     detach_calls.store(0);
     child_fault_calls.store(0);
+    created_participant.store(nullptr);
+    created_writer.store(nullptr);
+    created_reader.store(nullptr);
     fault_mode.store(mode);
+}
+
+// Inspect the actual native bindings after the failed factory stack has
+// unwound. These are test-only callback probes, not network-concurrency proof.
+extern "C" unsigned dmw_test_probe_creation_listeners() {
+    unsigned found = 0;
+    if (auto* participant = created_participant.load()) {
+        if (auto* listener = participant->get_listener()) {
+            const_cast<eprosima::fastdds::dds::DomainParticipantListener*>(listener)
+                ->on_data_available(nullptr);
+            found |= 4;
+        }
+    }
+    if (auto* writer = created_writer.load()) {
+        if (auto* listener = writer->get_listener()) {
+            eprosima::fastdds::dds::PublicationMatchedStatus status;
+            const_cast<eprosima::fastdds::dds::DataWriterListener*>(listener)
+                ->on_publication_matched(writer, status);
+            found |= 1;
+        }
+    }
+    if (auto* reader = created_reader.load()) {
+        if (auto* listener = reader->get_listener()) {
+            const_cast<eprosima::fastdds::dds::DataReaderListener*>(listener)->on_data_available(
+                reader);
+            found |= 2;
+        }
+    }
+    return found;
 }

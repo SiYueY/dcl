@@ -33,6 +33,7 @@ std::int64_t to_nanoseconds(const eprosima::fastrtps::rtps::Time_t& time) noexce
 }  // namespace
 
 Subscriber::Impl::~Impl() noexcept {
+    cleanup_ = context_->acquire_cleanup();
     event_parent_->close();
     if (!wait_state_->close()) context_->record_native_fault();
     if (!impl::release_reader(*context_, reader_, [this] { event_parent_->drain_listeners(); })) {

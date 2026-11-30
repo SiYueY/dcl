@@ -41,9 +41,7 @@ public:
     }
     void* createData() override { return new int(0); }
     void deleteData(void* data) override { delete static_cast<int*>(data); }
-    bool getKey(void*, eprosima::fastrtps::rtps::InstanceHandle_t*, bool) override {
-        return false;
-    }
+    bool getKey(void*, eprosima::fastrtps::rtps::InstanceHandle_t*, bool) override { return false; }
 };
 
 }  // namespace
@@ -89,8 +87,7 @@ int main() {
     }
     assert(publisher.value()->matched_subscriber_count().value() > 0);
     assert(publisher.value()->write(&sample));
-    const auto matched_acked =
-        publisher.value()->wait_for_all_acked(dmw::WaitTimeout::infinite());
+    const auto matched_acked = publisher.value()->wait_for_all_acked(dmw::WaitTimeout::infinite());
     assert(matched_acked && matched_acked.value());
 
     // --- wait_for_all_acked: finite deadline that has already expired ---------
@@ -105,10 +102,11 @@ int main() {
     const auto lease = dmw::QosDuration::finite(5s);
     assert(lease);
     dmw::Qos manual;
-    const auto kept = manual.keep_last(10);
+    const auto kept = manual.set_history({dmw::HistoryKind::KeepLast, 10});
     assert(kept);
-    manual.reliable().liveliness(dmw::LivelinessPolicy::ManualByTopic);
-    manual.liveliness_lease_duration(lease.value());
+    assert(manual.set_reliability(dmw::ReliabilityKind::Reliable));
+    assert(manual.set_liveliness(dmw::LivelinessKind::ManualByTopic));
+    assert(manual.set_liveliness_lease_duration(lease.value()));
     auto manual_publisher =
         node.value()->create_publisher(message_type.value(), "/qos_liveliness", manual);
     assert(manual_publisher);

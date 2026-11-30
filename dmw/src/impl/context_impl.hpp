@@ -18,6 +18,10 @@ public:
     static Result<std::unique_ptr<Context>> create(const ContextOptions& options);
     std::uint32_t domain_id() const noexcept;
     RuntimeMode runtime_mode() const noexcept;
+    Result<EffectiveDeployment> effective_deployment() const {
+        return Result<EffectiveDeployment>::success(context_->effective_deployment());
+    }
+
     bool is_shutdown() const noexcept;
     Result<void> shutdown();
     void shutdown_noexcept() noexcept { context_->shutdown(); }

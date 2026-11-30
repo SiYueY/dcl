@@ -15,10 +15,14 @@ namespace dmw {
 class Node::Impl {
 public:
     Impl(
-        std::shared_ptr<impl::Context> context, std::string name,
-        std::string node_namespace, std::vector<RemapRule> remaps,
-        std::vector<ParameterOverride> parameter_overrides, bool allow_undeclared_parameters);
+        std::shared_ptr<impl::Context> context, std::string name, std::string node_namespace,
+        std::vector<RemapRule> remaps, std::vector<ParameterOverride> parameter_overrides,
+        bool allow_undeclared_parameters);
     ~Impl() noexcept;
+
+    void adopt_entity_reservation(std::shared_ptr<impl::EntityReservation> reservation) noexcept {
+        entities_ = std::move(reservation);
+    }
 
     std::string_view name() const noexcept { return name_; }
     std::string_view node_namespace() const noexcept { return node_namespace_; }
@@ -49,12 +53,12 @@ public:
     Result<ParameterListResult> list_parameters(
         const std::vector<std::string>& prefixes, std::size_t depth) const;
     Result<void> validate_parameters(const std::vector<Parameter>& parameters) const;
-    Result<ParameterChangeSet> set_parameters_atomically(
-        const std::vector<Parameter>& parameters);
+    Result<ParameterChangeSet> set_parameters_atomically(const std::vector<Parameter>& parameters);
     Result<ParameterChangeSet> take_parameter_changes();
 
 private:
     std::shared_ptr<impl::Context> context_;
+    std::shared_ptr<impl::EntityReservation> entities_;
     std::string name_;
     std::string node_namespace_;
     std::string fully_qualified_name_;

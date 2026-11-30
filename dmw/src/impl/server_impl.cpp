@@ -68,6 +68,7 @@ Result<std::chrono::steady_clock::time_point> response_target_deadline(
 }  // namespace
 
 Server::Impl::~Impl() noexcept {
+    cleanup_ = context_->acquire_cleanup();
     if (!impl::release_writer(
             *context_, response_writer_, [this] { response_listener_->close_and_drain(); })) {
         impl::ProcessLifetime::instance().retain_writer_listener(std::move(response_listener_));
@@ -240,15 +241,16 @@ Result<eprosima::fastrtps::rtps::SampleIdentity> Server::Impl::claim_response(
 
 Result<void> Server::Impl::write_response(const RequestId& request_id, const void* response) {
     if (response == nullptr)
-        return Result<void>::failure(Error(ErrorCode::InvalidArgument, "Response must not be null"));
+        return Result<void>::failure(
+            Error(ErrorCode::InvalidArgument, "Response must not be null"));
     auto claimed = claim_response(request_id);
     if (!claimed) return Result<void>::failure(std::move(claimed.error()));
     return write_claimed_response(request_id, claimed.value(), response);
 }
 
 Result<void> Server::Impl::write_claimed_response(
-    const RequestId& request_id,
-    const eprosima::fastrtps::rtps::SampleIdentity& sample_identity, const void* response) {
+    const RequestId& request_id, const eprosima::fastrtps::rtps::SampleIdentity& sample_identity,
+    const void* response) {
     // Restore the claim on every failure, including exceptions before DDS
     // write. Successful writes erase the entry before this guard runs.
     struct RestorePending {
@@ -261,7 +263,8 @@ Result<void> Server::Impl::write_claimed_response(
         }
     } restore{*this, request_id};
     if (response == nullptr)
-        return Result<void>::failure(Error(ErrorCode::InvalidArgument, "Response must not be null"));
+        return Result<void>::failure(
+            Error(ErrorCode::InvalidArgument, "Response must not be null"));
     const auto operation = context_->try_acquire_operation();
     if (!operation)
         return Result<void>::failure(Error(ErrorCode::ContextShutdown, "Context is shut down"));

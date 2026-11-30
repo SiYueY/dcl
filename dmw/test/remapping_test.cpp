@@ -45,9 +45,7 @@ public:
     }
     void* createData() override { return new int(0); }
     void deleteData(void* data) override { delete static_cast<int*>(data); }
-    bool getKey(void*, eprosima::fastrtps::rtps::InstanceHandle_t*, bool) override {
-        return false;
-    }
+    bool getKey(void*, eprosima::fastrtps::rtps::InstanceHandle_t*, bool) override { return false; }
 };
 
 dmw::Arguments parse(const std::vector<std::string>& argv) {
@@ -81,8 +79,8 @@ int main() {
     dmw::ContextOptions context_options;
     context_options.domain_id = 180U;
     context_options.participant_name = "dmw-remapping";
-    context_options.arguments = parse(
-        {"app", "--ros-args", "-r", "__node:=global_node", "-r", "__ns:=/global_ns", "--"});
+    context_options.arguments =
+        parse({"app", "--ros-args", "-r", "__node:=global_node", "-r", "__ns:=/global_ns", "--"});
     auto context = dmw::Context::create(context_options);
     assert(context);
 
@@ -133,7 +131,7 @@ int main() {
     assert(global_rule_publisher);
     assert(global_rule_publisher.value()->topic_name() == "/global_rule_ns/shared_global");
 
-    // A Node-local rule for the same source wins because it is applied later.
+    // A Node-local rule is checked before the global rules.
     dmw::NodeOptions local_rule_options;
     local_rule_options.node_name = "local_rule_node";
     local_rule_options.node_namespace = "/local_rule_ns";
@@ -148,14 +146,13 @@ int main() {
 
     // One Context-level rule set addresses two different Nodes through a
     // node-scoped rule.
-    const std::vector<std::string> remap_rules{
-        "app", "--ros-args",
-        "-r", "input:=output",
-        "-r", "/absolute_in:=/absolute_out",
-        "-r", "old_service:=new_service",
-        "-r", "other_node:input:=wrong_output",
-        "-r", "remap_node:scoped_in:=scoped_out",
-        "--"};
+    const std::vector<std::string> remap_rules{"app", "--ros-args",
+                                               "-r",  "input:=output",
+                                               "-r",  "/absolute_in:=/absolute_out",
+                                               "-r",  "old_service:=new_service",
+                                               "-r",  "other_node:input:=wrong_output",
+                                               "-r",  "remap_node:scoped_in:=scoped_out",
+                                               "--"};
     dmw::NodeOptions remap_options;
     remap_options.node_name = "remap_node";
     remap_options.node_namespace = "/remap";
@@ -203,7 +200,7 @@ int main() {
     assert(peer_client.value()->service_name() == "/remap/new_service");
     wait_for_service(*peer_client.value());
 
-    // --- a node-scoped rule for a matching node applies on that node ----------
+    // --- an earlier ordinary rule wins over a later matching scoped rule ------
     dmw::NodeOptions other_options;
     other_options.node_name = "other_node";
     other_options.node_namespace = "/remap";
@@ -214,19 +211,12 @@ int main() {
     auto other_publisher = other_node.value()->create_publisher(
         message_type.value(), "input", dmw::Qos::ros2_default());
     assert(other_publisher);
-    assert(other_publisher.value()->topic_name() == "/remap/wrong_output");
+    assert(other_publisher.value()->topic_name() == "/remap/output");
 
     // --- invalid remap rules surface as Errors, not silent success ------------
-    dmw::NodeOptions invalid_options;
-    invalid_options.node_name = "invalid_node";
-    invalid_options.use_global_arguments = false;
-    invalid_options.arguments = parse({"--ros-args", "-r", "bad/:=target", "--"});
-    auto invalid_node = rule_context.value()->create_node(invalid_options);
-    assert(invalid_node);
-    const auto invalid_publisher = invalid_node.value()->create_publisher(
-        message_type.value(), "ok_name", dmw::Qos::ros2_default());
-    assert(!invalid_publisher);
-    assert(invalid_publisher.error().code() == dmw::ErrorCode::InvalidName);
+    const auto invalid_rule = dmw::parse_arguments({"--ros-args", "-r", "bad/:=target", "--"});
+    assert(!invalid_rule);
+    assert(invalid_rule.error().code() == dmw::ErrorCode::InvalidName);
 
     assert(context.value()->shutdown());
     assert(rule_context.value()->shutdown());

@@ -11,18 +11,20 @@ ReliabilityPolicy = _native.ReliabilityPolicy
 DurabilityPolicy = _native.DurabilityPolicy
 LivelinessPolicy = _native.LivelinessPolicy
 QosDuration = _native.QosDuration
+_default_qos = _native._Qos.ros2_default()
 
 
 @dataclass(frozen=True)
 class QoSProfile:
-    depth: int = 10
-    history: HistoryPolicy = HistoryPolicy.KEEP_LAST
-    reliability: ReliabilityPolicy = ReliabilityPolicy.RELIABLE
-    durability: DurabilityPolicy = DurabilityPolicy.VOLATILE
-    liveliness: LivelinessPolicy = LivelinessPolicy.SYSTEM_DEFAULT
+    depth: int = _default_qos.depth
+    history: HistoryPolicy = _default_qos.history
+    reliability: ReliabilityPolicy = _default_qos.reliability
+    durability: DurabilityPolicy = _default_qos.durability
+    liveliness: LivelinessPolicy = _default_qos.liveliness
     deadline: QosDuration = field(default_factory=QosDuration.system_default)
     lifespan: QosDuration = field(default_factory=QosDuration.system_default)
     liveliness_lease_duration: QosDuration = field(default_factory=QosDuration.system_default)
+    max_blocking_time: QosDuration = field(default_factory=QosDuration.system_default)
 
     def __post_init__(self) -> None:
         if type(self.depth) is not int or self.depth < 0:
@@ -32,41 +34,29 @@ class QoSProfile:
         for value, kind in ((self.history, HistoryPolicy), (self.reliability, ReliabilityPolicy),
                             (self.durability, DurabilityPolicy), (self.liveliness, LivelinessPolicy),
                             (self.deadline, QosDuration), (self.lifespan, QosDuration),
-                            (self.liveliness_lease_duration, QosDuration)):
+                            (self.liveliness_lease_duration, QosDuration),
+                            (self.max_blocking_time, QosDuration)):
             if not isinstance(value, kind):
                 raise TypeError(f"Invalid QoS policy: expected {kind.__name__}")
 
     def _to_native(self) -> _native._Qos:
         qos = _native._Qos()
-        if self.history == HistoryPolicy.KEEP_LAST:
-            qos.keep_last(self.depth)
-        elif self.history == HistoryPolicy.KEEP_ALL:
-            qos.keep_all()
-        else:
-            qos.history_system_default()
-        if self.reliability == ReliabilityPolicy.RELIABLE:
-            qos.reliable()
-        elif self.reliability == ReliabilityPolicy.BEST_EFFORT:
-            qos.best_effort()
-        else:
-            qos.reliability_system_default()
-        if self.durability == DurabilityPolicy.TRANSIENT_LOCAL:
-            qos.transient_local()
-        elif self.durability == DurabilityPolicy.VOLATILE:
-            qos.volatile()
-        else:
-            qos.durability_system_default()
+        qos.set_history(self.history, self.depth if self.history == HistoryPolicy.KEEP_LAST else 0)
+        qos.set_reliability(self.reliability)
+        qos.set_durability(self.durability)
         qos.set_liveliness(self.liveliness)
         qos.set_deadline(self.deadline)
         qos.set_lifespan(self.lifespan)
         qos.set_liveliness_lease_duration(self.liveliness_lease_duration)
+        qos.set_max_blocking_time(self.max_blocking_time)
         return qos
 
     @classmethod
     def _from_native(cls, qos: _native._Qos) -> QoSProfile:
         return cls(depth=qos.depth, history=qos.history, reliability=qos.reliability,
                    durability=qos.durability, liveliness=qos.liveliness, deadline=qos.deadline,
-                   lifespan=qos.lifespan, liveliness_lease_duration=qos.liveliness_lease_duration)
+                   lifespan=qos.lifespan, liveliness_lease_duration=qos.liveliness_lease_duration,
+                   max_blocking_time=qos.max_blocking_time)
 
 
 def _profile(value: QoSProfile | int) -> QoSProfile:
@@ -77,12 +67,10 @@ def _profile(value: QoSProfile | int) -> QoSProfile:
     return value
 
 
-qos_profile_default = QoSProfile()
-qos_profile_services_default = QoSProfile()
-qos_profile_sensor_data = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)
-qos_profile_parameters = QoSProfile(depth=1000)
-qos_profile_parameter_events = QoSProfile(depth=1000)
-qos_profile_action_status_default = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-qos_profile_system_default = QoSProfile(depth=0, history=HistoryPolicy.SYSTEM_DEFAULT,
-                                       reliability=ReliabilityPolicy.SYSTEM_DEFAULT,
-                                       durability=DurabilityPolicy.SYSTEM_DEFAULT)
+qos_profile_default = QoSProfile._from_native(_native._Qos.ros2_default())
+qos_profile_services_default = QoSProfile._from_native(_native._Qos.services_default())
+qos_profile_sensor_data = QoSProfile._from_native(_native._Qos.sensor_data())
+qos_profile_parameters = QoSProfile._from_native(_native._Qos.parameters())
+qos_profile_parameter_events = QoSProfile._from_native(_native._Qos.parameter_events())
+qos_profile_action_status_default = QoSProfile._from_native(_native._Qos.action_status())
+qos_profile_system_default = QoSProfile._from_native(_native._Qos())

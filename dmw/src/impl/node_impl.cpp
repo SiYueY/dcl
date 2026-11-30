@@ -17,7 +17,9 @@
 #include "impl/qos.hpp"
 #include "impl/process_lifetime.hpp"
 #include "impl/native_endpoint_cleanup.hpp"
+#include "impl/native_endpoint_creation.hpp"
 #include "impl/name.hpp"
+#include "impl/remap.hpp"
 #include "impl/client_impl.hpp"
 #include "impl/server_impl.hpp"
 #include "impl/response.hpp"
@@ -75,52 +77,6 @@ std::string service_topic_name(
     return path + (request ? "_Request" : "_Reply");
 }
 
-/// Apply the remap rules that belong to this Node.
-///
-/// A rule whose source is written `<node>:` `name` only applies when `<node>`
-/// matches this Node's name or fully qualified name, so one Context-level
-/// argument list can address several Nodes.  Every rule is matched against the
-/// original requested name (rules never chain), and the last matching rule
-/// wins: Node-local rules are appended after the Context-level ones, so they
-/// take precedence.
-Result<std::string> resolve_remapped_name(
-    std::string_view node_name, std::string_view node_namespace,
-    const std::vector<RemapRule>& remaps, std::string_view value) {
-    auto resolved = impl::resolve_name(node_namespace, value);
-    if (!resolved) return resolved;
-    const std::string original = resolved.value();
-    std::string result = original;
-    std::string_view unqualified_node = node_name;
-    if (!unqualified_node.empty() && unqualified_node.front() == '/') {
-        unqualified_node.remove_prefix(1);
-    }
-    std::string_view unqualified_namespace = node_namespace;
-    if (!unqualified_namespace.empty() && unqualified_namespace.front() == '/') {
-        unqualified_namespace.remove_prefix(1);
-    }
-    const std::string node_fqn =
-        unqualified_namespace.empty()
-            ? std::string(unqualified_node)
-            : std::string(unqualified_namespace) + "/" + std::string(unqualified_node);
-    for (const auto& remap : remaps) {
-        std::string_view rule_source = remap.from;
-        const auto separator = rule_source.find(':');
-        if (separator != std::string_view::npos) {
-            auto scope = rule_source.substr(0, separator);
-            rule_source = rule_source.substr(separator + 1);
-            if (!scope.empty() && scope.front() == '/') scope.remove_prefix(1);
-            if (scope != unqualified_node && scope != node_fqn) continue;
-        }
-        auto source = impl::resolve_name(node_namespace, rule_source);
-        if (!source) return Result<std::string>::failure(std::move(source.error()));
-        if (source.value() != original) continue;
-        auto target = impl::resolve_name(node_namespace, remap.to);
-        if (!target) return Result<std::string>::failure(std::move(target.error()));
-        result = std::move(target.value());
-    }
-    return Result<std::string>::success(std::move(result));
-}
-
 }  // namespace
 
 #define impl_ this
@@ -136,12 +92,10 @@ Node::Impl::Impl(
   remaps_(std::move(remaps)),
   parameters_(std::make_unique<impl::ParameterStoreState>(
       allow_undeclared_parameters,
-      impl::select_parameter_overrides(parameter_overrides, name_, fully_qualified_name_))),
+      impl::select_parameter_overrides(parameter_overrides, fully_qualified_name_))),
   node_id_(context_->discovery_graph()->add_local_node(name_, node_namespace_)) {}
 
-Node::Impl::~Impl() noexcept {
-    context_->discovery_graph()->release_local_node(node_id_);
-}
+Node::Impl::~Impl() noexcept { context_->discovery_graph()->release_local_node(node_id_); }
 
 Result<Parameter> Node::Impl::declare_parameter(
     std::string_view name, const ParameterValue& default_value,
@@ -286,12 +240,12 @@ impl::LocalEndpointRegistration bind_endpoint_metadata(
 
 Result<std::unique_ptr<Publisher>> Node::Impl::create_publisher(
     const MessageType& type, std::string_view topic_name, const Qos& qos, const PublisherOptions&) {
-    auto logical_name = resolve_remapped_name(impl_->name_, impl_->node_namespace_, impl_->remaps_, topic_name);
+    auto logical_name = impl::resolve_remapped_name(
+        impl_->name_, impl_->node_namespace_, impl_->remaps_, topic_name);
     if (!logical_name) {
         return Result<std::unique_ptr<Publisher>>::failure(std::move(logical_name.error()));
     }
-    auto writer_qos = impl::to_writer_qos(
-        qos, impl_->context_->runtime_mode(), impl_->context_->writer_qos_baseline());
+    auto writer_qos = impl_->context_->writer_qos(type, qos);
     if (!writer_qos)
         return Result<std::unique_ptr<Publisher>>::failure(std::move(writer_qos.error()));
     const auto operation = impl_->context_->try_acquire_operation();
@@ -299,13 +253,18 @@ Result<std::unique_ptr<Publisher>> Node::Impl::create_publisher(
         return Result<std::unique_ptr<Publisher>>::failure(
             Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
+    auto entities = impl_->context_->reserve_entities(impl::EntityKind::Endpoint, 1);
+    if (!entities) return Result<std::unique_ptr<Publisher>>::failure(std::move(entities.error()));
+
     const auto dds_name = dds_topic_name(*impl_->context_, logical_name.value());
     auto topic = impl_->context_->acquire_topic(type, dds_name, qos);
     if (!topic) {
         return Result<std::unique_ptr<Publisher>>::failure(std::move(topic.error()));
     }
-    auto* writer =
-        impl_->context_->publisher()->create_datawriter(topic.value().get(), writer_qos.value());
+    auto* writer = impl::create_native_endpoint(*impl_->context_, [&] {
+        return impl_->context_->publisher()->create_datawriter(
+            topic.value().get(), writer_qos.value());
+    });
     if (writer == nullptr) {
         return Result<std::unique_ptr<Publisher>>::failure(
             Error(ErrorCode::DDSError, "Fast DDS failed to create a DataWriter"));
@@ -322,6 +281,8 @@ Result<std::unique_ptr<Publisher>> Node::Impl::create_publisher(
         delete_writer_noexcept(*impl_->context_, writer);
         throw;
     }
+    publisher_impl->adopt_entity_reservation(std::move(entities.value()));
+    publisher_impl->retain_node_entities(impl_->entities_);
     return impl_->context_->publish_created(
         operation, std::unique_ptr<Publisher>(new Publisher(std::move(publisher_impl))));
 }
@@ -329,12 +290,12 @@ Result<std::unique_ptr<Publisher>> Node::Impl::create_publisher(
 Result<std::unique_ptr<Subscriber>> Node::Impl::create_subscriber(
     const MessageType& type, std::string_view topic_name, const Qos& qos,
     const SubscriberOptions&) {
-    auto logical_name = resolve_remapped_name(impl_->name_, impl_->node_namespace_, impl_->remaps_, topic_name);
+    auto logical_name = impl::resolve_remapped_name(
+        impl_->name_, impl_->node_namespace_, impl_->remaps_, topic_name);
     if (!logical_name) {
         return Result<std::unique_ptr<Subscriber>>::failure(std::move(logical_name.error()));
     }
-    auto reader_qos = impl::to_reader_qos(
-        qos, impl_->context_->runtime_mode(), impl_->context_->reader_qos_baseline());
+    auto reader_qos = impl_->context_->reader_qos(type, qos);
     if (!reader_qos)
         return Result<std::unique_ptr<Subscriber>>::failure(std::move(reader_qos.error()));
     const auto operation = impl_->context_->try_acquire_operation();
@@ -342,13 +303,18 @@ Result<std::unique_ptr<Subscriber>> Node::Impl::create_subscriber(
         return Result<std::unique_ptr<Subscriber>>::failure(
             Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
+    auto entities = impl_->context_->reserve_entities(impl::EntityKind::Endpoint, 1);
+    if (!entities) return Result<std::unique_ptr<Subscriber>>::failure(std::move(entities.error()));
+
     const auto dds_name = dds_topic_name(*impl_->context_, logical_name.value());
     auto topic = impl_->context_->acquire_topic(type, dds_name, qos);
     if (!topic) {
         return Result<std::unique_ptr<Subscriber>>::failure(std::move(topic.error()));
     }
-    auto* reader =
-        impl_->context_->subscriber()->create_datareader(topic.value().get(), reader_qos.value());
+    auto* reader = impl::create_native_endpoint(*impl_->context_, [&] {
+        return impl_->context_->subscriber()->create_datareader(
+            topic.value().get(), reader_qos.value());
+    });
     if (reader == nullptr) {
         return Result<std::unique_ptr<Subscriber>>::failure(
             Error(ErrorCode::DDSError, "Fast DDS failed to create a DataReader"));
@@ -365,25 +331,29 @@ Result<std::unique_ptr<Subscriber>> Node::Impl::create_subscriber(
         delete_reader_noexcept(*impl_->context_, reader);
         throw;
     }
+    subscriber_impl->adopt_entity_reservation(std::move(entities.value()));
+    subscriber_impl->retain_node_entities(impl_->entities_);
     return impl_->context_->publish_created(
         operation, std::unique_ptr<Subscriber>(new Subscriber(std::move(subscriber_impl))));
 }
 
 Result<std::unique_ptr<Client>> Node::Impl::create_client(
     const ServiceType& type, std::string_view service_name, const Qos& qos, const ClientOptions&) {
-    auto logical_name = resolve_remapped_name(impl_->name_, impl_->node_namespace_, impl_->remaps_, service_name);
+    auto logical_name = impl::resolve_remapped_name(
+        impl_->name_, impl_->node_namespace_, impl_->remaps_, service_name);
     if (!logical_name)
         return Result<std::unique_ptr<Client>>::failure(std::move(logical_name.error()));
-    auto writer_qos = impl::to_writer_qos(
-        qos, impl_->context_->runtime_mode(), impl_->context_->writer_qos_baseline());
+    auto writer_qos = impl_->context_->writer_qos(type.request_type(), qos);
     if (!writer_qos) return Result<std::unique_ptr<Client>>::failure(std::move(writer_qos.error()));
-    auto reader_qos = impl::to_reader_qos(
-        qos, impl_->context_->runtime_mode(), impl_->context_->reader_qos_baseline());
+    auto reader_qos = impl_->context_->reader_qos(type.response_type(), qos);
     if (!reader_qos) return Result<std::unique_ptr<Client>>::failure(std::move(reader_qos.error()));
     const auto operation = impl_->context_->try_acquire_operation();
     if (!operation)
         return Result<std::unique_ptr<Client>>::failure(
             Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    auto entities = impl_->context_->reserve_entities(impl::EntityKind::Endpoint, 2);
+    if (!entities) return Result<std::unique_ptr<Client>>::failure(std::move(entities.error()));
+
     const auto request_topic_name =
         service_topic_name(*impl_->context_, logical_name.value(), true);
     const auto response_topic_name =
@@ -405,13 +375,28 @@ Result<std::unique_ptr<Client>> Node::Impl::create_client(
         std::make_unique<impl::RequestWriterListener>(std::weak_ptr(request_state));
     auto response_listener =
         std::make_unique<impl::ResponseReaderListener>(std::weak_ptr(request_state));
-    auto* writer = impl_->context_->publisher()->create_datawriter(
-        request_topic.value().get(), writer_qos.value(), request_listener.get());
+    auto* writer = impl::create_native_endpoint(
+        *impl_->context_,
+        [&] {
+            return impl_->context_->publisher()->create_datawriter(
+                request_topic.value().get(), writer_qos.value(), request_listener.get());
+        },
+        [&]() noexcept {
+            impl::ProcessLifetime::instance().retain_writer_listener(std::move(request_listener));
+        });
     if (writer == nullptr)
         return Result<std::unique_ptr<Client>>::failure(
             Error(ErrorCode::DDSError, "Fast DDS failed to create request writer"));
-    auto* reader = impl_->context_->subscriber()->create_datareader(
-        response_topic.value().get(), reader_qos.value(), response_listener.get());
+    auto* reader = impl::create_native_endpoint(
+        *impl_->context_,
+        [&] {
+            return impl_->context_->subscriber()->create_datareader(
+                response_topic.value().get(), reader_qos.value(), response_listener.get());
+        },
+        [&]() noexcept {
+            impl::ProcessLifetime::instance().retain_reader_listener(std::move(response_listener));
+            impl::ProcessLifetime::instance().retain_writer_listener(std::move(request_listener));
+        });
     if (reader == nullptr) {
         delete_writer_listener_noexcept(*impl_->context_, writer, request_listener);
         return Result<std::unique_ptr<Client>>::failure(
@@ -446,6 +431,8 @@ Result<std::unique_ptr<Client>> Node::Impl::create_client(
         return Result<std::unique_ptr<Client>>::failure(
             Error(ErrorCode::DDSError, "Client discovery wait registration failed"));
     }
+    client_impl->adopt_entity_reservation(std::move(entities.value()));
+    client_impl->retain_node_entities(impl_->entities_);
     return impl_->context_->publish_created(
         operation, std::unique_ptr<Client>(new Client(std::move(client_impl))));
 }
@@ -456,19 +443,20 @@ Result<std::unique_ptr<Server>> Node::Impl::create_server(
     if (options.max_pending_requests == 0)
         return Result<std::unique_ptr<Server>>::failure(
             Error(ErrorCode::InvalidArgument, "max_pending_requests must be greater than zero"));
-    auto logical_name = resolve_remapped_name(impl_->name_, impl_->node_namespace_, impl_->remaps_, service_name);
+    auto logical_name = impl::resolve_remapped_name(
+        impl_->name_, impl_->node_namespace_, impl_->remaps_, service_name);
     if (!logical_name)
         return Result<std::unique_ptr<Server>>::failure(std::move(logical_name.error()));
-    auto reader_qos = impl::to_reader_qos(
-        qos, impl_->context_->runtime_mode(), impl_->context_->reader_qos_baseline());
+    auto reader_qos = impl_->context_->reader_qos(type.request_type(), qos);
     if (!reader_qos) return Result<std::unique_ptr<Server>>::failure(std::move(reader_qos.error()));
-    auto writer_qos = impl::to_writer_qos(
-        qos, impl_->context_->runtime_mode(), impl_->context_->writer_qos_baseline());
+    auto writer_qos = impl_->context_->writer_qos(type.response_type(), qos);
     if (!writer_qos) return Result<std::unique_ptr<Server>>::failure(std::move(writer_qos.error()));
     const auto operation = impl_->context_->try_acquire_operation();
     if (!operation)
         return Result<std::unique_ptr<Server>>::failure(
             Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    auto entities = impl_->context_->reserve_entities(impl::EntityKind::Endpoint, 2);
+    if (!entities) return Result<std::unique_ptr<Server>>::failure(std::move(entities.error()));
     auto request_topic = impl_->context_->acquire_topic(
         type.request_type(), service_topic_name(*impl_->context_, logical_name.value(), true), qos);
     if (!request_topic)
@@ -477,8 +465,8 @@ Result<std::unique_ptr<Server>> Node::Impl::create_server(
         service_topic_name(*impl_->context_, logical_name.value(), true);
     const auto response_topic_name =
         service_topic_name(*impl_->context_, logical_name.value(), false);
-    auto response_topic = impl_->context_->acquire_topic(
-        type.response_type(), response_topic_name, qos);
+    auto response_topic =
+        impl_->context_->acquire_topic(type.response_type(), response_topic_name, qos);
     if (!response_topic)
         return Result<std::unique_ptr<Server>>::failure(std::move(response_topic.error()));
     auto response_state = std::make_shared<impl::ResponseState>(impl_->context_->discovery_graph());
@@ -488,13 +476,22 @@ Result<std::unique_ptr<Server>> Node::Impl::create_server(
     }
     auto response_listener =
         std::make_unique<impl::ResponseWriterListener>(std::weak_ptr(response_state));
-    auto* reader = impl_->context_->subscriber()->create_datareader(
-        request_topic.value().get(), reader_qos.value());
+    auto* reader = impl::create_native_endpoint(*impl_->context_, [&] {
+        return impl_->context_->subscriber()->create_datareader(
+            request_topic.value().get(), reader_qos.value());
+    });
     if (reader == nullptr)
         return Result<std::unique_ptr<Server>>::failure(
             Error(ErrorCode::DDSError, "Fast DDS failed to create request reader"));
-    auto* writer = impl_->context_->publisher()->create_datawriter(
-        response_topic.value().get(), writer_qos.value(), response_listener.get());
+    auto* writer = impl::create_native_endpoint(
+        *impl_->context_,
+        [&] {
+            return impl_->context_->publisher()->create_datawriter(
+                response_topic.value().get(), writer_qos.value(), response_listener.get());
+        },
+        [&]() noexcept {
+            impl::ProcessLifetime::instance().retain_writer_listener(std::move(response_listener));
+        });
     if (writer == nullptr) {
         delete_reader_noexcept(*impl_->context_, reader);
         return Result<std::unique_ptr<Server>>::failure(
@@ -521,13 +518,16 @@ Result<std::unique_ptr<Server>> Node::Impl::create_server(
         delete_reader_noexcept(*impl_->context_, reader);
         throw;
     }
+    server_impl->adopt_entity_reservation(std::move(entities.value()));
+    server_impl->retain_node_entities(impl_->entities_);
     return impl_->context_->publish_created(
         operation, std::unique_ptr<Server>(new Server(std::move(server_impl))));
 }
 
 Result<std::unique_ptr<ActionClient>> Node::Impl::create_action_client(
     const ActionType& type, std::string_view action_name, const ActionClientOptions& options) {
-    auto logical_name = resolve_remapped_name(impl_->name_, impl_->node_namespace_, impl_->remaps_, action_name);
+    auto logical_name = impl::resolve_remapped_name(
+        impl_->name_, impl_->node_namespace_, impl_->remaps_, action_name);
     if (!logical_name)
         return Result<std::unique_ptr<ActionClient>>::failure(std::move(logical_name.error()));
     const auto names = impl::derive_action_endpoint_names(logical_name.value());
@@ -543,23 +543,21 @@ Result<std::unique_ptr<ActionClient>> Node::Impl::create_action_client(
 
     // Five endpoints are created as one transaction: any failure destroys the
     // already-created constituents, so no partial Action is ever exposed.
-    auto goal = impl_->create_client(
-        type.send_goal_type(), names->send_goal, options.goal_service_qos, {});
+    auto goal =
+        impl_->create_client(type.send_goal_type(), names->send_goal, options.goal_service_qos, {});
     if (!goal) return Result<std::unique_ptr<ActionClient>>::failure(std::move(goal.error()));
     auto cancel = impl_->create_client(
         type.cancel_goal_type(), names->cancel_goal, options.cancel_service_qos, {});
-    if (!cancel)
-        return Result<std::unique_ptr<ActionClient>>::failure(std::move(cancel.error()));
+    if (!cancel) return Result<std::unique_ptr<ActionClient>>::failure(std::move(cancel.error()));
     auto result = impl_->create_client(
         type.get_result_type(), names->get_result, options.result_service_qos, {});
-    if (!result)
-        return Result<std::unique_ptr<ActionClient>>::failure(std::move(result.error()));
+    if (!result) return Result<std::unique_ptr<ActionClient>>::failure(std::move(result.error()));
     auto feedback = impl_->create_subscriber(
         type.feedback_type(), names->feedback, options.feedback_topic_qos, {});
     if (!feedback)
         return Result<std::unique_ptr<ActionClient>>::failure(std::move(feedback.error()));
-    auto status = impl_->create_subscriber(
-        type.status_type(), names->status, options.status_topic_qos, {});
+    auto status =
+        impl_->create_subscriber(type.status_type(), names->status, options.status_topic_qos, {});
     if (!status) return Result<std::unique_ptr<ActionClient>>::failure(std::move(status.error()));
 
     auto client_impl = std::make_unique<ActionClient::Impl>(
@@ -588,7 +586,8 @@ Result<std::unique_ptr<ActionServer>> Node::Impl::create_action_server(
         return Result<std::unique_ptr<ActionServer>>::failure(
             Error(ErrorCode::InvalidArgument, "result_timeout must not be negative"));
     }
-    auto logical_name = resolve_remapped_name(impl_->name_, impl_->node_namespace_, impl_->remaps_, action_name);
+    auto logical_name = impl::resolve_remapped_name(
+        impl_->name_, impl_->node_namespace_, impl_->remaps_, action_name);
     if (!logical_name)
         return Result<std::unique_ptr<ActionServer>>::failure(std::move(logical_name.error()));
     const auto names = impl::derive_action_endpoint_names(logical_name.value());
@@ -602,23 +601,21 @@ Result<std::unique_ptr<ActionServer>> Node::Impl::create_action_server(
             Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
 
-    auto goal = impl_->create_server(
-        type.send_goal_type(), names->send_goal, options.goal_service_qos, {});
+    auto goal =
+        impl_->create_server(type.send_goal_type(), names->send_goal, options.goal_service_qos, {});
     if (!goal) return Result<std::unique_ptr<ActionServer>>::failure(std::move(goal.error()));
     auto cancel = impl_->create_server(
         type.cancel_goal_type(), names->cancel_goal, options.cancel_service_qos, {});
-    if (!cancel)
-        return Result<std::unique_ptr<ActionServer>>::failure(std::move(cancel.error()));
+    if (!cancel) return Result<std::unique_ptr<ActionServer>>::failure(std::move(cancel.error()));
     auto result = impl_->create_server(
         type.get_result_type(), names->get_result, options.result_service_qos, {});
-    if (!result)
-        return Result<std::unique_ptr<ActionServer>>::failure(std::move(result.error()));
+    if (!result) return Result<std::unique_ptr<ActionServer>>::failure(std::move(result.error()));
     auto feedback = impl_->create_publisher(
         type.feedback_type(), names->feedback, options.feedback_topic_qos, {});
     if (!feedback)
         return Result<std::unique_ptr<ActionServer>>::failure(std::move(feedback.error()));
-    auto status = impl_->create_publisher(
-        type.status_type(), names->status, options.status_topic_qos, {});
+    auto status =
+        impl_->create_publisher(type.status_type(), names->status, options.status_topic_qos, {});
     if (!status) return Result<std::unique_ptr<ActionServer>>::failure(std::move(status.error()));
 
     auto server_impl = std::make_unique<ActionServer::Impl>(

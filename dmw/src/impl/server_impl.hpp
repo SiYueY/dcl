@@ -44,6 +44,14 @@ public:
       response_metadata_(std::move(response_metadata)) {}
     ~Impl() noexcept;
 
+    void retain_node_entities(std::shared_ptr<impl::EntityReservation> reservation) noexcept {
+        node_entities_ = std::move(reservation);
+    }
+
+    void adopt_entity_reservation(impl::EntityReservation reservation) noexcept {
+        entities_ = std::move(reservation);
+    }
+
     std::string_view service_name() const noexcept { return service_name_; }
     Result<bool> read_request(void* request, RequestId& request_id);
     Result<void> write_response(const RequestId& request_id, const void* response);
@@ -93,6 +101,9 @@ private:
     }
 
     std::shared_ptr<impl::Context> context_;
+    impl::Context::OperationGuard cleanup_;
+    std::shared_ptr<impl::EntityReservation> node_entities_;
+    impl::EntityReservation entities_;
     eprosima::fastdds::dds::DataReader* request_reader_;
     eprosima::fastdds::dds::DataWriter* response_writer_;
     std::string service_name_;

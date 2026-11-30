@@ -1,6 +1,8 @@
 #ifndef DMW_IMPL__GRAPH_METADATA_HPP_
 #define DMW_IMPL__GRAPH_METADATA_HPP_
 
+#include "impl/entity_reservation.hpp"
+
 #include <atomic>
 #include <array>
 #include <cstdint>
@@ -89,6 +91,10 @@ public:
 
     ~GraphMetadataTransport() noexcept;
 
+    /// Synchronously detach and drain native access independently of shared
+    /// wrapper references. Repeated calls join the same completed close.
+    void close() noexcept;
+
     GraphMetadataTransport(const GraphMetadataTransport&) = delete;
     GraphMetadataTransport& operator=(const GraphMetadataTransport&) = delete;
 
@@ -114,16 +120,15 @@ public:
     /// lifetime and never changes the public graph revision.
     void observe_pending(const std::shared_ptr<LogicalWaitObserver>& observer);
 
-    /// Drain the reader from the Fast DDS listener thread.
-    ///
-    /// Never blocks: if an application thread is already draining, this returns
-    /// immediately because that pass will consume the newly arrived samples.
+    /// Record pending work and wake weak observers from the native listener.
+    /// Taking samples remains on application threads.
     void ingest_from_listener() noexcept;
 
 private:
     GraphMetadataTransport() = default;
 
     Context* context_{nullptr};
+    EntityReservation entities_;
     std::shared_ptr<DiscoveryGraph> graph_;
     Topic topic_;
     eprosima::fastdds::dds::DataWriter* writer_{nullptr};
@@ -131,6 +136,8 @@ private:
     std::unique_ptr<GraphMetadataListener> listener_;
     eprosima::fastrtps::rtps::GUID_t local_participant_guid_{};
     std::atomic<bool> degraded_{false};
+    std::atomic<bool> closed_{false};
+    std::mutex close_mutex_;
     std::mutex publish_mutex_;
     /// Separate from publish_mutex_: ingesting a remote snapshot can trigger
     /// the graph subscription, which republishes the local snapshot.

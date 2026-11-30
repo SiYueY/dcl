@@ -18,6 +18,7 @@ namespace dmw {
 #define impl_ this
 
 Publisher::Impl::~Impl() noexcept {
+    cleanup_ = context_->acquire_cleanup();
     event_parent_->close();
     if (!impl::release_writer(*context_, writer_, [this] { event_parent_->drain_listeners(); })) {
         event_parent_->quarantine_listeners();
@@ -114,7 +115,7 @@ Result<void> Publisher::Impl::assert_liveliness() {
         return Result<void>::failure(Error(ErrorCode::ContextShutdown, "Context is shut down"));
     auto qos = actual_qos();
     if (!qos) return Result<void>::failure(std::move(qos.error()));
-    if (qos.value().liveliness() != LivelinessPolicy::ManualByTopic) {
+    if (qos.value().liveliness() != LivelinessKind::ManualByTopic) {
         return Result<void>::failure(
             Error(ErrorCode::InvalidState, "Liveliness assertion requires ManualByTopic QoS"));
     }

@@ -2,6 +2,7 @@
 
 #include "impl/retained_listener.hpp"
 #include "impl/native_endpoint_cleanup.hpp"
+#include "impl/native_endpoint_creation.hpp"
 #include "impl/process_lifetime.hpp"
 
 #include <algorithm>
@@ -39,9 +40,7 @@ thread_local bool g_remote_update_in_progress = false;
 
 }  // namespace
 
-bool graph_metadata_remote_update_in_progress() noexcept {
-    return g_remote_update_in_progress;
-}
+bool graph_metadata_remote_update_in_progress() noexcept { return g_remote_update_in_progress; }
 
 namespace {
 
@@ -129,8 +128,7 @@ public:
         return true;
     }
 
-    bool deserialize(
-        eprosima::fastrtps::rtps::SerializedPayload_t* payload, void* data) override {
+    bool deserialize(eprosima::fastrtps::rtps::SerializedPayload_t* payload, void* data) override {
         eprosima::fastcdr::FastBuffer buffer(
             reinterpret_cast<char*>(payload->data), static_cast<std::size_t>(payload->length));
         Cdr cdr(buffer, Cdr::DEFAULT_ENDIAN, kCdrVersion);
@@ -147,9 +145,7 @@ public:
 
     void deleteData(void* data) override { delete static_cast<RmwParticipantEntitiesInfo*>(data); }
 
-    bool getKey(void*, eprosima::fastrtps::rtps::InstanceHandle_t*, bool) override {
-        return false;
-    }
+    bool getKey(void*, eprosima::fastrtps::rtps::InstanceHandle_t*, bool) override { return false; }
 };
 
 }  // namespace
@@ -219,8 +215,7 @@ public:
             // Ignore our own publication: DMW never feeds its own snapshot back
             // into the graph as a remote update.
             const auto guid = rmw_gid_to_guid(sample.gid);
-            if (std::equal(
-                    guid.begin(), guid.begin() + 12, local_prefix_.value)) {
+            if (std::equal(guid.begin(), guid.begin() + 12, local_prefix_.value)) {
                 continue;
             }
             eprosima::fastrtps::rtps::GuidPrefix_t prefix{};
@@ -320,6 +315,12 @@ RmwParticipantEntitiesInfo build_local_snapshot(
 
 Result<std::shared_ptr<GraphMetadataTransport>> GraphMetadataTransport::create(
     Context& context, const std::shared_ptr<DiscoveryGraph>& graph) {
+    auto entities = context.reserve_entities(EntityKind::Endpoint, 2);
+    if (!entities) {
+        return Result<std::shared_ptr<GraphMetadataTransport>>::failure(
+            std::move(entities.error()));
+    }
+
     eprosima::fastdds::dds::TypeSupport support(new ParticipantEntitiesInfoType());
     auto metadata_type = dmw::fastdds::MessageTypeAdapter::create(
         std::move(support), std::type_index(typeid(ParticipantEntitiesInfoType)));
@@ -332,29 +333,36 @@ Result<std::shared_ptr<GraphMetadataTransport>> GraphMetadataTransport::create(
     // Reliable / TransientLocal, so a late joiner still receives the complete
     // current state of every participant.
     Qos writer_qos;
-    auto keep_last = writer_qos.keep_last(kGraphMetadataWriterDepth);
+    auto keep_last = writer_qos.set_history({HistoryKind::KeepLast, kGraphMetadataWriterDepth});
     if (!keep_last) {
         return Result<std::shared_ptr<GraphMetadataTransport>>::failure(
             std::move(keep_last.error()));
     }
-    writer_qos.reliable().transient_local();
+    (void)writer_qos.set_reliability(ReliabilityKind::Reliable);
+    (void)writer_qos.set_durability(DurabilityKind::TransientLocal);
     Qos reader_qos;
-    reader_qos.keep_all().reliable().transient_local();
+    (void)reader_qos.set_history({HistoryKind::KeepAll, 0});
+    (void)reader_qos.set_reliability(ReliabilityKind::Reliable);
+    (void)reader_qos.set_durability(DurabilityKind::TransientLocal);
 
     auto transport = std::shared_ptr<GraphMetadataTransport>(new GraphMetadataTransport());
     transport->context_ = &context;
+    struct CreationGuard {
+        GraphMetadataTransport* transport;
+        ~CreationGuard() noexcept {
+            if (transport) transport->close();
+        }
+    } creation_guard{transport.get()};
     transport->graph_ = graph;
 
-    auto topic = context.acquire_topic(
-        metadata_type.value(), kGraphMetadataTopicName, writer_qos);
+    auto topic = context.acquire_topic(metadata_type.value(), kGraphMetadataTopicName, writer_qos);
     if (!topic) {
-        return Result<std::shared_ptr<GraphMetadataTransport>>::failure(
-            std::move(topic.error()));
+        return Result<std::shared_ptr<GraphMetadataTransport>>::failure(std::move(topic.error()));
     }
     transport->topic_ = std::move(topic.value());
 
-    const auto participant_guid = eprosima::fastrtps::rtps::iHandle2GUID(
-        context.participant()->get_instance_handle());
+    const auto participant_guid =
+        eprosima::fastrtps::rtps::iHandle2GUID(context.participant()->get_instance_handle());
     const std::weak_ptr<GraphMetadataTransport> weak_transport = transport;
     transport->listener_ = std::make_unique<GraphMetadataListener>(
         graph, participant_guid.guidPrefix, [weak_transport] {
@@ -362,45 +370,57 @@ Result<std::shared_ptr<GraphMetadataTransport>> GraphMetadataTransport::create(
         });
     transport->listener_->activate();
 
-    auto device_writer_qos = to_writer_qos(
-        writer_qos, context.runtime_mode(), context.writer_qos_baseline());
+    auto device_writer_qos = context.writer_qos(metadata_type.value(), writer_qos);
     if (!device_writer_qos) {
         return Result<std::shared_ptr<GraphMetadataTransport>>::failure(
             std::move(device_writer_qos.error()));
     }
-    auto device_reader_qos = to_reader_qos(
-        reader_qos, context.runtime_mode(), context.reader_qos_baseline());
+    auto device_reader_qos = context.reader_qos(metadata_type.value(), reader_qos);
     if (!device_reader_qos) {
         return Result<std::shared_ptr<GraphMetadataTransport>>::failure(
             std::move(device_reader_qos.error()));
     }
     transport->local_participant_guid_ = participant_guid;
 
-    auto* writer = context.publisher()->create_datawriter(
-        transport->topic_.get(), device_writer_qos.value());
+    auto* writer = create_native_endpoint(context, [&] {
+        return context.publisher()->create_datawriter(
+            transport->topic_.get(), device_writer_qos.value());
+    });
     if (writer == nullptr) {
         return Result<std::shared_ptr<GraphMetadataTransport>>::failure(
             Error(ErrorCode::DDSError, "Fast DDS failed to create graph metadata writer"));
     }
     transport->writer_ = writer;
-    auto* reader =
-        context.subscriber()->create_datareader(transport->topic_.get(), device_reader_qos.value());
+    auto* reader = create_native_endpoint(context, [&] {
+        return context.subscriber()->create_datareader(
+            transport->topic_.get(), device_reader_qos.value());
+    });
     if (reader == nullptr) {
         return Result<std::shared_ptr<GraphMetadataTransport>>::failure(
             Error(ErrorCode::DDSError, "Fast DDS failed to create graph metadata reader"));
     }
     transport->reader_ = reader;
-    const auto attached = reader->set_listener(
-        transport->listener_.get(), eprosima::fastdds::dds::StatusMask::all());
+    const auto attached =
+        reader->set_listener(transport->listener_.get(), eprosima::fastdds::dds::StatusMask::all());
     if (attached != eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK) {
         return Result<std::shared_ptr<GraphMetadataTransport>>::failure(
             Error(ErrorCode::DDSError, "Fast DDS rejected the graph metadata listener"));
     }
+    transport->entities_ = std::move(entities.value());
+    creation_guard.transport = nullptr;
     return Result<std::shared_ptr<GraphMetadataTransport>>::success(std::move(transport));
 }
 
-GraphMetadataTransport::~GraphMetadataTransport() noexcept {
+GraphMetadataTransport::~GraphMetadataTransport() noexcept { close(); }
+
+void GraphMetadataTransport::close() noexcept {
+    std::lock_guard close_lock(close_mutex_);
+    if (closed_.exchange(true, std::memory_order_acq_rel)) return;
     if (context_ == nullptr) return;
+    const auto cleanup = context_->acquire_cleanup();
+    if (listener_) listener_->close_and_drain();
+    std::lock_guard publish_lock(publish_mutex_);
+    std::lock_guard ingest_lock(ingest_mutex_);
     if (!release_reader(*context_, reader_, [this] {
             if (listener_) listener_->close_and_drain();
         })) {
@@ -410,11 +430,18 @@ GraphMetadataTransport::~GraphMetadataTransport() noexcept {
     (void)release_writer(*context_, writer_, [] {});
     writer_ = nullptr;
     listener_.reset();
+    // Retire every borrowed Context handle before the Context can be deleted,
+    // even if a shared wrapper remains alive after physical finalization.
+    topic_ = {};
+    entities_ = {};
 }
 
 void GraphMetadataTransport::publish_local_snapshot() noexcept {
-    if (writer_ == nullptr || graph_ == nullptr) return;
+    if (closed_.load(std::memory_order_acquire)) return;
+    const auto operation = context_->try_acquire_operation();
+    if (!operation) return;
     std::lock_guard lock(publish_mutex_);
+    if (closed_.load(std::memory_order_acquire) || writer_ == nullptr || graph_ == nullptr) return;
     try {
         const auto view = graph_->view();
         auto snapshot = build_local_snapshot(view, local_participant_guid_);
@@ -428,11 +455,14 @@ void GraphMetadataTransport::publish_local_snapshot() noexcept {
 }
 
 void GraphMetadataTransport::ingest_pending() noexcept {
-    if (reader_ == nullptr || !listener_) return;
+    if (closed_.load(std::memory_order_acquire)) return;
+    const auto operation = context_->try_acquire_operation();
+    if (!operation) return;
     // Drain unconditionally: the listener flag is only a wake hint, and an
     // edge-triggered notification can be consumed before the sample lands.
     data_pending_.store(false, std::memory_order_release);
     std::lock_guard lock(ingest_mutex_);
+    if (closed_.load(std::memory_order_acquire) || reader_ == nullptr || !listener_) return;
     try {
         // Fast DDS may invoke the listener before the reader notification path
         // has fully released its internal state.  Never take from the reader
@@ -448,9 +478,8 @@ void GraphMetadataTransport::ingest_pending() noexcept {
     }
 }
 
-void GraphMetadataTransport::observe_pending(
-    const std::shared_ptr<LogicalWaitObserver>& observer) {
-    if (!observer) return;
+void GraphMetadataTransport::observe_pending(const std::shared_ptr<LogicalWaitObserver>& observer) {
+    if (!observer || closed_.load(std::memory_order_acquire)) return;
     std::lock_guard lock(observer_mutex_);
     for (auto entry = pending_observers_.begin(); entry != pending_observers_.end();) {
         if (const auto current = entry->lock()) {
@@ -464,6 +493,7 @@ void GraphMetadataTransport::observe_pending(
 }
 
 void GraphMetadataTransport::ingest_from_listener() noexcept {
+    if (closed_.load(std::memory_order_acquire)) return;
     // The Fast DDS callback thread only records that work is pending.  Taking
     // samples from inside the listener can block (the reader is being
     // notified), so draining happens on application threads instead.

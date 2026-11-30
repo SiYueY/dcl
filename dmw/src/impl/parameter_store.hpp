@@ -25,13 +25,9 @@ Result<void> validate_parameter_name(std::string_view name);
 /// string.  Array literals are not part of the V1 command-line contract.
 ParameterValue parse_parameter_literal(std::string_view text);
 
-/// Select the overrides that apply to one Node identity.
-///
-/// `scope:name` entries apply only when the scope matches the Node name or its
-/// fully qualified name; unscoped entries apply to every Node.
+/// Resolve the ordered table for the remapped FQN; matching later rules win.
 std::vector<Parameter> select_parameter_overrides(
-    const std::vector<ParameterOverride>& overrides, std::string_view node_name,
-    std::string_view fully_qualified_name);
+    const std::vector<ParameterOverride>& overrides, std::string_view fully_qualified_name);
 
 /// Node-local parameter state: the sole authority for declared parameters,
 /// descriptors, overrides, validation and atomic commits.
@@ -63,8 +59,7 @@ public:
     Result<ParameterChangeSet> set_atomically(const std::vector<Parameter>& parameters);
 
     /// Validate request syntax that is independent of Context/store state.
-    Result<void> validate_name_and_duplicates(
-        const std::vector<Parameter>& parameters) const;
+    Result<void> validate_name_and_duplicates(const std::vector<Parameter>& parameters) const;
 
     static Result<void> validate_descriptor(
         const ParameterDescriptor& descriptor, const ParameterValue& direct_value);

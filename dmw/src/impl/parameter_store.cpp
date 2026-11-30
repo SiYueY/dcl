@@ -1,4 +1,5 @@
 #include "impl/parameter_store.hpp"
+#include "impl/parameter_selector.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -91,8 +92,7 @@ bool integer_value_is_acceptable(std::int64_t value, const IntegerRange& range) 
 bool double_value_is_acceptable(double value, const FloatingPointRange& range) noexcept {
     if (std::isnan(value)) return false;
     if (range.from_value > range.to_value) return false;
-    if (value < range.from_value - kFloatingEpsilon ||
-        value > range.to_value + kFloatingEpsilon) {
+    if (value < range.from_value - kFloatingEpsilon || value > range.to_value + kFloatingEpsilon) {
         return false;
     }
     if (range.step > 0.0) {
@@ -168,25 +168,21 @@ ParameterValue parse_parameter_literal(std::string_view text) {
 }
 
 std::vector<Parameter> select_parameter_overrides(
-    const std::vector<ParameterOverride>& overrides, std::string_view node_name,
-    std::string_view fully_qualified_name) {
+    const std::vector<ParameterOverride>& overrides, std::string_view fully_qualified_name) {
     std::vector<Parameter> selected;
     selected.reserve(overrides.size());
-    std::string_view unqualified_fqn = fully_qualified_name;
-    if (!unqualified_fqn.empty() && unqualified_fqn.front() == '/') {
-        unqualified_fqn.remove_prefix(1);
-    }
-    for (const auto& override : overrides) {
-        const auto separator = override.name.find(':');
-        if (separator == std::string::npos) {
-            selected.push_back({override.name, parse_parameter_literal(override.value)});
-            continue;
-        }
-        auto scope = std::string_view(override.name).substr(0, separator);
-        if (!scope.empty() && scope.front() == '/') scope.remove_prefix(1);
-        if (scope.empty() || (scope != node_name && scope != unqualified_fqn)) continue;
-        selected.push_back(
-            {override.name.substr(separator + 1), parse_parameter_literal(override.value)});
+    for (const auto& rule : overrides) {
+        if (!parameter_selector_matches(rule.node_selector, fully_qualified_name)) continue;
+        auto value = std::holds_alternative<ParameterValue>(rule.value)
+                         ? std::get<ParameterValue>(rule.value)
+                         : parse_parameter_literal(std::get<std::string>(rule.value));
+        const auto previous = std::find_if(
+            selected.begin(), selected.end(),
+            [&](const Parameter& item) { return item.name == rule.name; });
+        if (previous == selected.end())
+            selected.push_back({rule.name, std::move(value)});
+        else
+            previous->value = std::move(value);
     }
     return selected;
 }
@@ -205,8 +201,8 @@ Result<void> ParameterStoreState::validate_descriptor(
     }
     for (const auto& range : descriptor.floating_point_ranges) {
         if (!(range.from_value <= range.to_value)) {
-            return Result<void>::failure(
-                Error(ErrorCode::InvalidArgument, "Floating point range has from_value > to_value"));
+            return Result<void>::failure(Error(
+                ErrorCode::InvalidArgument, "Floating point range has from_value > to_value"));
         }
         if (range.step < 0.0 || (!std::isfinite(range.step) && range.step != 0.0)) {
             return Result<void>::failure(Error(
@@ -216,8 +212,7 @@ Result<void> ParameterStoreState::validate_descriptor(
     }
     if (!descriptor.dynamic_typing && !direct_value.is_set()) {
         return Result<void>::failure(Error(
-            ErrorCode::InvalidArgument,
-            "Fixed-type parameter requires a typed default value"));
+            ErrorCode::InvalidArgument, "Fixed-type parameter requires a typed default value"));
     }
     return Result<void>::success();
 }
@@ -241,8 +236,7 @@ Result<void> ParameterStoreState::validate_value_against_descriptor(
         const auto floating = value.as_double();
         if (!descriptor.floating_point_ranges.empty()) {
             const bool acceptable = std::any_of(
-                descriptor.floating_point_ranges.begin(),
-                descriptor.floating_point_ranges.end(),
+                descriptor.floating_point_ranges.begin(), descriptor.floating_point_ranges.end(),
                 [floating](const FloatingPointRange& range) {
                     return double_value_is_acceptable(floating, range);
                 });
@@ -264,19 +258,17 @@ Result<void> ParameterStoreState::validate_assignment_locked(
     const auto found = parameters_.find(name);
     if (found == parameters_.end()) {
         if (!allow_undeclared_parameters_ && !implicit_declare) {
-            return Result<void>::failure(
-                Error(ErrorCode::NotFound, "Parameter is not declared"));
+            return Result<void>::failure(Error(ErrorCode::NotFound, "Parameter is not declared"));
         }
         return Result<void>::success();
     }
     if (found->second.descriptor.read_only) {
-        return Result<void>::failure(
-            Error(ErrorCode::InvalidState, "Parameter is read-only"));
+        return Result<void>::failure(Error(ErrorCode::InvalidState, "Parameter is read-only"));
     }
     if (!found->second.descriptor.dynamic_typing && found->second.value.is_set() &&
         found->second.value.type() != value.type()) {
-        return Result<void>::failure(
-            Error(ErrorCode::InvalidArgument, "Parameter value type does not match its declaration"));
+        return Result<void>::failure(Error(
+            ErrorCode::InvalidArgument, "Parameter value type does not match its declaration"));
     }
     return validate_value_against_descriptor(value, found->second.descriptor);
 }
@@ -308,7 +300,8 @@ Result<Parameter> ParameterStoreState::declare_locked(
     if (!descriptor.dynamic_typing && effective.is_set() && default_value.is_set() &&
         effective.type() != default_value.type()) {
         return Result<Parameter>::failure(Error(
-            ErrorCode::InvalidArgument, "Parameter override type does not match the declared type"));
+            ErrorCode::InvalidArgument,
+            "Parameter override type does not match the declared type"));
     }
     auto validated = validate_value_against_descriptor(effective, descriptor);
     if (!validated) return Result<Parameter>::failure(std::move(validated.error()));
@@ -410,7 +403,8 @@ Result<ParameterListResult> ParameterStoreState::list(
     for (const auto& prefix : prefixes) {
         if (!prefix.empty()) {
             auto valid_name = validate_parameter_name(prefix);
-            if (!valid_name) return Result<ParameterListResult>::failure(std::move(valid_name.error()));
+            if (!valid_name)
+                return Result<ParameterListResult>::failure(std::move(valid_name.error()));
         }
     }
     std::lock_guard lock(mutex_);

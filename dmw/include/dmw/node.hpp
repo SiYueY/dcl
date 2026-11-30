@@ -5,6 +5,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "dmw/client.hpp"
 #include "dmw/arguments.hpp"
@@ -33,6 +34,7 @@ struct NodeOptions {
     Arguments arguments;
     bool use_global_arguments{true};
     bool allow_undeclared_parameters{false};
+    std::vector<Parameter> parameter_overrides;
 };
 
 /// Logical communication identity owned by one Context.
@@ -76,8 +78,7 @@ public:
     Result<void> validate_parameters(const std::vector<Parameter>& parameters) const;
 
     /// Atomically commit a parameter request and return its delta.
-    Result<ParameterChangeSet> set_parameters_atomically(
-        const std::vector<Parameter>& parameters);
+    Result<ParameterChangeSet> set_parameters_atomically(const std::vector<Parameter>& parameters);
 
     /// Return and clear the accumulated new/changed/deleted delta.
     Result<ParameterChangeSet> take_parameter_changes();

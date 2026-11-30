@@ -39,6 +39,9 @@ if(DMW_ENABLE_TSAN)
 endif()
 
 find_package(fastrtps 2.6.10 CONFIG REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(DMW_TINYXML2 REQUIRED IMPORTED_TARGET tinyxml2)
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
 # rmw_dds_common changed the Gid wire layout between ROS 2 generations: Humble
 # carries char[24] while Rolling/Jazzy carry char[16].  DMW cannot link a ROS 2
@@ -66,11 +69,15 @@ message(STATUS "DMW graph metadata rmw Gid size: ${DMW_RMW_GID_SIZE}")
 
 add_library(dmw SHARED
     src/context.cpp
+    src/qos.cpp
     src/arguments.cpp
     src/clock.cpp
     src/impl/action_impl.cpp
     src/impl/action_goal_registry.cpp
     src/impl/context_impl.cpp
+    src/impl/deployment.cpp
+    src/impl/native_deployment.cpp
+    src/impl/participant_profile.cpp
     src/client.cpp
     src/impl/client_impl.cpp
     src/event.cpp
@@ -119,6 +126,7 @@ target_include_directories(dmw
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_link_libraries(dmw PUBLIC fastrtps)
+target_link_libraries(dmw PRIVATE PkgConfig::DMW_TINYXML2 OpenSSL::Crypto)
 if(DMW_ENABLE_SANITIZERS)
     # Static DMW archives contain instrumented objects. Export the runtime
     # requirement so an installed consumer links them correctly as well.
@@ -172,6 +180,50 @@ install(
 )
 
 if(BUILD_TESTING)
+    add_executable(dmw_metadata_close_test test/metadata_close_test.cpp)
+    target_include_directories(dmw_metadata_close_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(dmw_metadata_close_test PRIVATE dmw::dmw)
+    add_test(NAME dmw.metadata_close COMMAND dmw_metadata_close_test)
+    set_tests_properties(dmw.metadata_close PROPERTIES LABELS "unit" TIMEOUT 30)
+
+    add_executable(dmw_entity_quota_test test/entity_quota_test.cpp)
+    target_link_libraries(dmw_entity_quota_test PRIVATE dmw::fastdds_binding)
+    add_test(NAME dmw.entity_quota COMMAND dmw_entity_quota_test)
+    set_tests_properties(dmw.entity_quota PROPERTIES LABELS "unit" TIMEOUT 30)
+
+    add_executable(dmw_participant_profile_test test/participant_profile_test.cpp)
+    target_include_directories(dmw_participant_profile_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(dmw_participant_profile_test PRIVATE dmw::dmw)
+    add_test(NAME dmw.participant_profile COMMAND dmw_participant_profile_test)
+    set_tests_properties(dmw.participant_profile PROPERTIES LABELS "unit" TIMEOUT 30)
+
+    add_executable(dmw_deployment_test test/deployment_test.cpp)
+    target_include_directories(dmw_deployment_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(dmw_deployment_test PRIVATE dmw::dmw)
+    add_test(NAME dmw.deployment COMMAND dmw_deployment_test)
+    add_executable(dmw_discovery_server_test test/discovery_server_test.cpp)
+    target_link_libraries(dmw_discovery_server_test PRIVATE dmw::dmw)
+    add_test(NAME dmw.discovery_server COMMAND dmw_discovery_server_test)
+    set_tests_properties(dmw.discovery_server PROPERTIES LABELS "integration" TIMEOUT 20)
+    set_tests_properties(dmw.deployment PROPERTIES LABELS "unit")
+
+    add_executable(dmw_remap_rule_test test/remap_rule_test.cpp)
+    target_include_directories(dmw_remap_rule_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(dmw_remap_rule_test PRIVATE dmw::dmw)
+    add_test(NAME dmw.remap_rule COMMAND dmw_remap_rule_test)
+    set_tests_properties(dmw.remap_rule PROPERTIES LABELS "unit")
+
+    option(DMW_ENABLE_ROS_REMAP_TESTS "Compare remapping with rcl (test-only dependency)" OFF)
+    if(DMW_ENABLE_ROS_REMAP_TESTS)
+        find_package(rcl REQUIRED)
+        add_executable(dmw_remap_rcl_test test/remap_rule_test.cpp)
+        target_compile_definitions(dmw_remap_rcl_test PRIVATE DMW_TEST_RCL)
+        target_include_directories(dmw_remap_rcl_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(dmw_remap_rcl_test PRIVATE dmw::dmw rcl::rcl)
+        add_test(NAME dmw.remap_rcl COMMAND dmw_remap_rcl_test)
+        set_tests_properties(dmw.remap_rcl PROPERTIES LABELS "integration")
+    endif()
+
     add_executable(dmw_value_test test/value_test.cpp)
     target_include_directories(dmw_value_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(dmw_value_test PRIVATE dmw::dmw)
@@ -192,6 +244,10 @@ if(BUILD_TESTING)
     add_executable(dmw_arguments_test test/arguments_test.cpp)
     target_link_libraries(dmw_arguments_test PRIVATE dmw::dmw)
     add_test(NAME dmw.arguments COMMAND dmw_arguments_test)
+    add_executable(dmw_parameter_arguments_test test/parameter_arguments_test.cpp)
+    target_link_libraries(dmw_parameter_arguments_test PRIVATE dmw::dmw)
+    add_test(NAME dmw.parameter_arguments COMMAND dmw_parameter_arguments_test)
+    set_tests_properties(dmw.parameter_arguments PROPERTIES LABELS "unit" TIMEOUT 30)
     set_tests_properties(dmw.arguments PROPERTIES LABELS "unit")
 
     add_executable(dmw_clock_test test/clock_test.cpp)
@@ -219,6 +275,15 @@ if(BUILD_TESTING)
     add_library(dmw_test_native_fault SHARED test/native_fault.cpp)
     target_link_libraries(dmw_test_native_fault PRIVATE dmw::fastdds_binding ${CMAKE_DL_LIBS})
     target_compile_options(dmw_test_native_fault PRIVATE -fPIC)
+    add_executable(dmw_endpoint_creation_fault_test test/entity_quota_test.cpp)
+    target_compile_definitions(dmw_endpoint_creation_fault_test PRIVATE DMW_TEST_NATIVE_CREATION_FAULT)
+    target_include_directories(dmw_endpoint_creation_fault_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(dmw_endpoint_creation_fault_test PRIVATE dmw::fastdds_binding dmw_test_native_fault)
+    foreach(role root publisher subscriber client_writer client_reader server_writer server_reader)
+        add_test(NAME dmw.native_creation_fault.${role} COMMAND dmw_endpoint_creation_fault_test ${role})
+        set_tests_properties(dmw.native_creation_fault.${role} PROPERTIES LABELS "unit" TIMEOUT 30)
+    endforeach()
+
     add_executable(dmw_context_fault_test test/context_fault_test.cpp)
     target_include_directories(dmw_context_fault_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(dmw_context_fault_test PRIVATE dmw::dmw dmw_test_native_fault)

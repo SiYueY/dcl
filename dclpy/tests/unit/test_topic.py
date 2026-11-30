@@ -19,10 +19,14 @@ def test_uint8_sequence_byte_accessor_preserves_list_api_and_empty_data():
 
 
 def test_qos_values_and_invalid_duration_access():
-    qos = QoSProfile(depth=3, deadline=QosDuration.finite(4000))
+    qos = QoSProfile(depth=3, deadline=QosDuration.finite(4000),
+                     max_blocking_time=QosDuration.finite(17000000))
     converted = qos._to_native()
     assert converted.depth == 3
     assert converted.deadline.nanoseconds == 4000
+    assert QoSProfile._from_native(converted).max_blocking_time.nanoseconds == 17000000
+    with pytest.raises(InvalidArgumentError):
+        QoSProfile(depth=0, history=HistoryPolicy.UNKNOWN)._to_native()
     with pytest.raises(InvalidArgumentError):
         QoSProfile(depth=0)
     with pytest.raises(InvalidStateError):

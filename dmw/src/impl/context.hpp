@@ -26,6 +26,7 @@
 #include "dmw/result.hpp"
 #include "impl/lock_rank.hpp"
 #include "impl/discovery_graph.hpp"
+#include "impl/entity_reservation.hpp"
 #include "impl/graph_metadata.hpp"
 #include "impl/topic.hpp"
 #include "impl/process_lifetime.hpp"
@@ -78,7 +79,7 @@ public:
         RuntimeMode runtime_mode, eprosima::fastdds::dds::DataWriterQos writer_qos_baseline,
         eprosima::fastdds::dds::DataReaderQos reader_qos_baseline,
         std::shared_ptr<DiscoveryGraph> discovery_graph,
-        std::shared_ptr<ContextOutcome> outcome = {});
+        std::shared_ptr<ContextOutcome> outcome = {}, EffectiveDeployment deployment = {});
     ~Context() noexcept;
     /// Shared-root deleter: native teardown precedes C++ backing destruction.
     /// Fault-retained backings are owned by the immortal root retention node.
@@ -92,8 +93,14 @@ public:
     eprosima::fastdds::dds::Subscriber* subscriber() const noexcept;
     std::uint32_t domain_id() const noexcept;
     RuntimeMode runtime_mode() const noexcept;
+    const EffectiveDeployment& effective_deployment() const noexcept { return deployment_; }
+
     const eprosima::fastdds::dds::DataWriterQos& writer_qos_baseline() const noexcept;
     const eprosima::fastdds::dds::DataReaderQos& reader_qos_baseline() const noexcept;
+    Result<eprosima::fastdds::dds::DataWriterQos> writer_qos(
+        const MessageType& type, const Qos& requested) const;
+    Result<eprosima::fastdds::dds::DataReaderQos> reader_qos(
+        const MessageType& type, const Qos& requested) const;
     /// Internal admission/interrupt state, including the draining interval.
     bool is_shutdown() const noexcept;
     /// Logical terminal is published only after admitted work has drained.
@@ -111,6 +118,11 @@ public:
     void record_native_fault() noexcept;
     bool has_native_fault() const noexcept { return outcome_->has_fault(); }
     OperationGuard try_acquire_operation() noexcept;
+    /// Cleanup remains permitted after admission closes. The owner keeps this
+    /// lease through member teardown so a newly observed fault cannot publish
+    /// its logical terminal before safety ownership has settled.
+    OperationGuard acquire_cleanup() noexcept;
+    Result<EntityReservation> reserve_entities(EntityKind kind, std::size_t count);
     /// Commit a fully prepared facade against the same admission domain as
     /// shutdown. Rejected facades roll back while the caller's lease is live.
     template <class T>
@@ -152,6 +164,8 @@ public:
 private:
     friend class Topic;
     friend class TypeRegistration;
+    friend class EntityReservation;
+    void release_entities(EntityKind kind, std::size_t count) noexcept;
     bool try_commit_creation(const OperationGuard& creation) noexcept;
     void request_shutdown() noexcept;
     void retire_operation() noexcept;
@@ -196,6 +210,7 @@ private:
     eprosima::fastdds::dds::Subscriber* subscriber_;
     const std::uint32_t domain_id_;
     const RuntimeMode runtime_mode_;
+    const EffectiveDeployment deployment_;
     const eprosima::fastdds::dds::DataWriterQos writer_qos_baseline_;
     const eprosima::fastdds::dds::DataReaderQos reader_qos_baseline_;
     std::atomic<bool> shutdown_{false};
@@ -208,6 +223,8 @@ private:
     RankedMutex<LockRank::ContextRuntime> operation_mutex_;
     std::condition_variable_any operation_cv_;
     std::size_t active_operations_{0};
+    std::size_t reserved_nodes_{0};
+    std::size_t reserved_endpoints_{0};
     RankedMutex<LockRank::ChildRegistry> shutdown_children_mutex_;
     std::uint64_t next_shutdown_callback_id_{1};
     std::unordered_map<std::uint64_t, std::shared_ptr<ShutdownChild>> shutdown_children_;

@@ -33,6 +33,7 @@ class Context;
 /// Fast DDS process termination barrier.
 class ProcessLifetime final {
     struct QuarantinedParticipant {
+        // Null only when native creation threw before returning its handle.
         eprosima::fastdds::dds::DomainParticipant* participant{nullptr};
         std::unique_ptr<DiscoveryListener> listener;
         QuarantinedParticipant* next{nullptr};
@@ -108,21 +109,20 @@ public:
         RootReservation reservation, eprosima::fastdds::dds::DomainParticipant* participant,
         std::unique_ptr<DiscoveryListener> listener = {}, Context* backing = nullptr) noexcept {
         if (participant == nullptr) return;
-        assert(reservation.owner_ == this && reservation.node_);
-        auto outcome = reservation.node_->outcome;
-        outcome->record_fault();
-        reservation.node_->participant = participant;
-        reservation.node_->listener = std::move(listener);
-        reservation.node_->backing = backing;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            fault_latched_ = true;
-            reservation.node_->next = participants_;
-            participants_ = reservation.node_.release();
-            reservation.owner_ = nullptr;
-            ++retained_roots_;
-        }
-        outcome->retained();
+        retain_reserved_root(std::move(reservation), participant, std::move(listener), backing);
+    }
+
+    /// A throwing native create may lose its handle before returning. Preserve
+    /// the borrowed listener and the admitted root slot without attempting an
+    /// unprovable delete. Unknown native allocations remain accounted for at
+    /// the process boundary; no native ownership is guessed from an exception.
+    void retain_unknown_participant(
+        RootReservation reservation, std::unique_ptr<DiscoveryListener> listener) noexcept {
+        auto outcome = reservation.outcome();
+        auto* callbacks = listener.get();
+        retain_reserved_root(std::move(reservation), nullptr, std::move(listener), nullptr);
+        if (callbacks) callbacks->close_and_drain();
+        outcome->complete_shutdown();
     }
 
     std::size_t quarantined_participant_count() const noexcept {
@@ -150,6 +150,26 @@ private:
     std::size_t retained_roots_{0};
     QuarantinedParticipant* participants_{nullptr};
     RetainedListener* listeners_{nullptr};
+
+    void retain_reserved_root(
+        RootReservation reservation, eprosima::fastdds::dds::DomainParticipant* participant,
+        std::unique_ptr<DiscoveryListener> listener, Context* backing) noexcept {
+        assert(reservation.owner_ == this && reservation.node_);
+        auto outcome = reservation.node_->outcome;
+        outcome->record_fault();
+        reservation.node_->participant = participant;
+        reservation.node_->listener = std::move(listener);
+        reservation.node_->backing = backing;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            fault_latched_ = true;
+            reservation.node_->next = participants_;
+            participants_ = reservation.node_.release();
+            reservation.owner_ = nullptr;
+            ++retained_roots_;
+        }
+        outcome->retained();
+    }
 
     template <class Listener>
     void retain_listener(std::unique_ptr<Listener> listener) noexcept {

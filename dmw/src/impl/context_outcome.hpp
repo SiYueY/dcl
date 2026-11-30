@@ -21,8 +21,9 @@ public:
                state_ == ShutdownState::FaultRetained;
     }
 
-    void record_fault() noexcept {
+    void record_fault(bool pending_work = false) noexcept {
         std::lock_guard lock(mutex_);
+        if (pending_work) logical_done_ = false;
         if (!first_error_) first_error_.emplace(std::move(reserved_error_));
         state_ = logical_done_ && retained_ != 0 ? ShutdownState::FaultRetained
                                                  : ShutdownState::ShuttingDown;

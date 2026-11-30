@@ -11,6 +11,7 @@
 #include "dmw/runtime_mode.hpp"
 #include "dmw/arguments.hpp"
 #include "dmw/clock.hpp"
+#include "dmw/deployment_options.hpp"
 #include "dmw/graph.hpp"
 #include "dmw/graph_event.hpp"
 #include "dmw/guard_condition.hpp"
@@ -35,6 +36,8 @@ struct ContextOptions {
     std::string participant_name;
     RuntimeMode runtime_mode{RuntimeMode::DDS};
     Arguments arguments;
+    DeploymentOptions deployment;
+    NativeResourceLimits native_limits;
 };
 
 /// Root of one DMW runtime and exactly one DDS domain participant.
@@ -53,6 +56,7 @@ public:
     std::uint32_t domain_id() const noexcept;
     /// Immutable RuntimeMode chosen at creation.
     RuntimeMode runtime_mode() const noexcept;
+    Result<EffectiveDeployment> effective_deployment() const;
     bool is_shutdown() const noexcept;
 
     /// Irreversibly transition the runtime from Active to Shutdown.
@@ -68,8 +72,7 @@ public:
     Result<std::unique_ptr<Clock>> create_clock(ClockType type);
 
     /// Create a Timer bound to a Clock of this Context.
-    Result<std::unique_ptr<Timer>> create_timer(
-        Clock& clock, const TimerOptions& options = {});
+    Result<std::unique_ptr<Timer>> create_timer(Clock& clock, const TimerOptions& options = {});
 
     /// Create a level-triggered graph change notification.
     Result<std::unique_ptr<GraphEvent>> create_graph_event();
