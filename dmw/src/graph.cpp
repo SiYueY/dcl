@@ -40,16 +40,26 @@ GraphSnapshot assemble_snapshot(impl::Context& context) {
     const auto mode = context.runtime_mode();
     const auto view = context.discovery_graph()->view();
 
-    GraphSnapshot snapshot;
+    GraphSnapshot snapshot{};
     snapshot.revision = view.revision;
+    snapshot.degraded = context.graph_metadata() && context.graph_metadata()->degraded();
 
-    std::unordered_map<std::uint64_t, const impl::LocalNodeRecord*> nodes_by_id;
     for (const auto& node : view.local_nodes) {
-        nodes_by_id.emplace(node.id, &node);
         snapshot.nodes.push_back(NodeGraphInfo{node.name, node.node_namespace});
     }
-    // Node identities published by remote peers over graph metadata.
+    // Node identities published by remote peers over valid graph metadata.
     for (const auto& participant : view.remote_nodes) {
+        if (participant.status != impl::RemoteMetadataStatus::PresentValid) continue;
+        const auto record = std::find_if(
+            view.participants.begin(), view.participants.end(),
+            [&](const impl::ParticipantRecord& value) {
+                return value.prefix == participant.prefix;
+            });
+        if (record != view.participants.end() &&
+            (record->lifecycle == impl::DiscoveryChange::Removed ||
+             record->generation != participant.generation)) {
+            continue;
+        }
         for (const auto& node : participant.nodes) {
             snapshot.nodes.push_back(NodeGraphInfo{node.node_name, node.node_namespace});
         }
@@ -57,12 +67,11 @@ GraphSnapshot assemble_snapshot(impl::Context& context) {
 
     const auto candidates = impl::collect_endpoint_candidates(mode, view);
 
-    // Topic endpoints and per-topic aggregates.
+    // Topic endpoints grouped by logical topic name.
     std::map<std::string, TopicGraphInfo> topic_aggregates;
-    std::map<std::string, std::set<std::string>> topic_wire_types;
     for (const auto& candidate : candidates) {
         if (candidate.role != GraphEndpointRole::Topic) continue;
-        TopicEndpointInfo info;
+        TopicEndpointInfo info{};
         info.endpoint_gid = candidate.gid;
         info.kind = impl::candidate_is_publisher(candidate) ? EndpointKind::Publisher
                                                             : EndpointKind::Subscriber;
@@ -71,19 +80,14 @@ GraphSnapshot assemble_snapshot(impl::Context& context) {
         info.topic_name = candidate.logical_name;
         info.wire_type = candidate.wire_type;
         info.qos = candidate.qos;
+        info.participant_gid = candidate.participant_gid;
+        info.type_identity = candidate.type_identity;
+        info.partitions = candidate.partitions;
         auto& aggregate = topic_aggregates[candidate.logical_name];
         aggregate.topic_name = candidate.logical_name;
-        if (info.kind == EndpointKind::Publisher) {
-            ++aggregate.publisher_count;
-        } else {
-            ++aggregate.subscriber_count;
-        }
-        topic_wire_types[candidate.logical_name].insert(candidate.wire_type);
-        snapshot.topic_endpoints.push_back(std::move(info));
+        aggregate.endpoints.push_back(std::move(info));
     }
     for (auto& entry : topic_aggregates) {
-        const auto& types = topic_wire_types[entry.first];
-        entry.second.wire_types.assign(types.begin(), types.end());
         snapshot.topics.push_back(std::move(entry.second));
     }
 
@@ -118,27 +122,12 @@ GraphSnapshot assemble_snapshot(impl::Context& context) {
     }
 
     std::map<std::string, ServiceGraphInfo> service_aggregates;
-    std::map<std::string, std::set<std::string>> request_wire_types;
-    std::map<std::string, std::set<std::string>> response_wire_types;
     for (const auto& entry : service_groups) {
         const auto& group = entry.second;
-        auto& aggregate = service_aggregates[group.name];
-        aggregate.service_name = group.name;
-        if (group.request_reader) {
-            request_wire_types[group.name].insert(group.request_reader->wire_type);
-        }
-        if (group.request_writer) {
-            request_wire_types[group.name].insert(group.request_writer->wire_type);
-        }
-        if (group.response_reader) {
-            response_wire_types[group.name].insert(group.response_reader->wire_type);
-        }
-        if (group.response_writer) {
-            response_wire_types[group.name].insert(group.response_writer->wire_type);
-        }
         if (group.request_reader && group.response_writer) {
-            ++aggregate.server_candidate_count;
-            ServiceEndpointInfo info;
+            auto& aggregate = service_aggregates[group.name];
+            aggregate.service_name = group.name;
+            ServiceEndpointInfo info{};
             info.kind = ServiceEndpointKind::Server;
             info.service_name = group.name;
             info.request_endpoint_gid = group.request_reader->gid;
@@ -146,11 +135,12 @@ GraphSnapshot assemble_snapshot(impl::Context& context) {
             info.request_wire_type = group.request_reader->wire_type;
             info.response_wire_type = group.response_writer->wire_type;
             fill_node_association(info, *group.request_reader);
-            snapshot.service_endpoints.push_back(std::move(info));
+            aggregate.endpoints.push_back(std::move(info));
         }
         if (group.request_writer && group.response_reader) {
-            ++aggregate.client_candidate_count;
-            ServiceEndpointInfo info;
+            auto& aggregate = service_aggregates[group.name];
+            aggregate.service_name = group.name;
+            ServiceEndpointInfo info{};
             info.kind = ServiceEndpointKind::Client;
             info.service_name = group.name;
             info.request_endpoint_gid = group.request_writer->gid;
@@ -158,19 +148,10 @@ GraphSnapshot assemble_snapshot(impl::Context& context) {
             info.request_wire_type = group.request_writer->wire_type;
             info.response_wire_type = group.response_reader->wire_type;
             fill_node_association(info, *group.request_writer);
-            snapshot.service_endpoints.push_back(std::move(info));
+            aggregate.endpoints.push_back(std::move(info));
         }
     }
     for (auto& entry : service_aggregates) {
-        const auto request = request_wire_types.find(entry.first);
-        if (request != request_wire_types.end()) {
-            entry.second.request_wire_types.assign(request->second.begin(), request->second.end());
-        }
-        const auto response = response_wire_types.find(entry.first);
-        if (response != response_wire_types.end()) {
-            entry.second.response_wire_types.assign(
-                response->second.begin(), response->second.end());
-        }
         snapshot.services.push_back(std::move(entry.second));
     }
 
@@ -178,27 +159,27 @@ GraphSnapshot assemble_snapshot(impl::Context& context) {
     // same participant-consistent candidate semantics.
     std::map<std::string, ActionGraphInfo> action_aggregates;
     for (const auto& candidate : impl::compose_action_candidates(mode, candidates)) {
-        auto& aggregate = action_aggregates[candidate.action_name];
-        aggregate.action_name = candidate.action_name;
         if (candidate.has_server) {
-            ++aggregate.server_candidate_count;
-            ActionEndpointInfo info;
+            auto& aggregate = action_aggregates[candidate.action_name];
+            aggregate.action_name = candidate.action_name;
+            ActionEndpointInfo info{};
             info.kind = ActionEndpointKind::Server;
             info.action_name = candidate.action_name;
             info.endpoint_gids = candidate.server_gids;
             info.node_name = candidate.server_node_name;
             info.node_namespace = candidate.server_node_namespace;
-            snapshot.action_endpoints.push_back(std::move(info));
+            aggregate.endpoints.push_back(std::move(info));
         }
         if (candidate.has_client) {
-            ++aggregate.client_candidate_count;
-            ActionEndpointInfo info;
+            auto& aggregate = action_aggregates[candidate.action_name];
+            aggregate.action_name = candidate.action_name;
+            ActionEndpointInfo info{};
             info.kind = ActionEndpointKind::Client;
             info.action_name = candidate.action_name;
             info.endpoint_gids = candidate.client_gids;
             info.node_name = candidate.client_node_name;
             info.node_namespace = candidate.client_node_namespace;
-            snapshot.action_endpoints.push_back(std::move(info));
+            aggregate.endpoints.push_back(std::move(info));
         }
     }
     for (auto& entry : action_aggregates) {

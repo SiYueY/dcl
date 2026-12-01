@@ -76,9 +76,20 @@ const dmw::ServiceGraphInfo* find_service(
 }
 
 std::size_t count_topic_endpoints(const dmw::GraphSnapshot& snapshot, const std::string& name) {
+    const auto* topic = find_topic(snapshot, name);
+    return topic == nullptr ? 0 : topic->endpoints.size();
+}
+
+std::size_t count_topic_kind(const dmw::TopicGraphInfo& topic, dmw::EndpointKind kind) {
     return static_cast<std::size_t>(std::count_if(
-        snapshot.topic_endpoints.begin(), snapshot.topic_endpoints.end(),
-        [&](const dmw::TopicEndpointInfo& value) { return value.topic_name == name; }));
+        topic.endpoints.begin(), topic.endpoints.end(),
+        [&](const dmw::TopicEndpointInfo& value) { return value.kind == kind; }));
+}
+
+std::size_t count_service_kind(const dmw::ServiceGraphInfo& service, dmw::ServiceEndpointKind kind) {
+    return static_cast<std::size_t>(std::count_if(
+        service.endpoints.begin(), service.endpoints.end(),
+        [&](const dmw::ServiceEndpointInfo& value) { return value.kind == kind; }));
 }
 
 }  // namespace
@@ -128,20 +139,21 @@ int main() {
 
     snapshot = ctx.graph_snapshot();
     assert(snapshot);
+    assert(!snapshot.value().degraded);
     const auto* topic = find_topic(snapshot.value(), kTopicName);
     assert(topic != nullptr);
-    assert(topic->publisher_count == 1);
-    assert(topic->subscriber_count == 1);
-    assert(topic->wire_types.size() == 1);
+    assert(count_topic_kind(*topic, dmw::EndpointKind::Publisher) == 1);
+    assert(count_topic_kind(*topic, dmw::EndpointKind::Subscriber) == 1);
 
     assert(count_topic_endpoints(snapshot.value(), kTopicName) == 2);
     bool saw_publisher = false;
     bool saw_subscriber = false;
-    for (const auto& endpoint : snapshot.value().topic_endpoints) {
-        if (endpoint.topic_name != kTopicName) continue;
+    for (const auto& endpoint : topic->endpoints) {
+        assert(endpoint.topic_name == kTopicName);
         assert(endpoint.node_name == "alpha");
         assert(endpoint.node_namespace == "/dmw");
         assert(endpoint.wire_type == "dmw.test.GraphTopicDataType");
+        assert(endpoint.participant_gid != dmw::Gid{});
         if (endpoint.kind == dmw::EndpointKind::Publisher) saw_publisher = true;
         if (endpoint.kind == dmw::EndpointKind::Subscriber) saw_subscriber = true;
     }
@@ -158,10 +170,10 @@ int main() {
     assert(snapshot);
     const auto* service = find_service(snapshot.value(), kServiceName);
     assert(service != nullptr);
-    assert(service->server_candidate_count == 1);
-    assert(service->client_candidate_count == 1);
-    for (const auto& endpoint : snapshot.value().service_endpoints) {
-        if (endpoint.service_name != kServiceName) continue;
+    assert(count_service_kind(*service, dmw::ServiceEndpointKind::Server) == 1);
+    assert(count_service_kind(*service, dmw::ServiceEndpointKind::Client) == 1);
+    for (const auto& endpoint : service->endpoints) {
+        assert(endpoint.service_name == kServiceName);
         assert(endpoint.node_name == "alpha");
         assert(endpoint.request_wire_type == "dmw.test.GraphTopicDataType");
         assert(endpoint.response_wire_type == "dmw.test.GraphTopicDataType");
@@ -188,9 +200,13 @@ int main() {
         // request writer + response reader.  Depending on discovery timing it
         // may additionally see the peer's Client endpoints composed inside the
         // peer participant (a second candidate), and the peer's Server.
-        assert(remote_service->client_candidate_count >= 1);
-        assert(remote_service->client_candidate_count <= 2);
-        assert(remote_service->server_candidate_count <= 1);
+        const auto client_count =
+            count_service_kind(*remote_service, dmw::ServiceEndpointKind::Client);
+        const auto server_count =
+            count_service_kind(*remote_service, dmw::ServiceEndpointKind::Server);
+        assert(client_count >= 1);
+        assert(client_count <= 2);
+        assert(server_count <= 1);
     }
 
     // Service candidates must never be composed across participants: a request
@@ -212,10 +228,10 @@ int main() {
     for (int attempt = 0; attempt < 250 && !control_visible; ++attempt) {
         snapshot = ctx.graph_snapshot();
         assert(snapshot);
-        for (const auto& endpoint : snapshot.value().topic_endpoints) {
-            if (endpoint.topic_name != kControlTopic) continue;
-            if (endpoint.kind != dmw::EndpointKind::Publisher) continue;
-            control_visible = true;
+        if (const auto* control_topic = find_topic(snapshot.value(), kControlTopic)) {
+            for (const auto& endpoint : control_topic->endpoints) {
+                if (endpoint.kind == dmw::EndpointKind::Publisher) control_visible = true;
+            }
         }
         if (!control_visible) std::this_thread::sleep_for(20ms);
     }
@@ -223,7 +239,7 @@ int main() {
     snapshot = ctx.graph_snapshot();
     assert(snapshot);
     const auto* cross = find_service(snapshot.value(), kCrossService);
-    assert(cross == nullptr || cross->server_candidate_count == 0);
+    assert(cross == nullptr || count_service_kind(*cross, dmw::ServiceEndpointKind::Server) == 0);
 
     // Completing the pair inside the *same* participant does form a candidate.
     auto request_half_writer = node.value()->create_publisher(
@@ -236,7 +252,8 @@ int main() {
         snapshot = ctx.graph_snapshot();
         assert(snapshot);
         const auto* current = find_service(snapshot.value(), kCrossService);
-        if (current != nullptr && current->server_candidate_count > 0) {
+        if (current != nullptr &&
+            count_service_kind(*current, dmw::ServiceEndpointKind::Server) > 0) {
             same_participant_candidate = true;
             break;
         }
@@ -247,7 +264,7 @@ int main() {
     // GraphEvent is level-triggered on the observed revision.
     auto event = ctx.create_graph_event();
     assert(event);
-    dmw::GraphChangeInfo change;
+    dmw::GraphChangeInfo change{};
     const auto untouched = event.value()->take(change);
     assert(untouched && !untouched.value());
 
@@ -258,7 +275,7 @@ int main() {
 
     const auto taken = event.value()->take(change);
     assert(taken && taken.value());
-    assert(change.current_revision > change.previous_revision);
+    assert(change.current > change.previous);
     const auto exhausted = event.value()->take(change);
     assert(exhausted && !exhausted.value());
 
@@ -307,9 +324,10 @@ int main() {
     second_node.value().reset();
     snapshot = ctx.graph_snapshot();
     assert(snapshot);
-    assert(find_topic(snapshot.value(), kTopicName) != nullptr);
-    for (const auto& endpoint : snapshot.value().topic_endpoints) {
-        if (endpoint.topic_name == kTopicName) assert(endpoint.node_name == "alpha");
+    const auto* surviving_topic = find_topic(snapshot.value(), kTopicName);
+    assert(surviving_topic != nullptr);
+    for (const auto& endpoint : surviving_topic->endpoints) {
+        assert(endpoint.node_name == "alpha");
     }
 
     assert(ctx.shutdown());

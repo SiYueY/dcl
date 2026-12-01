@@ -270,7 +270,7 @@ Result<void> Context::install_graph_metadata_transport() {
 }
 
 void Context::close_graph_metadata_transport() noexcept {
-    graph_metadata_subscription_ = DiscoveryGraph::Subscription{};
+    graph_metadata_subscription_.close_and_drain();
     if (graph_metadata_) graph_metadata_->close();
     graph_metadata_.reset();
 }
@@ -561,6 +561,7 @@ void Context::shutdown() noexcept {
     std::unique_lock lock(operation_mutex_);
     operation_cv_.wait(lock, [this] { return is_shutdown_complete(); });
     lock.unlock();
+    if (graph_metadata_) graph_metadata_->stop_publisher();
     std::shared_ptr<RealtimeMonitor> monitor;
     {
         std::lock_guard monitor_lock(realtime_monitor_mutex_);

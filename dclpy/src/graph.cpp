@@ -27,7 +27,7 @@ bool NativeGraphEvent::quiescent() const noexcept {
 
 std::optional<dmw::GraphChangeInfo> NativeGraphEvent::take() {
   auto operation = backing_->operation();
-  dmw::GraphChangeInfo info;
+  dmw::GraphChangeInfo info{};
   if (!unwrap(operation->take(info)))
     return std::nullopt;
   return info;
@@ -44,7 +44,7 @@ NativeGraphEvent::take(const std::shared_ptr<DispatchPin> &pin) {
   }
   if (!typed->lease)
     throw EntityClosed();
-  dmw::GraphChangeInfo info;
+  dmw::GraphChangeInfo info{};
   if (!unwrap(typed->lease->take(info)))
     return std::nullopt;
   return info;
@@ -70,11 +70,6 @@ void bind_graph(py::module_ &module) {
   py::class_<dmw::NodeGraphInfo>(module, "NodeGraphInfo")
       .def_readonly("node_name", &dmw::NodeGraphInfo::node_name)
       .def_readonly("node_namespace", &dmw::NodeGraphInfo::node_namespace);
-  py::class_<dmw::TopicGraphInfo>(module, "TopicGraphInfo")
-      .def_readonly("topic_name", &dmw::TopicGraphInfo::topic_name)
-      .def_readonly("wire_types", &dmw::TopicGraphInfo::wire_types)
-      .def_readonly("publisher_count", &dmw::TopicGraphInfo::publisher_count)
-      .def_readonly("subscriber_count", &dmw::TopicGraphInfo::subscriber_count);
   py::class_<dmw::TopicEndpointInfo>(module, "TopicEndpointInfo")
       .def_readonly("endpoint_gid", &dmw::TopicEndpointInfo::endpoint_gid)
       .def_readonly("kind", &dmw::TopicEndpointInfo::kind)
@@ -82,17 +77,13 @@ void bind_graph(py::module_ &module) {
       .def_readonly("node_namespace", &dmw::TopicEndpointInfo::node_namespace)
       .def_readonly("topic_name", &dmw::TopicEndpointInfo::topic_name)
       .def_readonly("wire_type", &dmw::TopicEndpointInfo::wire_type)
-      .def_readonly("qos", &dmw::TopicEndpointInfo::qos);
-  py::class_<dmw::ServiceGraphInfo>(module, "ServiceGraphInfo")
-      .def_readonly("service_name", &dmw::ServiceGraphInfo::service_name)
-      .def_readonly("request_wire_types",
-                    &dmw::ServiceGraphInfo::request_wire_types)
-      .def_readonly("response_wire_types",
-                    &dmw::ServiceGraphInfo::response_wire_types)
-      .def_readonly("client_candidate_count",
-                    &dmw::ServiceGraphInfo::client_candidate_count)
-      .def_readonly("server_candidate_count",
-                    &dmw::ServiceGraphInfo::server_candidate_count);
+      .def_readonly("qos", &dmw::TopicEndpointInfo::qos)
+      .def_readonly("participant_gid", &dmw::TopicEndpointInfo::participant_gid)
+      .def_readonly("type_identity", &dmw::TopicEndpointInfo::type_identity)
+      .def_readonly("partitions", &dmw::TopicEndpointInfo::partitions);
+  py::class_<dmw::TopicGraphInfo>(module, "TopicGraphInfo")
+      .def_readonly("topic_name", &dmw::TopicGraphInfo::topic_name)
+      .def_readonly("endpoints", &dmw::TopicGraphInfo::endpoints);
   py::class_<dmw::ServiceEndpointInfo>(module, "ServiceEndpointInfo")
       .def_readonly("kind", &dmw::ServiceEndpointInfo::kind)
       .def_readonly("node_name", &dmw::ServiceEndpointInfo::node_name)
@@ -106,32 +97,28 @@ void bind_graph(py::module_ &module) {
                     &dmw::ServiceEndpointInfo::request_wire_type)
       .def_readonly("response_wire_type",
                     &dmw::ServiceEndpointInfo::response_wire_type);
-  py::class_<dmw::ActionGraphInfo>(module, "ActionGraphInfo")
-      .def_readonly("action_name", &dmw::ActionGraphInfo::action_name)
-      .def_readonly("client_candidate_count",
-                    &dmw::ActionGraphInfo::client_candidate_count)
-      .def_readonly("server_candidate_count",
-                    &dmw::ActionGraphInfo::server_candidate_count);
+  py::class_<dmw::ServiceGraphInfo>(module, "ServiceGraphInfo")
+      .def_readonly("service_name", &dmw::ServiceGraphInfo::service_name)
+      .def_readonly("endpoints", &dmw::ServiceGraphInfo::endpoints);
   py::class_<dmw::ActionEndpointInfo>(module, "ActionEndpointInfo")
       .def_readonly("kind", &dmw::ActionEndpointInfo::kind)
       .def_readonly("node_name", &dmw::ActionEndpointInfo::node_name)
       .def_readonly("node_namespace", &dmw::ActionEndpointInfo::node_namespace)
       .def_readonly("action_name", &dmw::ActionEndpointInfo::action_name)
       .def_readonly("endpoint_gids", &dmw::ActionEndpointInfo::endpoint_gids);
+  py::class_<dmw::ActionGraphInfo>(module, "ActionGraphInfo")
+      .def_readonly("action_name", &dmw::ActionGraphInfo::action_name)
+      .def_readonly("endpoints", &dmw::ActionGraphInfo::endpoints);
   py::class_<dmw::GraphSnapshot>(module, "GraphSnapshot")
       .def_readonly("revision", &dmw::GraphSnapshot::revision)
+      .def_readonly("degraded", &dmw::GraphSnapshot::degraded)
       .def_readonly("nodes", &dmw::GraphSnapshot::nodes)
       .def_readonly("topics", &dmw::GraphSnapshot::topics)
-      .def_readonly("topic_endpoints", &dmw::GraphSnapshot::topic_endpoints)
       .def_readonly("services", &dmw::GraphSnapshot::services)
-      .def_readonly("service_endpoints", &dmw::GraphSnapshot::service_endpoints)
-      .def_readonly("actions", &dmw::GraphSnapshot::actions)
-      .def_readonly("action_endpoints", &dmw::GraphSnapshot::action_endpoints);
+      .def_readonly("actions", &dmw::GraphSnapshot::actions);
   py::class_<dmw::GraphChangeInfo>(module, "GraphChangeInfo")
-      .def_readonly("previous_revision",
-                    &dmw::GraphChangeInfo::previous_revision)
-      .def_readonly("current_revision",
-                    &dmw::GraphChangeInfo::current_revision);
+      .def_readonly("previous", &dmw::GraphChangeInfo::previous)
+      .def_readonly("current", &dmw::GraphChangeInfo::current);
   auto event =
       py::class_<NativeGraphEvent, NativeWaitable,
                  std::shared_ptr<NativeGraphEvent>>(module, "_GraphEvent");

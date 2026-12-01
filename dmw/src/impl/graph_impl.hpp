@@ -81,9 +81,9 @@ public:
             std::lock_guard lock(state_mutex_);
             const auto current = context_->discovery_graph()->revision();
             if (current == cursor_) return Result<bool>::success(false);
-            GraphChangeInfo change;
-            change.previous_revision = cursor_;
-            change.current_revision = current;
+            GraphChangeInfo change{};
+            change.previous = cursor_;
+            change.current = current;
             cursor_ = current;
             info = change;
         }

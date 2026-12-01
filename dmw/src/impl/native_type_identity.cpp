@@ -66,4 +66,22 @@ Result<TypeIdentity> capture_type_identity(
         TypeIdentityAccess::create(std::move(name), std::move(minimal), std::move(complete)));
 }
 
+TypeIdentity capture_discovered_type_identity(
+    const eprosima::fastrtps::types::TypeInformation& info, std::string name) noexcept {
+    try {
+        Bytes minimal, complete;
+        if (auto a = hash_identifier(info.minimal().typeid_with_size().type_id(), xt::EK_MINIMAL);
+            a) {
+            minimal = std::move(a.value());
+        }
+        if (auto b = hash_identifier(info.complete().typeid_with_size().type_id(), xt::EK_COMPLETE);
+            b) {
+            complete = std::move(b.value());
+        }
+        return TypeIdentityAccess::create(std::move(name), std::move(minimal), std::move(complete));
+    } catch (...) {
+        return TypeIdentity{};
+    }
+}
+
 }  // namespace dmw::impl

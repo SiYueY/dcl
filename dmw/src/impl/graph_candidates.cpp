@@ -64,8 +64,11 @@ std::vector<EndpointCandidate> collect_endpoint_candidates(
     for (const auto& node : view.local_nodes) nodes_by_id.emplace(node.id, &node);
 
     // Node association published by remote peers, keyed by endpoint GUID.
+    // Only PresentValid snapshots contribute associations; PresentEmpty and
+    // Conflict explicitly carry no Node association.
     std::map<std::array<std::uint8_t, kDdsGuidSize>, const RemoteNodeRecord*> remote_by_gid;
     for (const auto& participant : view.remote_nodes) {
+        if (participant.status != RemoteMetadataStatus::PresentValid) continue;
         for (const auto& node : participant.nodes) {
             for (const auto& gid : node.reader_gids) {
                 remote_by_gid.emplace(gid, &node);
@@ -76,6 +79,11 @@ std::vector<EndpointCandidate> collect_endpoint_candidates(
         }
     }
 
+    const auto make_participant_gid = [](const eprosima::fastrtps::rtps::GuidPrefix_t& prefix) {
+        return to_gid(eprosima::fastrtps::rtps::GUID_t(
+            prefix, eprosima::fastrtps::rtps::c_EntityId_RTPSParticipant));
+    };
+
     std::vector<EndpointCandidate> candidates;
     std::unordered_set<Gid, GidHash> local_gids;
 
@@ -85,11 +93,14 @@ std::vector<EndpointCandidate> collect_endpoint_candidates(
         if (!normalized) continue;
         EndpointCandidate candidate;
         candidate.gid = to_gid(local.guid);
+        candidate.participant_gid = make_participant_gid(local.guid.guidPrefix);
         candidate.native_kind = local.kind;
         candidate.role = normalized->role;
         candidate.logical_name = normalized->logical_name;
         candidate.wire_type = local.type;
         candidate.qos = local.qos;
+        candidate.type_identity = local.type_identity;
+        candidate.partitions = local.partitions;
         candidate.participant_key = participant_key(local.guid.guidPrefix);
         if (const auto node = nodes_by_id.find(local.node_id); node != nodes_by_id.end()) {
             candidate.node_name = node->second->name;
@@ -114,11 +125,14 @@ std::vector<EndpointCandidate> collect_endpoint_candidates(
         if (!normalized) continue;
         EndpointCandidate candidate;
         candidate.gid = gid;
+        candidate.participant_gid = make_participant_gid(remote.guid.guidPrefix);
         candidate.native_kind = remote.kind;
         candidate.role = normalized->role;
         candidate.logical_name = normalized->logical_name;
         candidate.wire_type = remote.type;
         candidate.qos = remote.qos;
+        candidate.type_identity = remote.type_identity;
+        candidate.partitions = remote.partitions;
         candidate.participant_key = participant_key(remote.guid.guidPrefix);
         const auto association = remote_by_gid.find(candidate.gid.data);
         if (association != remote_by_gid.end()) {

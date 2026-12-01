@@ -18,11 +18,14 @@ namespace dmw::impl {
 /// One endpoint reduced to the graph facts shared by every aggregate view.
 struct EndpointCandidate {
     Gid gid{};
+    Gid participant_gid{};
     EndpointKind native_kind{EndpointKind::Reader};
     GraphEndpointRole role{GraphEndpointRole::Topic};
     std::string logical_name;
     std::string wire_type;
     Qos qos;
+    TypeIdentity type_identity;
+    std::vector<std::string> partitions;
     std::string node_name;
     std::string node_namespace;
     bool has_node{false};

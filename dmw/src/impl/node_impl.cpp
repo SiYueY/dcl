@@ -279,10 +279,11 @@ namespace {
 /// Bind one freshly created local DDS endpoint to its owning Node.
 impl::LocalEndpointRegistration bind_endpoint_metadata(
     const std::shared_ptr<impl::Context>& context, const eprosima::fastrtps::rtps::GUID_t& guid,
-    impl::EndpointKind kind, const std::string& dds_topic, std::string_view wire_type,
+    impl::EndpointKind kind, const std::string& dds_topic, const MessageType& type,
     const Qos& qos, std::uint64_t node_id) {
     return impl::register_local_endpoint(
-        context->discovery_graph(), guid, kind, dds_topic, std::string(wire_type), qos, node_id);
+        context->discovery_graph(), guid, kind, dds_topic, std::string(type.type_name()), qos,
+        node_id, type.identity());
 }
 
 }  // namespace
@@ -324,7 +325,7 @@ Result<std::unique_ptr<Publisher>> Node::Impl::create_publisher(
     try {
         auto metadata = bind_endpoint_metadata(
             impl_->context_, eprosima::fastrtps::rtps::iHandle2GUID(writer->get_instance_handle()),
-            impl::EndpointKind::Writer, dds_name, type.type_name(), qos, impl_->node_id_);
+            impl::EndpointKind::Writer, dds_name, type, qos, impl_->node_id_);
         publisher_impl = std::unique_ptr<Publisher::Impl>(new Publisher::Impl(
             impl_->context_, writer, std::move(logical_name.value()), type,
             std::move(topic.value()), std::move(metadata)));
@@ -378,7 +379,7 @@ Result<std::unique_ptr<Subscriber>> Node::Impl::create_subscriber(
     try {
         auto metadata = bind_endpoint_metadata(
             impl_->context_, eprosima::fastrtps::rtps::iHandle2GUID(reader->get_instance_handle()),
-            impl::EndpointKind::Reader, dds_name, type.type_name(), qos, impl_->node_id_);
+            impl::EndpointKind::Reader, dds_name, type, qos, impl_->node_id_);
         subscriber_impl = std::unique_ptr<Subscriber::Impl>(new Subscriber::Impl(
             impl_->context_, reader, std::move(logical_name.value()), type,
             std::move(topic.value()), std::move(metadata)));
@@ -470,11 +471,11 @@ Result<std::unique_ptr<Client>> Node::Impl::create_client(
     try {
         auto request_metadata = bind_endpoint_metadata(
             impl_->context_, eprosima::fastrtps::rtps::iHandle2GUID(writer->get_instance_handle()),
-            impl::EndpointKind::Writer, request_topic_name, type.request_type().type_name(), qos,
+            impl::EndpointKind::Writer, request_topic_name, type.request_type(), qos,
             impl_->node_id_);
         auto response_metadata = bind_endpoint_metadata(
             impl_->context_, eprosima::fastrtps::rtps::iHandle2GUID(reader->get_instance_handle()),
-            impl::EndpointKind::Reader, response_topic_name, type.response_type().type_name(), qos,
+            impl::EndpointKind::Reader, response_topic_name, type.response_type(), qos,
             impl_->node_id_);
         client_impl = std::unique_ptr<Client::Impl>(new Client::Impl(
             impl_->context_, std::move(logical_name.value()), type.request_type(),
@@ -573,11 +574,11 @@ Result<std::unique_ptr<Server>> Node::Impl::create_server(
     try {
         auto request_metadata = bind_endpoint_metadata(
             impl_->context_, eprosima::fastrtps::rtps::iHandle2GUID(reader->get_instance_handle()),
-            impl::EndpointKind::Reader, request_topic_name, type.request_type().type_name(), qos,
+            impl::EndpointKind::Reader, request_topic_name, type.request_type(), qos,
             impl_->node_id_);
         auto response_metadata = bind_endpoint_metadata(
             impl_->context_, eprosima::fastrtps::rtps::iHandle2GUID(writer->get_instance_handle()),
-            impl::EndpointKind::Writer, response_topic_name, type.response_type().type_name(), qos,
+            impl::EndpointKind::Writer, response_topic_name, type.response_type(), qos,
             impl_->node_id_);
         server_impl = std::unique_ptr<Server::Impl>(new Server::Impl(
             impl_->context_, reader, writer, std::move(logical_name.value()),

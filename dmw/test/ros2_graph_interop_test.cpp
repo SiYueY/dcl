@@ -115,14 +115,15 @@ int main() {
     (void)late_ros_publisher;
     const auto waited = wait_set.value()->wait(dmw::WaitTimeout::finite(10s).value());
     assert(waited && waited.value().status() == dmw::WaitStatus::Ready);
-    dmw::GraphChangeInfo event_change;
+    dmw::GraphChangeInfo event_change{};
     const auto taken = graph_event.value()->take(event_change);
     assert(taken && taken.value());
+    assert(event_change.current > event_change.previous);
 
     // --- the DMW graph learns the ROS 2 node and its endpoints ----------------
     bool saw_ros_node = false;
     bool associated_endpoint = false;
-    dmw::GraphSnapshot snapshot;
+    dmw::GraphSnapshot snapshot{};
     for (int attempt = 0; attempt < 100 && (!saw_ros_node || !associated_endpoint); ++attempt) {
         std::this_thread::sleep_for(100ms);
         const auto current = context.value()->graph_snapshot();
@@ -130,12 +131,14 @@ int main() {
         snapshot = current.value();
         saw_ros_node = snapshot_has_node(snapshot, "ros_graph_interop");
         associated_endpoint = false;
-        for (const auto& endpoint : snapshot.topic_endpoints) {
-            if (endpoint.topic_name != "/ros_graph_topic") continue;
-            if (endpoint.node_name != "ros_graph_interop") continue;
-            if (endpoint.kind != dmw::EndpointKind::Publisher) continue;
-            if (endpoint.node_namespace != "/") continue;
-            associated_endpoint = true;
+        for (const auto& topic : snapshot.topics) {
+            if (topic.topic_name != "/ros_graph_topic") continue;
+            for (const auto& endpoint : topic.endpoints) {
+                if (endpoint.node_name != "ros_graph_interop") continue;
+                if (endpoint.kind != dmw::EndpointKind::Publisher) continue;
+                if (endpoint.node_namespace != "/") continue;
+                associated_endpoint = true;
+            }
         }
     }
     assert(saw_ros_node);
@@ -153,10 +156,10 @@ int main() {
     for (const auto& topic : snapshot.topics) {
         assert(topic.topic_name != "/ros_discovery_info");
         assert(topic.topic_name != "ros_discovery_info");
-    }
-    for (const auto& endpoint : snapshot.topic_endpoints) {
-        assert(endpoint.topic_name != "/ros_discovery_info");
-        assert(endpoint.topic_name != "ros_discovery_info");
+        for (const auto& endpoint : topic.endpoints) {
+            assert(endpoint.topic_name != "/ros_discovery_info");
+            assert(endpoint.topic_name != "ros_discovery_info");
+        }
     }
 
     // --- the ROS 2 graph learns the DMW node ----------------------------------

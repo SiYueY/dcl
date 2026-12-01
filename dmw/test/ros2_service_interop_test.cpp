@@ -179,13 +179,16 @@ int main() {
                std::chrono::steady_clock::now() - metadata_begin < std::chrono::seconds(5)) {
             auto diag_snapshot = context.value()->graph_snapshot();
             assert(diag_snapshot);
-            for (const auto& endpoint : diag_snapshot.value().service_endpoints) {
-                if (endpoint.service_name == kDmwClientService &&
-                    endpoint.kind == dmw::ServiceEndpointKind::Server &&
-                    !endpoint.node_name.empty()) {
-                    service_node_associated = true;
-                    break;
+            for (const auto& service : diag_snapshot.value().services) {
+                if (service.service_name != kDmwClientService) continue;
+                for (const auto& endpoint : service.endpoints) {
+                    if (endpoint.kind == dmw::ServiceEndpointKind::Server &&
+                        !endpoint.node_name.empty()) {
+                        service_node_associated = true;
+                        break;
+                    }
                 }
+                if (service_node_associated) break;
             }
             if (!service_node_associated) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));

@@ -122,24 +122,26 @@ int main() {
         const auto snapshot = client_context.value()->graph_snapshot();
         assert(snapshot);
         bool saw_client_candidate = false;
+        bool saw_client_endpoint = false;
         for (const auto& action : snapshot.value().actions) {
             if (action.action_name != "/dmw/move") continue;
             // The client Context always contributes one candidate; once the
             // peer's endpoints are discovered its own Client composition is a
             // second, equally valid candidate.
-            assert(action.client_candidate_count >= 1);
-            assert(action.client_candidate_count <= 2);
+            std::size_t client_candidates = 0;
+            for (const auto& endpoint : action.endpoints) {
+                assert(endpoint.action_name == "/dmw/move");
+                assert(endpoint.endpoint_gids.size() == 8);
+                if (endpoint.kind != dmw::ActionEndpointKind::Client) continue;
+                ++client_candidates;
+                saw_client_endpoint = true;
+                assert(endpoint.node_name == "action_client");
+            }
+            assert(client_candidates >= 1);
+            assert(client_candidates <= 2);
             saw_client_candidate = true;
         }
         assert(saw_client_candidate);
-        bool saw_client_endpoint = false;
-        for (const auto& endpoint : snapshot.value().action_endpoints) {
-            if (endpoint.action_name != "/dmw/move") continue;
-            assert(endpoint.endpoint_gids.size() == 8);
-            if (endpoint.kind != dmw::ActionEndpointKind::Client) continue;
-            saw_client_endpoint = true;
-            assert(endpoint.node_name == "action_client");
-        }
         assert(saw_client_endpoint);
     }
 

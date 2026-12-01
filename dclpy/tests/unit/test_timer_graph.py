@@ -59,7 +59,7 @@ def test_manual_and_executor_graph_event_modes_are_exclusive():
         while not changes and time.monotonic() < deadline:
             executor.spin_once(0.05)
         assert changes
-        assert changes[0].current_revision > changes[0].previous_revision
+        assert changes[0].current > changes[0].previous
         peer.close()
         executor.request_shutdown()
         executor.shutdown()

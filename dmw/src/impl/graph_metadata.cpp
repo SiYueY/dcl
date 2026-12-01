@@ -165,6 +165,12 @@ public:
             }
             eprosima::fastrtps::rtps::GuidPrefix_t prefix{};
             std::copy_n(guid.begin(), 12, prefix.value);
+            const auto participant = graph->participant(prefix);
+            if (participant && participant->lifecycle == DiscoveryChange::Removed) {
+                continue;
+            }
+            const auto expected_generation =
+                participant ? std::optional<std::uint64_t>(participant->generation) : std::nullopt;
             std::vector<RemoteNodeRecord> nodes;
             nodes.reserve(sample.node_entities_info_seq.size());
             for (const auto& node : sample.node_entities_info_seq) {
@@ -182,7 +188,7 @@ public:
                 nodes.push_back(std::move(record));
             }
             const RemoteUpdateScope remote_update;
-            graph->apply_remote_nodes(prefix, std::move(nodes));
+            graph->apply_remote_nodes(prefix, std::move(nodes), expected_generation);
         }
         return true;
     }
@@ -359,6 +365,15 @@ Result<std::shared_ptr<GraphMetadataTransport>> GraphMetadataTransport::create(
         return Result<std::shared_ptr<GraphMetadataTransport>>::failure(
             Error(ErrorCode::DDSError, "Fast DDS rejected the graph metadata listener"));
     }
+    GraphMetadataTransport* raw_transport = transport.get();
+    transport->publish_owner_ = std::make_unique<MetadataPublishOwner>(
+        [raw_transport](std::uint64_t requested_revision) noexcept {
+            return raw_transport->publish_snapshot_once(requested_revision);
+        });
+    auto started = transport->publish_owner_->start();
+    if (!started) {
+        return Result<std::shared_ptr<GraphMetadataTransport>>::failure(std::move(started.error()));
+    }
     transport->entities_ = std::move(entities.value());
     creation_guard.transport = nullptr;
     return Result<std::shared_ptr<GraphMetadataTransport>>::success(std::move(transport));
@@ -366,9 +381,14 @@ Result<std::shared_ptr<GraphMetadataTransport>> GraphMetadataTransport::create(
 
 GraphMetadataTransport::~GraphMetadataTransport() noexcept { close(); }
 
+void GraphMetadataTransport::stop_publisher() noexcept {
+    if (publish_owner_) publish_owner_->stop();
+}
+
 void GraphMetadataTransport::close() noexcept {
     std::lock_guard close_lock(close_mutex_);
     if (closed_.exchange(true, std::memory_order_acq_rel)) return;
+    stop_publisher();
     if (context_ == nullptr) return;
     const auto cleanup = context_->acquire_cleanup();
     if (listener_) listener_->close_and_drain();
@@ -390,29 +410,43 @@ void GraphMetadataTransport::close() noexcept {
 }
 
 void GraphMetadataTransport::publish_local_snapshot() noexcept {
-    if (closed_.load(std::memory_order_acquire)) return;
+    if (closed_.load(std::memory_order_acquire) || !graph_ || !publish_owner_) return;
+    const auto local_rev = graph_->local_revision();
+    const auto desired = local_rev == UINT64_MAX ? UINT64_MAX : local_rev + 1;
+    publish_owner_->notify_revision(desired);
+}
+
+std::optional<std::uint64_t> GraphMetadataTransport::publish_snapshot_once(
+    std::uint64_t requested_revision) noexcept {
+    if (closed_.load(std::memory_order_acquire) || context_ == nullptr || context_->is_shutdown()) {
+        return requested_revision;
+    }
     const auto operation = context_->try_acquire_operation();
-    if (!operation) return;
+    if (!operation) return requested_revision;
     std::lock_guard lock(publish_mutex_);
-    if (closed_.load(std::memory_order_acquire) || writer_ == nullptr || graph_ == nullptr) return;
+    if (closed_.load(std::memory_order_acquire) || writer_ == nullptr || graph_ == nullptr) {
+        return requested_revision;
+    }
     try {
         const auto view = graph_->view();
         auto snapshot = build_local_snapshot(view, local_participant_guid_);
         const auto size = graph_metadata_size(snapshot);
         const auto& limits = context_->effective_deployment().native_limits;
         if (size > limits.max_metadata_bytes || size > limits.max_serialized_bytes) {
-            degraded_.store(true, std::memory_order_release);
-            return;
+            return std::nullopt;
         }
         NativeSample sample(*type_, NativeSample::Kind::TypedInput, &snapshot, size);
         NativePayloadOperation payload_operation;
         if (writer_->write(&sample, eprosima::fastdds::dds::HANDLE_NIL) !=
             eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK) {
-            degraded_.store(true, std::memory_order_release);
+            return std::nullopt;
         }
+        const auto actual_rev =
+            view.local_revision == UINT64_MAX ? UINT64_MAX : view.local_revision + 1;
+        return std::max(requested_revision, actual_rev);
     } catch (...) {
         // A metadata publish failure never rolls back committed local state.
-        degraded_.store(true, std::memory_order_release);
+        return std::nullopt;
     }
 }
 
@@ -430,13 +464,15 @@ void GraphMetadataTransport::ingest_pending() noexcept {
         // has fully released its internal state.  Never take from the reader
         // concurrently with one of our own metadata callbacks.
         listener_->wait_until_idle();
-        if (!listener_->ingest(reader_, *type_)) degraded_.store(true, std::memory_order_release);
+        if (!listener_->ingest(reader_, *type_)) {
+            ingest_degraded_.store(true, std::memory_order_release);
+        }
     } catch (const std::exception& error) {
         std::cerr << "DIAG graph metadata ingest exception: " << error.what() << std::endl;
-        degraded_.store(true, std::memory_order_release);
+        ingest_degraded_.store(true, std::memory_order_release);
     } catch (...) {
         std::cerr << "DIAG graph metadata ingest unknown exception" << std::endl;
-        degraded_.store(true, std::memory_order_release);
+        ingest_degraded_.store(true, std::memory_order_release);
     }
 }
 
