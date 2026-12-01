@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import tarfile
@@ -72,14 +73,26 @@ def main():
     parser.add_argument("--prefix", type=Path, required=True)
     parser.add_argument("--fastcdr-dir", type=Path, help="Directory containing fastcdr-config.cmake")
     parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--sanitizer", choices=("none", "address", "thread"), default="none",
+                        help="Build native code with assertions and ASan/UBSan or TSan instrumentation")
+    parser.add_argument("--tsan-legacy-clock-fallback", action="store_true",
+                        help="Use interceptable libstdc++ timed waits; not valid for real-clock jump qualification")
     parser.add_argument("--prepare-only", action="store_true", help="Verify, extract and patch; do not build/install")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
+    if args.tsan_legacy_clock_fallback and args.sanitizer != "thread":
+        parser.error("--tsan-legacy-clock-fallback requires --sanitizer thread")
     profile = manifest["profiles"][args.profile]
     patch = authority / profile["patch"]
     if digest(patch) != profile["patch_sha256"]:
         raise RuntimeError("Controlled patch SHA256 mismatch")
+    patches = [patch]
+    for entry in profile.get("additional_patches", []):
+        additional = authority / entry["path"]
+        if digest(additional) != entry["sha256"]:
+            raise RuntimeError("Additional controlled patch SHA256 mismatch")
+        patches.append(additional)
     verify_archive(args.fastdds_archive, profile["archive_sha256"])
     verify_archive(args.asio_archive, manifest["asio"]["archive_sha256"])
     root = args.build_dir.resolve()
@@ -94,6 +107,13 @@ def main():
         "fastcdr": profile["fastcdr"],
         "abi_configuration": profile["abi_configuration"],
     }
+    if len(patches) > 1:
+        recipe["additional_patches"] = [digest(value) for value in patches[1:]]
+    if args.sanitizer != "none":
+        recipe["sanitizer"] = args.sanitizer
+    clock_compat = authority.parents[1] / "cmake" / "tsan_legacy_clock.hpp"
+    if args.tsan_legacy_clock_fallback:
+        recipe["tsan_legacy_clock_fallback"] = digest(clock_compat)
     marker = root / "source-receipt.json"
     source = root / "vendor" / profile["root"]
     asio = root / "vendor" / manifest["asio"]["root"]
@@ -110,7 +130,8 @@ def main():
             staging = Path(temporary)
             extract(args.fastdds_archive, staging, profile["root"])
             extract(args.asio_archive, staging, manifest["asio"]["root"])
-            run("patch", "--batch", "--fuzz=0", "-p1", "-i", patch, cwd=staging / profile["root"])
+            for selected_patch in patches:
+                run("patch", "--batch", "--fuzz=0", "-p1", "-i", selected_patch, cwd=staging / profile["root"])
             staging.chmod(0o755)
             staging.rename(root / "vendor")
         receipt = {"recipe": recipe, "source_sha256": tree_digest(source), "asio_sha256": tree_digest(asio)}
@@ -142,7 +163,8 @@ def main():
     fastcdr = [f"-Dfastcdr_DIR={args.fastcdr_dir.resolve()}"] if args.fastcdr_dir else []
     run("cmake", "-S", dependency_check, "-B", root / "dependency-build", *fastcdr)
     options = [
-        "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG",
+        "-DCMAKE_BUILD_TYPE=Release",
+        f"-DCMAKE_CXX_FLAGS_RELEASE={'-O1 -DNDEBUG' if args.sanitizer == 'none' else '-O1 -g'}",
         "-DCMAKE_INSTALL_LIBDIR=lib", "-DBUILD_TESTING=OFF", "-DCOMPILE_EXAMPLES=OFF",
         # These macros affect public native layouts/vtables consumed by the
         # distribution's prebuilt ROS 2 plugins. Match that ABI configuration.
@@ -150,6 +172,16 @@ def main():
         "-DTHIRDPARTY=OFF", "-DTHIRDPARTY_UPDATE=OFF", f"-DAsio_INCLUDE_DIR={asio / 'asio' / 'include'}",
         f"-DCMAKE_INSTALL_PREFIX={prefix}", *fastcdr,
     ]
+    if args.sanitizer != "none":
+        instrumentation = "address,undefined" if args.sanitizer == "address" else "thread"
+        compile_flags = f"-fsanitize={instrumentation} -fno-omit-frame-pointer"
+        if args.tsan_legacy_clock_fallback:
+            compile_flags += " -include " + shlex.quote(str(clock_compat))
+        options.extend([
+            f"-DCMAKE_CXX_FLAGS={compile_flags}",
+            f"-DCMAKE_SHARED_LINKER_FLAGS=-fsanitize={instrumentation}",
+            f"-DCMAKE_EXE_LINKER_FLAGS=-fsanitize={instrumentation}",
+        ])
     run("cmake", "-S", source, "-B", root / "build", "-G", "Ninja", *options)
     # The native install also contains its discovery-server tool. Build the
     # complete selected configuration so install never relies on stale tools.

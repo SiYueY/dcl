@@ -1,0 +1,210 @@
+--- a/src/cpp/fastdds/domain/DomainParticipantImpl.hpp
++++ b/src/cpp/fastdds/domain/DomainParticipantImpl.hpp
+@@ -20,6 +20,7 @@
+ #ifndef _FASTDDS_PARTICIPANTIMPL_HPP_
+ #define _FASTDDS_PARTICIPANTIMPL_HPP_
+ #ifndef DOXYGEN_SHOULD_SKIP_THIS_PUBLIC
++#include <condition_variable>
+ #include <fastdds/rtps/common/Guid.h>
+ #include <fastdds/rtps/participant/RTPSParticipantListener.h>
+ #include <fastdds/rtps/reader/StatefulReader.h>
+@@ -104,12 +105,19 @@
+     ReturnCode_t set_listener(
+             DomainParticipantListener* listener)
+     {
++        std::unique_lock<std::mutex> lock(listener_mutex_);
++        listener_cv_.wait(lock, [this]
++                {
++                    return rtps_listener_.callback_counter_ <= 0;
++                });
++        rtps_listener_.callback_counter_ = listener == nullptr ? -1 : 0;
+         listener_ = listener;
+         return ReturnCode_t::RETCODE_OK;
+     }
+ 
+-    const DomainParticipantListener* get_listener() const
++    DomainParticipantListener* get_listener() const
+     {
++        std::lock_guard<std::mutex> lock(listener_mutex_);
+         return listener_;
+     }
+ 
+@@ -523,8 +531,61 @@
+ 
+     uint32_t id_counter_ = 0;
+ 
++    // Backport the upstream discovery callback drain (2.9.1/2.14.7).
++    mutable std::mutex listener_mutex_;
++    std::condition_variable listener_cv_;
++
+     class MyRTPSParticipantListener : public fastrtps::rtps::RTPSParticipantListener
+     {
++        struct Sentry
++        {
++            Sentry(
++                    MyRTPSParticipantListener* listener)
++                : listener_(listener)
++                , on_guard_(false)
++            {
++                std::lock_guard<std::mutex> _(listener_->participant_->listener_mutex_);
++                if (listener_ != nullptr && listener_->participant_ != nullptr &&
++                        listener_->participant_->listener_ != nullptr &&
++                        listener_->participant_->participant_ != nullptr)
++                {
++                    if (listener_->callback_counter_ >= 0)
++                    {
++                        ++listener_->callback_counter_;
++                        on_guard_ = true;
++                    }
++                }
++            }
++
++            ~Sentry()
++            {
++                if (on_guard_)
++                {
++                    bool notify = false;
++                    {
++                        std::lock_guard<std::mutex> lock(listener_->participant_->listener_mutex_);
++                        assert(
++                            listener_ != nullptr && listener_->participant_ != nullptr && listener_->participant_->listener_ != nullptr &&
++                            listener_->participant_->participant_ != nullptr);
++                        --listener_->callback_counter_;
++                        notify = !listener_->callback_counter_;
++                    }
++                    if (notify)
++                    {
++                        listener_->participant_->listener_cv_.notify_all();
++                    }
++                }
++            }
++
++            operator bool () const
++            {
++                return on_guard_;
++            }
++
++            MyRTPSParticipantListener* listener_ = nullptr;
++            bool on_guard_;
++        };
++
+     public:
+ 
+         MyRTPSParticipantListener(
+@@ -535,6 +596,7 @@
+ 
+         virtual ~MyRTPSParticipantListener() override
+         {
++            assert(callback_counter_ <= 0);
+         }
+ 
+         void onParticipantDiscovery(
+@@ -575,6 +637,7 @@
+                 const fastrtps::types::TypeInformation& type_information) override;
+ 
+         DomainParticipantImpl* participant_;
++        int callback_counter_ = 0;
+ 
+     }
+     rtps_listener_;
+--- a/src/cpp/fastdds/domain/DomainParticipantImpl.cpp
++++ b/src/cpp/fastdds/domain/DomainParticipantImpl.cpp
+@@ -252,7 +252,8 @@
+     {
+         participant_->set_listener(nullptr);
+     }
+-    rtps_listener_.participant_ = nullptr;
++    // The RTPS listener keeps its owning Impl until reception/event threads
++    // have joined in removeRTPSParticipant(). The closed counter rejects calls.
+ 
+     // The function to disable the DomainParticipantImpl is called from
+     // DomainParticipantFactory::delete_participant() and DomainParticipantFactory destructor.
+@@ -323,6 +324,9 @@
+         std::lock_guard<std::mutex> lock(mtx_types_);
+         types_.clear();
+     }
++
++    std::lock_guard<std::mutex> listener_lock(listener_mutex_);
++    assert(rtps_listener_.callback_counter_ <= 0);
+ 
+     if (participant_)
+     {
+@@ -1572,7 +1576,8 @@
+         RTPSParticipant*,
+         ParticipantDiscoveryInfo&& info)
+ {
+-    if (participant_ != nullptr && participant_->listener_ != nullptr)
++    Sentry sentinel(this);
++    if (sentinel)
+     {
+         participant_->listener_->on_participant_discovery(participant_->participant_, std::move(info));
+     }
+@@ -1583,7 +1588,8 @@
+         RTPSParticipant*,
+         ParticipantAuthenticationInfo&& info)
+ {
+-    if (participant_ != nullptr && participant_->listener_ != nullptr)
++    Sentry sentinel(this);
++    if (sentinel)
+     {
+         participant_->listener_->onParticipantAuthentication(participant_->participant_, std::move(info));
+     }
+@@ -1595,7 +1601,8 @@
+         RTPSParticipant*,
+         ReaderDiscoveryInfo&& info)
+ {
+-    if (participant_ != nullptr && participant_->listener_ != nullptr)
++    Sentry sentinel(this);
++    if (sentinel)
+     {
+         participant_->listener_->on_subscriber_discovery(participant_->participant_, std::move(info));
+     }
+@@ -1605,7 +1612,8 @@
+         RTPSParticipant*,
+         WriterDiscoveryInfo&& info)
+ {
+-    if (participant_ != nullptr && participant_->listener_ != nullptr)
++    Sentry sentinel(this);
++    if (sentinel)
+     {
+         participant_->listener_->on_publisher_discovery(participant_->participant_, std::move(info));
+     }
+@@ -1619,7 +1627,8 @@
+         const fastrtps::types::TypeObject* object,
+         fastrtps::types::DynamicType_ptr dyn_type)
+ {
+-    if (participant_ != nullptr && participant_->listener_ != nullptr)
++    Sentry sentinel(this);
++    if (sentinel)
+     {
+         participant_->listener_->on_type_discovery(
+             participant_->participant_,
+@@ -1638,7 +1647,8 @@
+         const fastrtps::rtps::SampleIdentity& request_sample_id,
+         const fastrtps::types::TypeIdentifierWithSizeSeq& dependencies)
+ {
+-    if (participant_ != nullptr && participant_->listener_ != nullptr)
++    Sentry sentinel(this);
++    if (sentinel)
+     {
+         participant_->listener_->on_type_dependencies_reply(
+             participant_->participant_, request_sample_id, dependencies);
+@@ -1653,7 +1663,8 @@
+         const fastrtps::string_255& type_name,
+         const fastrtps::types::TypeInformation& type_information)
+ {
+-    if (participant_ != nullptr && participant_->listener_ != nullptr)
++    Sentry sentinel(this);
++    if (sentinel)
+     {
+         if (type_information.complete().typeid_with_size().type_id()._d() > 0
+                 || type_information.minimal().typeid_with_size().type_id()._d() > 0)
+@@ -2332,7 +2343,7 @@
+ {
+     if (participant_->get_status_mask().is_active(status))
+     {
+-        return listener_;
++        return get_listener();
+     }
+     return nullptr;
+ }

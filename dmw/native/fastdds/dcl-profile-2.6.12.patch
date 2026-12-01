@@ -59,8 +59,8 @@
 +#include <cstdint>
 +extern "C" RTPS_DllAPI std::uint64_t dcl_fastdds_profile_v1() noexcept
 +{
-+    // Custom DDS payload pool, InfoTS absence preservation, pool capacity isolation.
-+    return 0x44434c0000000007ULL;
++    // Custom payload pools, InfoTS, capacity isolation, participant callback drain.
++    return 0x44434c000000000fULL;
 +}
 --- a/src/cpp/fastdds/publisher/DataWriterImpl.cpp
 +++ b/src/cpp/fastdds/publisher/DataWriterImpl.cpp
