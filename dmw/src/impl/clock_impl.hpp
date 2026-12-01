@@ -50,6 +50,13 @@ public:
         std::uint64_t initial_revision{0};
     };
 
+    /// Notifications captured under ClockState::mutex_ to be dispatched after
+    /// releasing every lock (ParameterStoreState::mutex_ and ClockState::mutex_).
+    struct PreparedOverrideCommit {
+        std::vector<std::function<void()>> wake_targets;
+        std::vector<std::shared_ptr<GuardConditionState>> jump_targets;
+    };
+
     ClockState(
         std::shared_ptr<impl::Context> context, ClockType type,
         bool node_owned_ros = false) noexcept;
@@ -91,6 +98,16 @@ public:
 
     /// Internal ROS override activation used by Node-owned TimeSource / use_sim_time.
     Result<void> set_ros_time_override_internal(bool enabled);
+
+    /// Two-phase atomic commit invoked under ParameterStoreState::mutex_ (fixed
+    /// lock order ParameterStore -> ClockState). Preallocates notification
+    /// targets, commits ClockState override and invokes `noexcept_store_commit`
+    /// while holding both locks so no observer can see a half-committed state.
+    /// Caller MUST call notify_override_commit() after releasing all locks.
+    Result<PreparedOverrideCommit> prepare_and_commit_ros_time_override_with(
+        bool enabled, const std::function<void()>& noexcept_store_commit);
+
+    static void notify_override_commit(PreparedOverrideCommit& commit) noexcept;
 
     /// Capture clock identity + activation generation for a Node ROS time update.
     Result<std::pair<std::uint64_t, std::uint64_t>> prepare_ros_time_update() const;

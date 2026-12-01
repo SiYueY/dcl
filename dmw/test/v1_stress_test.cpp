@@ -217,7 +217,9 @@ void stress_parameters(std::uint32_t domain) {
     node_options.node_name = "stress_parameters";
     auto node = context.value()->create_node(node_options);
     assert(node);
-    assert(node.value()->declare_parameter("value", dmw::ParameterValue::make_integer(0)));
+    dmw::ParameterChangeSet init_changes;
+    assert(node.value()->declare_parameter(
+        dmw::Parameter{"value", dmw::ParameterValue::make_integer(0)}, {}, false, init_changes));
 
     std::atomic<bool> failed{false};
     std::vector<std::thread> writers;

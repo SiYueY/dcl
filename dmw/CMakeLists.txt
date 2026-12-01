@@ -664,6 +664,35 @@ if(BUILD_TESTING)
         else()
             message(STATUS "ROS 2 Service dependencies not found; skipping Service interop test")
         endif()
+        find_package(rcl_interfaces QUIET)
+        find_package(rosgraph_msgs QUIET)
+        if(rclcpp_FOUND AND rcl_interfaces_FOUND AND rosgraph_msgs_FOUND)
+            add_executable(
+                dmw_ros2_parameter_clock_interop_test
+                test/ros2_parameter_clock_interop_test.cpp
+            )
+            target_link_libraries(
+                dmw_ros2_parameter_clock_interop_test
+                PRIVATE
+                    dmw::fastdds_binding
+                    rclcpp::rclcpp
+                    rcl_interfaces::rcl_interfaces__rosidl_typesupport_cpp
+                    rcl_interfaces::rcl_interfaces__rosidl_typesupport_fastrtps_cpp
+                    rosgraph_msgs::rosgraph_msgs__rosidl_typesupport_cpp
+                    rosgraph_msgs::rosgraph_msgs__rosidl_typesupport_fastrtps_cpp
+            )
+            add_test(
+                NAME dmw.ros2_parameter_clock_interop
+                COMMAND dmw_ros2_parameter_clock_interop_test
+            )
+            set_tests_properties(
+                dmw.ros2_parameter_clock_interop
+                PROPERTIES
+                    ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
+                    LABELS "integration;ros2"
+                    TIMEOUT 30
+            )
+        endif()
         find_package(rclcpp_action QUIET)
         find_package(action_msgs QUIET)
         find_package(std_srvs QUIET)

@@ -1,4 +1,5 @@
 #include "impl/parameter_store.hpp"
+#include "impl/clock_impl.hpp"
 #include "impl/parameter_selector.hpp"
 
 #include <algorithm>
@@ -6,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -16,8 +18,9 @@ namespace dmw::impl {
 
 namespace {
 
-constexpr std::size_t kUnlimitedDepth = 0;
+constexpr std::uint64_t kUnlimitedDepth = 0;
 constexpr double kFloatingEpsilon = 1e-9;
+constexpr std::string_view kUseSimTimeName = "use_sim_time";
 
 bool is_token_start(char value) noexcept {
     return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') || value == '_';
@@ -104,16 +107,16 @@ bool double_value_is_acceptable(double value, const FloatingPointRange& range) n
     return true;
 }
 
-std::size_t count_tokens(std::string_view name) noexcept {
-    std::size_t count = 1;
+std::uint64_t count_tokens(std::string_view name) noexcept {
+    std::uint64_t count = 1;
     for (const char character : name) {
         if (character == '.') ++count;
     }
     return count;
 }
 
-std::string truncate_to_depth(std::string_view name, std::size_t tokens) {
-    std::size_t seen = 0;
+std::string truncate_to_depth(std::string_view name, std::uint64_t tokens) {
+    std::uint64_t seen = 0;
     for (std::size_t index = 0; index < name.size(); ++index) {
         if (name[index] == '.') {
             ++seen;
@@ -188,8 +191,36 @@ std::vector<Parameter> select_parameter_overrides(
 }
 
 ParameterStoreState::ParameterStoreState(
-    bool allow_undeclared_parameters, std::vector<Parameter> overrides)
-: allow_undeclared_parameters_(allow_undeclared_parameters), overrides_(std::move(overrides)) {}
+    bool allow_undeclared_parameters, std::vector<Parameter> overrides, bool ros2_mode,
+    std::shared_ptr<ClockState> ros_clock)
+: allow_undeclared_parameters_(allow_undeclared_parameters),
+  ros2_mode_(ros2_mode),
+  overrides_(std::move(overrides)),
+  ros_clock_(std::move(ros_clock)) {}
+
+Result<void> ParameterStoreState::initialize_builtin_use_sim_time() {
+    if (!ros2_mode_) return Result<void>::success();
+    bool initial_enabled = false;
+    {
+        std::lock_guard lock(mutex_);
+        const std::string key(kUseSimTimeName);
+        if (parameters_.count(key) != 0) {
+            return Result<void>::success();
+        }
+        ParameterDescriptor descriptor;
+        descriptor.description = "Use simulation time from /clock";
+        descriptor.read_only = false;
+        descriptor.dynamic_typing = false;
+        auto declared = declare_locked(key, ParameterValue(false), descriptor, false);
+        if (!declared) return Result<void>::failure(std::move(declared.error()));
+        initial_enabled = declared.value().value.as_bool();
+    }
+    if (initial_enabled && ros_clock_) {
+        auto activated = ros_clock_->set_ros_time_override_internal(true);
+        if (!activated) return activated;
+    }
+    return Result<void>::success();
+}
 
 Result<void> ParameterStoreState::validate_descriptor(
     const ParameterDescriptor& descriptor, const ParameterValue& direct_value) {
@@ -311,45 +342,65 @@ Result<Parameter> ParameterStoreState::declare_locked(
 }
 
 Result<Parameter> ParameterStoreState::declare(
-    std::string_view name, const ParameterValue& default_value,
-    const ParameterDescriptor& descriptor, bool ignore_override) {
-    auto valid_name = validate_parameter_name(name);
+    const Parameter& parameter, const ParameterDescriptor& descriptor, bool ignore_override,
+    ParameterChangeSet& change_set) {
+    auto valid_name = validate_parameter_name(parameter.name);
     if (!valid_name) return Result<Parameter>::failure(std::move(valid_name.error()));
-    auto valid_descriptor = validate_descriptor(descriptor, default_value);
+    auto valid_descriptor = validate_descriptor(descriptor, parameter.value);
     if (!valid_descriptor) {
         return Result<Parameter>::failure(std::move(valid_descriptor.error()));
     }
 
     std::lock_guard lock(mutex_);
-    const std::string key(name);
-    if (parameters_.count(key) != 0) {
+    if (parameters_.count(parameter.name) != 0) {
         return Result<Parameter>::failure(
             Error(ErrorCode::AlreadyExists, "Parameter is already declared"));
     }
-    auto declared = declare_locked(key, default_value, descriptor, ignore_override);
+    if (revision_ == std::numeric_limits<std::uint64_t>::max()) {
+        return Result<Parameter>::failure(
+            Error(ErrorCode::ResourceExhausted, "Parameter revision exhausted"));
+    }
+    auto declared = declare_locked(parameter.name, parameter.value, descriptor, ignore_override);
     if (!declared) return declared;
+    ParameterChangeSet delta;
     try {
-        pending_changes_.new_parameters.push_back(declared.value());
+        delta.new_parameters.push_back(declared.value());
     } catch (...) {
-        // The public declare operation is transactional: if recording the
-        // change-set allocation fails, undo the already-inserted store entry.
-        parameters_.erase(key);
+        // The public declare operation is transactional (§3.10.12): if
+        // recording the change-set allocation fails, undo the inserted entry.
+        parameters_.erase(parameter.name);
         throw;
     }
+    ++revision_;
+    delta.revision = revision_;
+    change_set = std::move(delta);
     return declared;
 }
 
-Result<void> ParameterStoreState::undeclare(std::string_view name) {
+Result<void> ParameterStoreState::undeclare(
+    std::string_view name, ParameterChangeSet& change_set) {
     auto valid_name = validate_parameter_name(name);
     if (!valid_name) return valid_name;
+    if (ros2_mode_ && name == kUseSimTimeName) {
+        return Result<void>::failure(Error(
+            ErrorCode::InvalidState, "Built-in parameter 'use_sim_time' cannot be undeclared"));
+    }
     std::lock_guard lock(mutex_);
     const std::string key(name);
     const auto found = parameters_.find(key);
     if (found == parameters_.end()) {
         return Result<void>::failure(Error(ErrorCode::NotFound, "Parameter is not declared"));
     }
-    pending_changes_.deleted_parameters.push_back(Parameter{key, found->second.value});
+    if (revision_ == std::numeric_limits<std::uint64_t>::max()) {
+        return Result<void>::failure(
+            Error(ErrorCode::ResourceExhausted, "Parameter revision exhausted"));
+    }
+    ParameterChangeSet delta;
+    delta.deleted_parameters.push_back(Parameter{key, found->second.value});
     parameters_.erase(found);
+    ++revision_;
+    delta.revision = revision_;
+    change_set = std::move(delta);
     return Result<void>::success();
 }
 
@@ -376,12 +427,26 @@ Result<Parameter> ParameterStoreState::get(std::string_view name) const {
 
 Result<std::vector<Parameter>> ParameterStoreState::get_many(
     const std::vector<std::string>& names) const {
+    for (const auto& name : names) {
+        auto valid_name = validate_parameter_name(name);
+        if (!valid_name) {
+            return Result<std::vector<Parameter>>::failure(std::move(valid_name.error()));
+        }
+    }
     std::vector<Parameter> result;
     result.reserve(names.size());
+    std::lock_guard lock(mutex_);
     for (const auto& name : names) {
-        auto value = get(name);
-        if (!value) return Result<std::vector<Parameter>>::failure(std::move(value.error()));
-        result.push_back(std::move(value.value()));
+        const auto found = parameters_.find(name);
+        if (found == parameters_.end()) {
+            if (allow_undeclared_parameters_) {
+                result.push_back(Parameter{name, ParameterValue{}});
+                continue;
+            }
+            return Result<std::vector<Parameter>>::failure(
+                Error(ErrorCode::NotFound, "Parameter is not declared"));
+        }
+        result.push_back(Parameter{found->first, found->second.value});
     }
     return Result<std::vector<Parameter>>::success(std::move(result));
 }
@@ -392,14 +457,67 @@ Result<ParameterDescriptor> ParameterStoreState::describe(std::string_view name)
     std::lock_guard lock(mutex_);
     const auto found = parameters_.find(std::string(name));
     if (found == parameters_.end()) {
+        if (allow_undeclared_parameters_) {
+            return Result<ParameterDescriptor>::success(ParameterDescriptor{});
+        }
         return Result<ParameterDescriptor>::failure(
             Error(ErrorCode::NotFound, "Parameter is not declared"));
     }
     return Result<ParameterDescriptor>::success(found->second.descriptor);
 }
 
+Result<std::vector<ParameterDescriptor>> ParameterStoreState::describe_many(
+    const std::vector<std::string>& names) const {
+    for (const auto& name : names) {
+        auto valid_name = validate_parameter_name(name);
+        if (!valid_name) {
+            return Result<std::vector<ParameterDescriptor>>::failure(std::move(valid_name.error()));
+        }
+    }
+    std::vector<ParameterDescriptor> result;
+    result.reserve(names.size());
+    std::lock_guard lock(mutex_);
+    for (const auto& name : names) {
+        const auto found = parameters_.find(name);
+        if (found == parameters_.end()) {
+            if (allow_undeclared_parameters_) {
+                result.push_back(ParameterDescriptor{});
+                continue;
+            }
+            return Result<std::vector<ParameterDescriptor>>::failure(
+                Error(ErrorCode::NotFound, "Parameter is not declared"));
+        }
+        result.push_back(found->second.descriptor);
+    }
+    return Result<std::vector<ParameterDescriptor>>::success(std::move(result));
+}
+
+Result<std::vector<ParameterQueryItem>> ParameterStoreState::query_many(
+    const std::vector<std::string>& names) const {
+    for (const auto& name : names) {
+        auto valid_name = validate_parameter_name(name);
+        if (!valid_name) {
+            return Result<std::vector<ParameterQueryItem>>::failure(std::move(valid_name.error()));
+        }
+    }
+    std::vector<ParameterQueryItem> result;
+    result.reserve(names.size());
+    std::lock_guard lock(mutex_);
+    for (const auto& name : names) {
+        const auto found = parameters_.find(name);
+        if (found == parameters_.end()) {
+            result.push_back(
+                ParameterQueryItem{name, false, ParameterValue{}, ParameterDescriptor{}});
+            continue;
+        }
+        result.push_back(
+            ParameterQueryItem{name, true, found->second.value, found->second.descriptor});
+    }
+    return Result<std::vector<ParameterQueryItem>>::success(std::move(result));
+}
+
 Result<ParameterListResult> ParameterStoreState::list(
-    const std::vector<std::string>& prefixes, std::size_t depth) const {
+    const std::vector<std::string>& prefixes, std::uint64_t depth) const {
     for (const auto& prefix : prefixes) {
         if (!prefix.empty()) {
             auto valid_name = validate_parameter_name(prefix);
@@ -462,55 +580,72 @@ Result<ParameterChangeSet> ParameterStoreState::set_atomically(
     auto shape = validate_name_and_duplicates(parameters);
     if (!shape) return Result<ParameterChangeSet>::failure(std::move(shape.error()));
 
-    std::lock_guard lock(mutex_);
-    for (const auto& parameter : parameters) {
-        auto validated = validate_assignment_locked(parameter.name, parameter.value, false);
-        if (!validated) {
-            return Result<ParameterChangeSet>::failure(std::move(validated.error()));
-        }
-    }
-
-    // Prepare every allocation before the commit point so a failed set leaves
-    // all previous values untouched.
-    auto candidate_parameters = parameters_;
+    std::optional<ClockState::PreparedOverrideCommit> clock_notifications;
     ParameterChangeSet delta;
-    delta.new_parameters.reserve(parameters.size());
-    delta.changed_parameters.reserve(parameters.size());
-    for (const auto& parameter : parameters) {
-        const auto found = candidate_parameters.find(parameter.name);
-        if (found == candidate_parameters.end()) {
-            candidate_parameters.emplace(
-                parameter.name, StoredParameter{parameter.value, ParameterDescriptor{}});
-            delta.new_parameters.push_back(parameter);
-            continue;
+    {
+        std::lock_guard lock(mutex_);
+        for (const auto& parameter : parameters) {
+            auto validated = validate_assignment_locked(parameter.name, parameter.value, false);
+            if (!validated) {
+                return Result<ParameterChangeSet>::failure(std::move(validated.error()));
+            }
         }
-        if (found->second.value == parameter.value) continue;
-        found->second.value = parameter.value;
-        delta.changed_parameters.push_back(parameter);
+
+        // Prepare every allocation before the commit point so a failed set
+        // leaves all previous values untouched.
+        auto candidate_parameters = parameters_;
+        delta.new_parameters.reserve(parameters.size());
+        delta.changed_parameters.reserve(parameters.size());
+        std::optional<bool> use_sim_time_changed;
+        for (const auto& parameter : parameters) {
+            const auto found = candidate_parameters.find(parameter.name);
+            if (found == candidate_parameters.end()) {
+                candidate_parameters.emplace(
+                    parameter.name, StoredParameter{parameter.value, ParameterDescriptor{}});
+                delta.new_parameters.push_back(parameter);
+                continue;
+            }
+            if (found->second.value == parameter.value) continue;
+            found->second.value = parameter.value;
+            delta.changed_parameters.push_back(parameter);
+            if (ros2_mode_ && parameter.name == kUseSimTimeName &&
+                parameter.value.type() == ParameterType::Bool) {
+                use_sim_time_changed = parameter.value.as_bool();
+            }
+        }
+
+        if (delta.empty()) {
+            return Result<ParameterChangeSet>::success(std::move(delta));
+        }
+        if (revision_ == std::numeric_limits<std::uint64_t>::max()) {
+            return Result<ParameterChangeSet>::failure(
+                Error(ErrorCode::ResourceExhausted, "Parameter revision exhausted"));
+        }
+
+        auto commit_store = [&]() noexcept {
+            parameters_.swap(candidate_parameters);
+            ++revision_;
+            delta.revision = revision_;
+        };
+
+        if (use_sim_time_changed.has_value() && ros_clock_) {
+            // Fixed lock order: ParameterStoreState::mutex_ -> ClockState::mutex_.
+            auto clock_commit = ros_clock_->prepare_and_commit_ros_time_override_with(
+                *use_sim_time_changed, commit_store);
+            if (!clock_commit) {
+                return Result<ParameterChangeSet>::failure(std::move(clock_commit.error()));
+            }
+            clock_notifications = std::move(clock_commit.value());
+        } else {
+            commit_store();
+        }
     }
 
-    auto candidate_pending = pending_changes_;
-    candidate_pending.new_parameters.insert(
-        candidate_pending.new_parameters.end(), delta.new_parameters.begin(),
-        delta.new_parameters.end());
-    candidate_pending.changed_parameters.insert(
-        candidate_pending.changed_parameters.end(), delta.changed_parameters.begin(),
-        delta.changed_parameters.end());
-
-    parameters_.swap(candidate_parameters);
-    pending_changes_.new_parameters.swap(candidate_pending.new_parameters);
-    pending_changes_.changed_parameters.swap(candidate_pending.changed_parameters);
-    pending_changes_.deleted_parameters.swap(candidate_pending.deleted_parameters);
+    // Dispatch clock wake/jump notifications completely outside all locks.
+    if (clock_notifications) {
+        ClockState::notify_override_commit(*clock_notifications);
+    }
     return Result<ParameterChangeSet>::success(std::move(delta));
-}
-
-Result<ParameterChangeSet> ParameterStoreState::take_changes() {
-    std::lock_guard lock(mutex_);
-    ParameterChangeSet result;
-    result.new_parameters.swap(pending_changes_.new_parameters);
-    result.changed_parameters.swap(pending_changes_.changed_parameters);
-    result.deleted_parameters.swap(pending_changes_.deleted_parameters);
-    return Result<ParameterChangeSet>::success(std::move(result));
 }
 
 }  // namespace dmw::impl

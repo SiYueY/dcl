@@ -92,11 +92,12 @@ Node::Impl::Impl(
   node_namespace_(std::move(node_namespace)),
   fully_qualified_name_(node_namespace_ == "/" ? "/" + name_ : node_namespace_ + "/" + name_),
   remaps_(std::move(remaps)),
-  parameters_(std::make_unique<impl::ParameterStoreState>(
-      allow_undeclared_parameters,
-      impl::select_parameter_overrides(parameter_overrides, fully_qualified_name_))),
   ros_clock_(std::make_shared<impl::ClockState>(
       context_, ClockType::Ros, context_->runtime_mode() == RuntimeMode::ROS2)),
+  parameters_(std::make_unique<impl::ParameterStoreState>(
+      allow_undeclared_parameters,
+      impl::select_parameter_overrides(parameter_overrides, fully_qualified_name_),
+      context_->runtime_mode() == RuntimeMode::ROS2, ros_clock_)),
   node_id_(context_->discovery_graph()->add_local_node(name_, node_namespace_)) {}
 
 Node::Impl::~Impl() noexcept {
@@ -106,6 +107,10 @@ Node::Impl::~Impl() noexcept {
 
 Result<void> Node::Impl::initialize_ros_clock() {
     return ros_clock_->initialize_realtime_monitor();
+}
+
+Result<void> Node::Impl::initialize_builtin_parameters() {
+    return parameters_->initialize_builtin_use_sim_time();
 }
 
 Result<std::unique_ptr<Clock>> Node::Impl::ros_clock() const {
@@ -147,12 +152,12 @@ Result<std::unique_ptr<TimeJumpEvent>> Node::Impl::create_time_jump_event() {
 }
 
 Result<Parameter> Node::Impl::declare_parameter(
-    std::string_view name, const ParameterValue& default_value,
-    const ParameterDescriptor& descriptor, bool ignore_override) {
-    auto valid_name = impl::validate_parameter_name(name);
+    const Parameter& parameter, const ParameterDescriptor& descriptor, bool ignore_override,
+    ParameterChangeSet& change_set) {
+    auto valid_name = impl::validate_parameter_name(parameter.name);
     if (!valid_name) return Result<Parameter>::failure(std::move(valid_name.error()));
     auto valid_descriptor =
-        impl::ParameterStoreState::validate_descriptor(descriptor, default_value);
+        impl::ParameterStoreState::validate_descriptor(descriptor, parameter.value);
     if (!valid_descriptor) {
         return Result<Parameter>::failure(std::move(valid_descriptor.error()));
     }
@@ -161,30 +166,21 @@ Result<Parameter> Node::Impl::declare_parameter(
         return Result<Parameter>::failure(
             Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
-    return parameters_->declare(name, default_value, descriptor, ignore_override);
+    return parameters_->declare(parameter, descriptor, ignore_override, change_set);
 }
 
-Result<void> Node::Impl::undeclare_parameter(std::string_view name) {
+Result<void> Node::Impl::undeclare_parameter(
+    const std::string& name, ParameterChangeSet& change_set) {
     auto valid_name = impl::validate_parameter_name(name);
     if (!valid_name) return valid_name;
     const auto operation = context_->try_acquire_operation();
     if (!operation) {
         return Result<void>::failure(Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
-    return parameters_->undeclare(name);
+    return parameters_->undeclare(name, change_set);
 }
 
-Result<bool> Node::Impl::has_parameter(std::string_view name) const {
-    auto valid_name = impl::validate_parameter_name(name);
-    if (!valid_name) return Result<bool>::failure(std::move(valid_name.error()));
-    const auto operation = context_->try_acquire_operation();
-    if (!operation) {
-        return Result<bool>::failure(Error(ErrorCode::ContextShutdown, "Context is shut down"));
-    }
-    return parameters_->has(name);
-}
-
-Result<Parameter> Node::Impl::get_parameter(std::string_view name) const {
+Result<Parameter> Node::Impl::get_parameter(const std::string& name) const {
     auto valid_name = impl::validate_parameter_name(name);
     if (!valid_name) return Result<Parameter>::failure(std::move(valid_name.error()));
     const auto operation = context_->try_acquire_operation();
@@ -211,7 +207,7 @@ Result<std::vector<Parameter>> Node::Impl::get_parameters(
     return parameters_->get_many(names);
 }
 
-Result<ParameterDescriptor> Node::Impl::describe_parameter(std::string_view name) const {
+Result<ParameterDescriptor> Node::Impl::describe_parameter(const std::string& name) const {
     auto valid_name = impl::validate_parameter_name(name);
     if (!valid_name) {
         return Result<ParameterDescriptor>::failure(std::move(valid_name.error()));
@@ -224,8 +220,40 @@ Result<ParameterDescriptor> Node::Impl::describe_parameter(std::string_view name
     return parameters_->describe(name);
 }
 
+Result<std::vector<ParameterDescriptor>> Node::Impl::describe_parameters(
+    const std::vector<std::string>& names) const {
+    for (const auto& name : names) {
+        auto valid_name = impl::validate_parameter_name(name);
+        if (!valid_name) {
+            return Result<std::vector<ParameterDescriptor>>::failure(std::move(valid_name.error()));
+        }
+    }
+    const auto operation = context_->try_acquire_operation();
+    if (!operation) {
+        return Result<std::vector<ParameterDescriptor>>::failure(
+            Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    }
+    return parameters_->describe_many(names);
+}
+
+Result<std::vector<ParameterQueryItem>> Node::Impl::query_parameters(
+    const std::vector<std::string>& names) const {
+    for (const auto& name : names) {
+        auto valid_name = impl::validate_parameter_name(name);
+        if (!valid_name) {
+            return Result<std::vector<ParameterQueryItem>>::failure(std::move(valid_name.error()));
+        }
+    }
+    const auto operation = context_->try_acquire_operation();
+    if (!operation) {
+        return Result<std::vector<ParameterQueryItem>>::failure(
+            Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    }
+    return parameters_->query_many(names);
+}
+
 Result<ParameterListResult> Node::Impl::list_parameters(
-    const std::vector<std::string>& prefixes, std::size_t depth) const {
+    const std::vector<std::string>& prefixes, std::uint64_t depth) const {
     for (const auto& prefix : prefixes) {
         if (prefix.empty()) continue;
         auto valid_name = impl::validate_parameter_name(prefix);
@@ -263,15 +291,6 @@ Result<ParameterChangeSet> Node::Impl::set_parameters_atomically(
             Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
     return parameters_->set_atomically(parameters);
-}
-
-Result<ParameterChangeSet> Node::Impl::take_parameter_changes() {
-    const auto operation = context_->try_acquire_operation();
-    if (!operation) {
-        return Result<ParameterChangeSet>::failure(
-            Error(ErrorCode::ContextShutdown, "Context is shut down"));
-    }
-    return parameters_->take_changes();
 }
 
 namespace {

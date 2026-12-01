@@ -1073,6 +1073,10 @@ Result<std::unique_ptr<Node>> Context::Impl::create_node(const NodeOptions& opti
     if (!clock_initialized) {
         return Result<std::unique_ptr<Node>>::failure(std::move(clock_initialized.error()));
     }
+    auto builtin_params = node_impl->initialize_builtin_parameters();
+    if (!builtin_params) {
+        return Result<std::unique_ptr<Node>>::failure(std::move(builtin_params.error()));
+    }
     return context_->publish_created(
         operation, std::unique_ptr<Node>(new Node(std::move(node_impl))));
 }

@@ -22,23 +22,17 @@ std::string_view Node::fully_qualified_name() const noexcept {
     return impl_->fully_qualified_name();
 }
 
-const std::vector<Parameter>& Node::parameter_overrides() const noexcept {
-    return impl_->parameters().overrides();
-}
-
 Result<Parameter> Node::declare_parameter(
-    std::string_view name, const ParameterValue& default_value,
-    const ParameterDescriptor& descriptor, bool ignore_override) {
-    return impl_->declare_parameter(name, default_value, descriptor, ignore_override);
+    const Parameter& parameter, const ParameterDescriptor& descriptor, bool ignore_override,
+    ParameterChangeSet& change_set) {
+    return impl_->declare_parameter(parameter, descriptor, ignore_override, change_set);
 }
 
-Result<void> Node::undeclare_parameter(std::string_view name) {
-    return impl_->undeclare_parameter(name);
+Result<void> Node::undeclare_parameter(const std::string& name, ParameterChangeSet& change_set) {
+    return impl_->undeclare_parameter(name, change_set);
 }
 
-Result<bool> Node::has_parameter(std::string_view name) const { return impl_->has_parameter(name); }
-
-Result<Parameter> Node::get_parameter(std::string_view name) const {
+Result<Parameter> Node::get_parameter(const std::string& name) const {
     return impl_->get_parameter(name);
 }
 
@@ -46,12 +40,22 @@ Result<std::vector<Parameter>> Node::get_parameters(const std::vector<std::strin
     return impl_->get_parameters(names);
 }
 
-Result<ParameterDescriptor> Node::describe_parameter(std::string_view name) const {
+Result<ParameterDescriptor> Node::describe_parameter(const std::string& name) const {
     return impl_->describe_parameter(name);
 }
 
+Result<std::vector<ParameterDescriptor>> Node::describe_parameters(
+    const std::vector<std::string>& names) const {
+    return impl_->describe_parameters(names);
+}
+
+Result<std::vector<ParameterQueryItem>> Node::query_parameters(
+    const std::vector<std::string>& names) const {
+    return impl_->query_parameters(names);
+}
+
 Result<ParameterListResult> Node::list_parameters(
-    const std::vector<std::string>& prefixes, std::size_t depth) const {
+    const std::vector<std::string>& prefixes, std::uint64_t depth) const {
     return impl_->list_parameters(prefixes, depth);
 }
 
@@ -62,10 +66,6 @@ Result<void> Node::validate_parameters(const std::vector<Parameter>& parameters)
 Result<ParameterChangeSet> Node::set_parameters_atomically(
     const std::vector<Parameter>& parameters) {
     return impl_->set_parameters_atomically(parameters);
-}
-
-Result<ParameterChangeSet> Node::take_parameter_changes() {
-    return impl_->take_parameter_changes();
 }
 
 Result<std::unique_ptr<Publisher>> Node::create_publisher(

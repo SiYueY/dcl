@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "dmw/parameter.hpp"
+
 namespace dmw {
 
 struct IntegerRange {
@@ -33,6 +35,17 @@ struct ParameterDescriptor {
     bool dynamic_typing{false};
     std::vector<IntegerRange> integer_ranges;
     std::vector<FloatingPointRange> floating_point_ranges;
+};
+
+/// Unified snapshot entry returned by Node::query_parameters().
+///
+/// Missing parameters are represented with declared == false, NotSet value,
+/// and a default-constructed ParameterDescriptor.
+struct ParameterQueryItem {
+    std::string name;
+    bool declared{false};
+    ParameterValue value;
+    ParameterDescriptor descriptor;
 };
 
 }  // namespace dmw

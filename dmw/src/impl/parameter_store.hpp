@@ -1,6 +1,7 @@
 #ifndef DMW_IMPL__PARAMETER_STORE_HPP_
 #define DMW_IMPL__PARAMETER_STORE_HPP_
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -15,6 +16,9 @@
 #include "dmw/result.hpp"
 
 namespace dmw::impl {
+
+class ClockState;
+struct ParameterStoreTestAccess;
 
 /// Canonical parameter name validation shared by every entry point.
 Result<void> validate_parameter_name(std::string_view name);
@@ -33,15 +37,21 @@ std::vector<Parameter> select_parameter_overrides(
 /// descriptors, overrides, validation and atomic commits.
 class ParameterStoreState {
 public:
-    ParameterStoreState(bool allow_undeclared_parameters, std::vector<Parameter> overrides);
+    ParameterStoreState(
+        bool allow_undeclared_parameters, std::vector<Parameter> overrides,
+        bool ros2_mode = false, std::shared_ptr<ClockState> ros_clock = nullptr);
 
     const std::vector<Parameter>& overrides() const noexcept { return overrides_; }
 
-    Result<Parameter> declare(
-        std::string_view name, const ParameterValue& default_value,
-        const ParameterDescriptor& descriptor, bool ignore_override);
+    /// Declare ROS 2 built-in `use_sim_time` during Node creation transaction
+    /// (applying canonical overrides and activating Node ROS clock if true).
+    Result<void> initialize_builtin_use_sim_time();
 
-    Result<void> undeclare(std::string_view name);
+    Result<Parameter> declare(
+        const Parameter& parameter, const ParameterDescriptor& descriptor, bool ignore_override,
+        ParameterChangeSet& change_set);
+
+    Result<void> undeclare(std::string_view name, ParameterChangeSet& change_set);
 
     Result<bool> has(std::string_view name) const;
 
@@ -51,8 +61,14 @@ public:
 
     Result<ParameterDescriptor> describe(std::string_view name) const;
 
+    Result<std::vector<ParameterDescriptor>> describe_many(
+        const std::vector<std::string>& names) const;
+
+    Result<std::vector<ParameterQueryItem>> query_many(
+        const std::vector<std::string>& names) const;
+
     Result<ParameterListResult> list(
-        const std::vector<std::string>& prefixes, std::size_t depth) const;
+        const std::vector<std::string>& prefixes, std::uint64_t depth) const;
 
     Result<void> validate(const std::vector<Parameter>& parameters) const;
 
@@ -64,12 +80,9 @@ public:
     static Result<void> validate_descriptor(
         const ParameterDescriptor& descriptor, const ParameterValue& direct_value);
 
-    /// Return and clear the accumulated delta, including undeclared
-    /// parameters, so a language layer can publish a complete typed
-    /// parameter event.
-    Result<ParameterChangeSet> take_changes();
-
 private:
+    friend struct ParameterStoreTestAccess;
+
     struct StoredParameter {
         ParameterValue value;
         ParameterDescriptor descriptor;
@@ -87,9 +100,11 @@ private:
 
     mutable std::mutex mutex_;
     const bool allow_undeclared_parameters_;
+    const bool ros2_mode_;
     const std::vector<Parameter> overrides_;
+    std::shared_ptr<ClockState> ros_clock_;
     std::map<std::string, StoredParameter> parameters_;
-    ParameterChangeSet pending_changes_;
+    std::uint64_t revision_{0};
 };
 
 }  // namespace dmw::impl

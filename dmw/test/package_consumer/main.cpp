@@ -26,7 +26,9 @@ int main() {
     auto node = context.value()->create_node(node_options);
     assert(node);
     assert(node.value()->fully_qualified_name() == "/installed_consumer");
-    assert(node.value()->declare_parameter("gain", dmw::ParameterValue::make_integer(2)));
+    dmw::ParameterChangeSet changes;
+    assert(node.value()->declare_parameter(
+        dmw::Parameter{"gain", dmw::ParameterValue::make_integer(2)}, {}, false, changes));
     const auto gain = node.value()->get_parameter("gain");
     assert(gain && gain.value().value.as_integer() == 2);
 

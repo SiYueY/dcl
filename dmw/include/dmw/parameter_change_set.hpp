@@ -1,6 +1,7 @@
 #ifndef DMW_PARAMETER_CHANGE_SET_HPP_
 #define DMW_PARAMETER_CHANGE_SET_HPP_
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -16,6 +17,7 @@ struct ParameterChangeSet {
     std::vector<Parameter> new_parameters;
     std::vector<Parameter> changed_parameters;
     std::vector<Parameter> deleted_parameters;
+    std::uint64_t revision{0};
 
     bool empty() const noexcept {
         return new_parameters.empty() && changed_parameters.empty() &&

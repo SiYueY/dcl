@@ -54,36 +54,35 @@ public:
     /// Normalized `/<namespace>/<name>` identity used by graph consumers.
     std::string_view fully_qualified_name() const noexcept;
 
-    /// Frozen override table selected for this Node's identity.
-    const std::vector<Parameter>& parameter_overrides() const noexcept;
-
-    /// Declare one parameter, applying a matching override unless ignored.
+    /// Declare one parameter, applying a matching override unless ignored, and
+    /// populate `change_set` with the committed delta and revision.
     Result<Parameter> declare_parameter(
-        std::string_view name, const ParameterValue& default_value,
-        const ParameterDescriptor& descriptor = {}, bool ignore_override = false);
+        const Parameter& parameter, const ParameterDescriptor& descriptor, bool ignore_override,
+        ParameterChangeSet& change_set);
 
-    /// Remove a declared parameter and record it in the pending change set.
-    Result<void> undeclare_parameter(std::string_view name);
+    /// Remove a declared parameter and populate `change_set` with its delta.
+    Result<void> undeclare_parameter(const std::string& name, ParameterChangeSet& change_set);
 
-    Result<bool> has_parameter(std::string_view name) const;
-
-    Result<Parameter> get_parameter(std::string_view name) const;
+    Result<Parameter> get_parameter(const std::string& name) const;
 
     Result<std::vector<Parameter>> get_parameters(const std::vector<std::string>& names) const;
 
-    Result<ParameterDescriptor> describe_parameter(std::string_view name) const;
+    Result<ParameterDescriptor> describe_parameter(const std::string& name) const;
+
+    Result<std::vector<ParameterDescriptor>> describe_parameters(
+        const std::vector<std::string>& names) const;
+
+    Result<std::vector<ParameterQueryItem>> query_parameters(
+        const std::vector<std::string>& names) const;
 
     Result<ParameterListResult> list_parameters(
-        const std::vector<std::string>& prefixes = {}, std::size_t depth = 0) const;
+        const std::vector<std::string>& prefixes, std::uint64_t depth) const;
 
     /// Validate a whole request without mutating the store.
     Result<void> validate_parameters(const std::vector<Parameter>& parameters) const;
 
     /// Atomically commit a parameter request and return its delta.
     Result<ParameterChangeSet> set_parameters_atomically(const std::vector<Parameter>& parameters);
-
-    /// Return and clear the accumulated new/changed/deleted delta.
-    Result<ParameterChangeSet> take_parameter_changes();
 
     /// Transactionally create a complete Publisher or return an Error.
     Result<std::unique_ptr<Publisher>> create_publisher(

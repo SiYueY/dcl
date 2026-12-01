@@ -32,6 +32,7 @@ public:
     impl::ParameterStoreState& parameters() noexcept { return *parameters_; }
     bool graph_registered() const noexcept { return node_id_ != 0; }
     Result<void> initialize_ros_clock();
+    Result<void> initialize_builtin_parameters();
     const std::shared_ptr<impl::ClockState>& ros_clock_state() const noexcept { return ros_clock_; }
     Result<std::unique_ptr<Clock>> ros_clock() const;
     Result<std::pair<std::uint64_t, std::uint64_t>> prepare_ros_time_update() const;
@@ -51,18 +52,20 @@ public:
     Result<std::unique_ptr<ActionServer>> create_action_server(
         const ActionType&, std::string_view, const ActionServerOptions&);
     Result<Parameter> declare_parameter(
-        std::string_view name, const ParameterValue& default_value,
-        const ParameterDescriptor& descriptor, bool ignore_override);
-    Result<void> undeclare_parameter(std::string_view name);
-    Result<bool> has_parameter(std::string_view name) const;
-    Result<Parameter> get_parameter(std::string_view name) const;
+        const Parameter& parameter, const ParameterDescriptor& descriptor, bool ignore_override,
+        ParameterChangeSet& change_set);
+    Result<void> undeclare_parameter(const std::string& name, ParameterChangeSet& change_set);
+    Result<Parameter> get_parameter(const std::string& name) const;
     Result<std::vector<Parameter>> get_parameters(const std::vector<std::string>& names) const;
-    Result<ParameterDescriptor> describe_parameter(std::string_view name) const;
+    Result<ParameterDescriptor> describe_parameter(const std::string& name) const;
+    Result<std::vector<ParameterDescriptor>> describe_parameters(
+        const std::vector<std::string>& names) const;
+    Result<std::vector<ParameterQueryItem>> query_parameters(
+        const std::vector<std::string>& names) const;
     Result<ParameterListResult> list_parameters(
-        const std::vector<std::string>& prefixes, std::size_t depth) const;
+        const std::vector<std::string>& prefixes, std::uint64_t depth) const;
     Result<void> validate_parameters(const std::vector<Parameter>& parameters) const;
     Result<ParameterChangeSet> set_parameters_atomically(const std::vector<Parameter>& parameters);
-    Result<ParameterChangeSet> take_parameter_changes();
 
 private:
     std::shared_ptr<impl::Context> context_;
@@ -71,8 +74,8 @@ private:
     std::string node_namespace_;
     std::string fully_qualified_name_;
     std::vector<RemapRule> remaps_;
-    std::unique_ptr<impl::ParameterStoreState> parameters_;
     std::shared_ptr<impl::ClockState> ros_clock_;
+    std::unique_ptr<impl::ParameterStoreState> parameters_;
     std::uint64_t node_id_{0};
 };
 

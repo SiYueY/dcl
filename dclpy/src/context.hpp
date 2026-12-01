@@ -112,9 +112,35 @@ public:
       backing_(context_->adopt(unwrap(context_->operation()->create_node(options)))) {}
     const std::shared_ptr<EntityBacking<dmw::Node>>& backing() const noexcept { return backing_; }
     const std::shared_ptr<NativeContext>& context() const noexcept { return context_; }
+    void record_parameter_changes(const dmw::ParameterChangeSet& delta) {
+        if (delta.empty()) return;
+        std::lock_guard lock(changes_mutex_);
+        pending_changes_.new_parameters.insert(
+            pending_changes_.new_parameters.end(),
+            delta.new_parameters.begin(), delta.new_parameters.end());
+        pending_changes_.changed_parameters.insert(
+            pending_changes_.changed_parameters.end(),
+            delta.changed_parameters.begin(), delta.changed_parameters.end());
+        pending_changes_.deleted_parameters.insert(
+            pending_changes_.deleted_parameters.end(),
+            delta.deleted_parameters.begin(), delta.deleted_parameters.end());
+        pending_changes_.revision = delta.revision;
+    }
+    dmw::ParameterChangeSet take_parameter_changes() {
+        std::lock_guard lock(changes_mutex_);
+        dmw::ParameterChangeSet out;
+        out.new_parameters.swap(pending_changes_.new_parameters);
+        out.changed_parameters.swap(pending_changes_.changed_parameters);
+        out.deleted_parameters.swap(pending_changes_.deleted_parameters);
+        out.revision = pending_changes_.revision;
+        pending_changes_.revision = 0;
+        return out;
+    }
 private:
     std::shared_ptr<NativeContext> context_;
     std::shared_ptr<EntityBacking<dmw::Node>> backing_;
+    std::mutex changes_mutex_;
+    dmw::ParameterChangeSet pending_changes_;
 };
 
 class NativeClock {

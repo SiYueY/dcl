@@ -39,6 +39,16 @@ public:
     using StringArray = std::vector<std::string>;
 
     ParameterValue() noexcept = default;
+    explicit ParameterValue(bool value) : storage_(std::move(value)) {}
+    explicit ParameterValue(std::int64_t value) : storage_(std::move(value)) {}
+    explicit ParameterValue(double value) : storage_(std::move(value)) {}
+    explicit ParameterValue(std::string value) : storage_(std::move(value)) {}
+    explicit ParameterValue(ByteArray value) : storage_(std::move(value)) {}
+    explicit ParameterValue(BoolArray value) : storage_(std::move(value)) {}
+    explicit ParameterValue(IntegerArray value) : storage_(std::move(value)) {}
+    explicit ParameterValue(DoubleArray value) : storage_(std::move(value)) {}
+    explicit ParameterValue(StringArray value) : storage_(std::move(value)) {}
+    explicit ParameterValue(const char*) = delete;
 
     static ParameterValue make_bool(bool value) { return ParameterValue(value); }
     static ParameterValue make_integer(std::int64_t value) { return ParameterValue(value); }
@@ -84,7 +94,7 @@ public:
         return std::get<double>(storage_);
     }
 
-    std::string_view as_string() const {
+    const std::string& as_string() const {
         require_type(ParameterType::String);
         return std::get<std::string>(storage_);
     }

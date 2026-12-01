@@ -167,6 +167,70 @@ Result<void> ClockState::set_ros_time_override_internal(bool enabled) {
     return commit_ros_time_override(enabled);
 }
 
+Result<ClockState::PreparedOverrideCommit>
+ClockState::prepare_and_commit_ros_time_override_with(
+    bool enabled, const std::function<void()>& noexcept_store_commit) {
+    if (type_ != ClockType::Ros) {
+        return Result<PreparedOverrideCommit>::failure(
+            Error(ErrorCode::InvalidState, "Clock is not a ROS clock"));
+    }
+    const auto operation = context_->try_acquire_operation();
+    if (!operation) {
+        return Result<PreparedOverrideCommit>::failure(
+            Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    }
+    PreparedOverrideCommit prepared;
+    {
+        std::lock_guard lock(mutex_);
+        if (node_closed_.load(std::memory_order_acquire)) {
+            return Result<PreparedOverrideCommit>::failure(
+                Error(ErrorCode::ParentDestroyed, "Owning Node is destroyed"));
+        }
+        if (ros_override_ != enabled) {
+            if (generation_ == std::numeric_limits<std::uint64_t>::max() ||
+                activation_generation_ == std::numeric_limits<std::uint64_t>::max() ||
+                jump_revision_ == std::numeric_limits<std::uint64_t>::max()) {
+                return Result<PreparedOverrideCommit>::failure(
+                    Error(ErrorCode::ResourceExhausted, "Clock generation exhausted"));
+            }
+            // Prepare every allocating notification BEFORE mutating either
+            // ClockState or ParameterStoreState.
+            prepared.wake_targets = collect_wake_targets_locked();
+            prepared.jump_targets = collect_jump_targets_locked();
+            const auto sys_now = system_nanoseconds();
+            const auto previous_point = enabled ? TimePoint{sys_now, ClockType::Ros}
+                                                : TimePoint{ros_time_, ClockType::Ros};
+            const auto current_point =
+                enabled ? TimePoint{0, ClockType::Ros} : TimePoint{sys_now, ClockType::Ros};
+            ros_override_ = enabled;
+            ros_initialized_ = false;
+            ros_time_ = 0;
+            last_realtime_ns_ = sys_now;
+            ++generation_;
+            ++activation_generation_;
+            rebase_generation_ = generation_;
+            rebase_time_ = enabled ? 0 : sys_now;
+            ++jump_revision_;
+            last_jump_kind_ = enabled ? TimeJumpKind::Activated : TimeJumpKind::Deactivated;
+            last_jump_previous_ = previous_point;
+            last_jump_current_ = current_point;
+            for (const auto& target : prepared.jump_targets) target->set_pending();
+        }
+        // Commit ParameterStoreState atomically while holding both locks.
+        if (noexcept_store_commit) noexcept_store_commit();
+    }
+    return Result<PreparedOverrideCommit>::success(std::move(prepared));
+}
+
+void ClockState::notify_override_commit(PreparedOverrideCommit& commit) noexcept {
+    for (auto& target : commit.wake_targets) {
+        if (target) target();
+    }
+    for (const auto& target : commit.jump_targets) {
+        if (target) target->notify_wait_set_noexcept();
+    }
+}
+
 Result<void> ClockState::commit_ros_time_override(bool enabled) {
     const auto operation = context_->try_acquire_operation();
     if (!operation) {

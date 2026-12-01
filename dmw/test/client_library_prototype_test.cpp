@@ -232,14 +232,18 @@ public:
         const auto validated = node_.validate_parameters(parameters);
         if (!validated) return false;
         if (!on_set(parameters)) return false;
-        const auto committed = node_.set_parameters_atomically(parameters);
-        return static_cast<bool>(committed);
+        auto committed = node_.set_parameters_atomically(parameters);
+        if (!committed) return false;
+        last_changes_ = std::move(committed.value());
+        return true;
     }
-    dmw::Result<dmw::Parameter> get(std::string_view name) const {
+    dmw::Result<dmw::Parameter> get(const std::string& name) const {
         return node_.get_parameter(name);
     }
+    const dmw::ParameterChangeSet& last_changes() const noexcept { return last_changes_; }
 private:
     dmw::Node& node_;
+    dmw::ParameterChangeSet last_changes_;
 };
 
 /// (6) action GoalHandle/Future wrapper: goal id to result future.
@@ -347,8 +351,10 @@ int main() {
     auto action_server = server_node.value()->create_action_server(
         action_type, "/prototype_action", dmw::ActionServerOptions{});
     assert(action_server);
+    dmw::ParameterChangeSet declare_changes;
     assert(server_node.value()->declare_parameter(
-        "gain", dmw::ParameterValue::make_integer(1), dmw::ParameterDescriptor{}, false));
+        dmw::Parameter{"gain", dmw::ParameterValue::make_integer(1)}, dmw::ParameterDescriptor{},
+        false, declare_changes));
 
     dmw::ContextOptions client_options;
     client_options.domain_id = 150U;
@@ -537,9 +543,8 @@ int main() {
     assert(parameter_node.set_parameters(
         accepted_parameters, [](const std::vector<dmw::Parameter>&) { return true; }));
     assert(parameter_node.get("gain").value().value.as_integer() == 9);
-    const auto changes = server_node.value()->take_parameter_changes();
-    assert(changes);
-    assert(changes.value().changed_parameters.size() == 1);
+    assert(parameter_node.last_changes().changed_parameters.size() == 1);
+    assert(parameter_node.last_changes().revision == 2);
 
     // (4) graph wrapper sees the peer node (learned over graph metadata) and the
     // user topics, never the internal metadata transport.

@@ -64,10 +64,16 @@ void bind_parameters(py::module_& module) {
         .def_readwrite("dynamic_typing", &dmw::ParameterDescriptor::dynamic_typing)
         .def_readwrite("integer_ranges", &dmw::ParameterDescriptor::integer_ranges)
         .def_readwrite("floating_point_ranges", &dmw::ParameterDescriptor::floating_point_ranges);
+    py::class_<dmw::ParameterQueryItem>(module, "_ParameterQueryItem")
+        .def_readonly("name", &dmw::ParameterQueryItem::name)
+        .def_readonly("declared", &dmw::ParameterQueryItem::declared)
+        .def_readonly("value", &dmw::ParameterQueryItem::value)
+        .def_readonly("descriptor", &dmw::ParameterQueryItem::descriptor);
     py::class_<dmw::ParameterChangeSet>(module, "_ParameterChangeSet")
         .def_readonly("new_parameters", &dmw::ParameterChangeSet::new_parameters)
         .def_readonly("changed_parameters", &dmw::ParameterChangeSet::changed_parameters)
-        .def_readonly("deleted_parameters", &dmw::ParameterChangeSet::deleted_parameters);
+        .def_readonly("deleted_parameters", &dmw::ParameterChangeSet::deleted_parameters)
+        .def_readonly("revision", &dmw::ParameterChangeSet::revision);
     py::class_<dmw::ParameterListResult>(module, "ParameterListResult")
         .def_readonly("names", &dmw::ParameterListResult::names)
         .def_readonly("prefixes", &dmw::ParameterListResult::prefixes);
@@ -80,11 +86,16 @@ void bind_parameters(py::module_& module) {
     method("declare_parameter", [](NativeNode& self, const std::string& name,
                                    const dmw::ParameterValue& value,
                                    const dmw::ParameterDescriptor& descriptor, bool ignore_override) {
-        return unwrap(self.backing()->operation()->declare_parameter(name, value, descriptor,
-                                                                      ignore_override));
+        dmw::ParameterChangeSet delta;
+        auto declared = unwrap(self.backing()->operation()->declare_parameter(
+            dmw::Parameter{name, value}, descriptor, ignore_override, delta));
+        self.record_parameter_changes(delta);
+        return declared;
     });
     method("undeclare_parameter", [](NativeNode& self, const std::string& name) {
-        unwrap(self.backing()->operation()->undeclare_parameter(name));
+        dmw::ParameterChangeSet delta;
+        unwrap(self.backing()->operation()->undeclare_parameter(name, delta));
+        self.record_parameter_changes(delta);
     });
     method("get_parameter", [](NativeNode& self, const std::string& name) {
         return unwrap(self.backing()->operation()->get_parameter(name));
@@ -93,23 +104,32 @@ void bind_parameters(py::module_& module) {
         return unwrap(self.backing()->operation()->get_parameters(names));
     });
     method("has_parameter", [](NativeNode& self, const std::string& name) {
-        return unwrap(self.backing()->operation()->has_parameter(name));
+        const auto items = unwrap(self.backing()->operation()->query_parameters({name}));
+        return !items.empty() && items.front().declared;
     });
     method("describe_parameter", [](NativeNode& self, const std::string& name) {
         return unwrap(self.backing()->operation()->describe_parameter(name));
     });
+    method("describe_parameters", [](NativeNode& self, const std::vector<std::string>& names) {
+        return unwrap(self.backing()->operation()->describe_parameters(names));
+    });
+    method("query_parameters", [](NativeNode& self, const std::vector<std::string>& names) {
+        return unwrap(self.backing()->operation()->query_parameters(names));
+    });
     method("list_parameters", [](NativeNode& self, const std::vector<std::string>& prefixes,
-                                 std::size_t depth) {
+                                 std::uint64_t depth) {
         return unwrap(self.backing()->operation()->list_parameters(prefixes, depth));
     });
     method("validate_parameters", [](NativeNode& self, const std::vector<dmw::Parameter>& values) {
         unwrap(self.backing()->operation()->validate_parameters(values));
     });
     method("set_parameters_atomically", [](NativeNode& self, const std::vector<dmw::Parameter>& values) {
-        return unwrap(self.backing()->operation()->set_parameters_atomically(values));
+        auto delta = unwrap(self.backing()->operation()->set_parameters_atomically(values));
+        self.record_parameter_changes(delta);
+        return delta;
     });
     method("take_parameter_changes", [](NativeNode& self) {
-        return unwrap(self.backing()->operation()->take_parameter_changes());
+        return self.take_parameter_changes();
     });
 }
 
