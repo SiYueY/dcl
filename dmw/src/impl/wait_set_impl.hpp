@@ -44,89 +44,13 @@
 #include "impl/server_impl.hpp"
 #include "impl/timer_impl.hpp"
 #include "impl/logical_wait_observer.hpp"
+#include "impl/wait_set_wake.hpp"
 
 namespace dmw {
 
 namespace impl {
 
-inline std::atomic<std::uint64_t> next_wait_set_id{1};
-
-struct WaitSetWake : LogicalWaitObserver {
-    void wake() noexcept override {
-        try {
-            (void)notify();
-        } catch (...) {
-            broken.store(true, std::memory_order_release);
-        }
-    }
-
-    Result<void> notify() {
-        generation.fetch_add(1, std::memory_order_acq_rel);
-        std::lock_guard<std::mutex> lock(mutex);
-        try {
-            if (control_condition->set_trigger_value(true) !=
-                eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK) {
-                broken.store(true, std::memory_order_release);
-                return Result<void>::failure(
-                    Error(ErrorCode::DDSError, "Fast DDS control condition trigger failed"));
-            }
-        } catch (...) {
-            broken.store(true, std::memory_order_release);
-            return Result<void>::failure(
-                Error(ErrorCode::DDSError, "Fast DDS control condition trigger failed"));
-        }
-        return Result<void>::success();
-    }
-
-    bool clear_if_unchanged(std::uint64_t observed_generation) noexcept {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (generation.load(std::memory_order_acquire) != observed_generation) return false;
-        try {
-            if (control_condition->set_trigger_value(false) ==
-                eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK)
-                return true;
-        } catch (...) {
-        }
-        broken.store(true, std::memory_order_release);
-        return false;
-    }
-
-    bool replace(eprosima::fastdds::dds::WaitSet& wait_set) noexcept {
-        std::lock_guard<std::mutex> lock(mutex);
-        try {
-            if (wait_set.detach_condition(*control_condition) !=
-                eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK)
-                return false;
-            auto replacement = std::make_shared<eprosima::fastdds::dds::GuardCondition>();
-            if (wait_set.attach_condition(*replacement) !=
-                eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK)
-                return false;
-            control_condition = std::move(replacement);
-            broken.store(false, std::memory_order_release);
-            return true;
-        } catch (...) {
-            return false;
-        }
-    }
-
-    bool detach(eprosima::fastdds::dds::WaitSet& wait_set) noexcept {
-        std::lock_guard<std::mutex> lock(mutex);
-        try {
-            return wait_set.detach_condition(*control_condition) ==
-                   eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK;
-        } catch (...) {
-            return false;
-        }
-    }
-
-    std::mutex mutex;
-    std::atomic<std::uint64_t> generation{0};
-    std::atomic<bool> broken{false};
-    std::shared_ptr<eprosima::fastdds::dds::GuardCondition> control_condition{
-        std::make_shared<eprosima::fastdds::dds::GuardCondition>()};
-};
-
-enum class RegistrationPhase { Attached, Detaching, Detached };
+enum class RegistrationPhase { Attaching, Attached, Detaching, Detached };
 
 enum class AttachResult { Attached, AlreadyRegistered, Closing, DDSError };
 
@@ -141,12 +65,34 @@ struct Registration {
     std::vector<std::shared_ptr<impl::ReaderWaitState>> readers;
     /// Native conditions attached for `readers`, parallel and possibly null.
     std::vector<eprosima::fastdds::dds::StatusCondition*> reader_conditions;
+    /// Prepared before claiming any reader or invoking native operations.
+    std::vector<ReaderWaitState::TopologyCallback> topology_callbacks;
     /// Optional logical sub-channel provider used by aggregates whose
     /// readiness is not limited to reader data availability.
     std::function<std::uint32_t()> logical_detail;
     /// Optional absolute steady deadline that must shorten a native wait.
     std::function<std::optional<std::chrono::steady_clock::time_point>()> runtime_deadline;
+    // Protected by the owning WaitSet topology mutex, independently of
+    // native retention during rollback of an unsuccessful public add.
+    bool committed{false};
     std::atomic<RegistrationPhase> phase{RegistrationPhase::Attached};
+    std::mutex publication_mutex;
+    std::condition_variable publication_cv;
+
+    void publish(RegistrationPhase value) noexcept {
+        {
+            std::lock_guard lock(publication_mutex);
+            phase.store(value, std::memory_order_release);
+        }
+        publication_cv.notify_all();
+    }
+
+    void wait_for_publication() noexcept {
+        std::unique_lock lock(publication_mutex);
+        publication_cv.wait(lock, [this] {
+            return phase.load(std::memory_order_acquire) != RegistrationPhase::Attaching;
+        });
+    }
     std::atomic<std::uint32_t> interest{std::numeric_limits<std::uint32_t>::max()};
     // Serializes condition-vector changes, including capacity callbacks and
     // concurrent remove/close. Never held while invoking application code.
@@ -169,64 +115,78 @@ struct Registration {
     template <typename AttachCallback, typename DetachCallback>
     AttachResult claim(
         std::uint64_t wait_set_id, const std::shared_ptr<WaitSetWake>& wake,
-        AttachCallback&& attach_callback, DetachCallback&& detach_callback) noexcept {
+        AttachCallback&& attach_callback, DetachCallback&& detach_callback) {
         if (guard) {
             return claim_logical_waitable(
                 *guard, wait_set_id, wake, std::forward<AttachCallback>(attach_callback),
-                std::forward<DetachCallback>(detach_callback));
+                std::function<void()>(std::forward<DetachCallback>(detach_callback)));
         }
         if (timer) {
             return claim_logical_waitable(
                 *timer, wait_set_id, wake, std::forward<AttachCallback>(attach_callback),
-                std::forward<DetachCallback>(detach_callback));
+                std::function<void()>(std::forward<DetachCallback>(detach_callback)));
         }
         if (graph_event) {
             return claim_logical_waitable(
                 *graph_event, wait_set_id, wake, std::forward<AttachCallback>(attach_callback),
-                std::forward<DetachCallback>(detach_callback));
+                std::function<void()>(std::forward<DetachCallback>(detach_callback)));
         }
 
         // Every constituent reader is claimed under the same public token.  A
         // reader is claimed one lock at a time because same-rank nesting is
         // forbidden by the lock hierarchy.
+        const auto prepared_detach = std::make_shared<const std::function<bool()>>(
+            std::forward<DetachCallback>(detach_callback));
+        std::size_t claimed = 0;
         for (const auto& reader : readers) {
-            std::lock_guard lock(reader->callback_mutex);
-            if (reader->closing.load(std::memory_order_acquire)) {
-                clear_reader_claims();
-                return AttachResult::Closing;
+            auto result = AttachResult::Attached;
+            {
+                std::lock_guard lock(reader->callback_mutex);
+                if (reader->closing.load(std::memory_order_acquire)) {
+                    result = AttachResult::Closing;
+                } else if (
+                    reader->wait_set_id.load(std::memory_order_acquire) != 0 ||
+                    reader->claim_in_progress) {
+                    result = AttachResult::AlreadyRegistered;
+                } else {
+                    reader->claim_in_progress = true;
+                    ++claimed;
+                }
             }
-            if (reader->wait_set_id.load(std::memory_order_acquire) != 0 ||
-                reader->claim_in_progress) {
-                clear_reader_claims();
-                return AttachResult::AlreadyRegistered;
+            // Release the current lock before rollback, and only release
+            // claims owned by this transaction, never a competing claim.
+            if (result != AttachResult::Attached) {
+                clear_reader_claims(claimed);
+                return result;
             }
-            reader->claim_in_progress = true;
         }
         const auto attached = attach_callback();
-        if (attached != AttachResult::Attached) {
-            clear_reader_claims();
+        if (attached != AttachResult::Attached &&
+            std::none_of(
+                reader_conditions.begin(), reader_conditions.end(),
+                [](const auto* condition) { return condition != nullptr; })) {
+            clear_reader_claims(claimed);
             return attached;
         }
         bool closed_during_claim = false;
-        std::function<bool()> rollback;
-        for (const auto& reader : readers) {
+        for (std::size_t index = 0; index < readers.size(); ++index) {
+            const auto& reader = readers[index];
             std::lock_guard lock(reader->callback_mutex);
             reader->claim_in_progress = false;
             reader->callback_cv.notify_all();
             reader->wait_set_id.store(wait_set_id, std::memory_order_release);
             reader->registration_id.store(id, std::memory_order_release);
-            reader->wake_callback = [wake] { return wake->notify(); };
-            reader->detach_callback = detach_callback;
+            reader->wake_target = wake;
+            reader->detach_callback = prepared_detach;
+            if (!topology_callbacks.empty()) reader->topology_callback = topology_callbacks[index];
             if (reader->closing.load(std::memory_order_acquire)) {
                 closed_during_claim = true;
-                rollback = detach_callback;
             }
         }
-        if (closed_during_claim) {
-            if (rollback) (void)rollback();
-            return AttachResult::Closing;
-        }
-        return AttachResult::Attached;
+        // The owner publishes the complete aggregate before performing the
+        // rollback. A reader close may already be waiting for publication.
+        if (closed_during_claim) return AttachResult::Closing;
+        return attached;
     }
 
     template <typename DetachCallback>
@@ -257,7 +217,7 @@ struct Registration {
                     reader->registration_id.load(std::memory_order_acquire) != id) {
                     continue;
                 }
-                reader->wake_callback = {};
+                reader->wake_target.reset();
                 reader->detach_callback = {};
                 reader->topology_callback = {};
                 reader->quarantined_wait_set.reset();
@@ -270,14 +230,17 @@ struct Registration {
         return true;
     }
 
-    /// Sub-channels ready right now; 0 means "not ready".  Consuming
-    /// waitables (GuardCondition) commit their trigger here.
+    /// Observe readiness without consuming a GuardCondition. The wait owner
+    /// commits triggers only after validating its complete topology snapshot.
     std::uint32_t ready_mask() noexcept {
         if (guard) {
             if (kind == WaitableKind::Event) {
                 return guard->pending.load(std::memory_order_acquire) ? kWaitableReadyBit : 0U;
             }
-            return guard->consume_trigger() ? kWaitableReadyBit : 0U;
+            return guard->trigger_generation.load(std::memory_order_acquire) !=
+                           guard->consumed_generation.load(std::memory_order_acquire)
+                       ? kWaitableReadyBit
+                       : 0U;
         }
         if (timer) return timer->logically_ready() ? kWaitableReadyBit : 0U;
         if (graph_event) return graph_event->logically_ready() ? kWaitableReadyBit : 0U;
@@ -308,8 +271,9 @@ private:
     }
 
     /// Drop claim markers taken by a claim attempt that did not commit.
-    void clear_reader_claims() noexcept {
-        for (const auto& reader : readers) {
+    void clear_reader_claims(std::size_t claimed) noexcept {
+        for (std::size_t index = 0; index < claimed; ++index) {
+            const auto& reader = readers[index];
             std::lock_guard lock(reader->callback_mutex);
             if (!reader->claim_in_progress) continue;
             reader->claim_in_progress = false;
@@ -320,10 +284,10 @@ private:
     /// GuardCondition and Timer share one non-native registration protocol:
     /// both are logical waitables with a clock/trigger wake path and no native
     /// condition of their own.
-    template <typename State, typename AttachCallback, typename DetachCallback>
+    template <typename State, typename AttachCallback>
     AttachResult claim_logical_waitable(
         State& state, std::uint64_t wait_set_id, const std::shared_ptr<WaitSetWake>& wake,
-        AttachCallback&& attach_callback, DetachCallback&& detach_callback) noexcept {
+        AttachCallback&& attach_callback, std::function<void()> detach_callback) noexcept {
         std::lock_guard lock(state.callback_mutex);
         if (state.closing.load(std::memory_order_acquire)) return AttachResult::Closing;
         if (state.wait_set_id.load(std::memory_order_acquire) != 0) {
@@ -333,8 +297,8 @@ private:
         if (attached != AttachResult::Attached) return attached;
         state.wait_set_id.store(wait_set_id, std::memory_order_release);
         state.registration_id.store(id, std::memory_order_release);
-        state.wake_callback = [wake] { return wake->notify(); };
-        state.detach_callback = std::forward<DetachCallback>(detach_callback);
+        state.wake_target = wake;
+        state.detach_callback = std::move(detach_callback);
         return AttachResult::Attached;
     }
 
@@ -345,7 +309,7 @@ private:
             state.registration_id.load(std::memory_order_acquire) != id) {
             return true;
         }
-        state.wake_callback = {};
+        state.wake_target.reset();
         state.detach_callback = {};
         state.registration_id.store(0, std::memory_order_release);
         state.wait_set_id.store(0, std::memory_order_release);
@@ -378,7 +342,7 @@ public:
         note_topology_mutation();
         const std::weak_ptr<WaitSetState> weak_state = weak_from_this();
         shutdown_callback_id_ = context_->register_shutdown_callback([weak_state] {
-            if (const auto context = weak_state.lock()) context->wake_->notify();
+            if (const auto context = weak_state.lock()) context->wake_->wake();
         });
         if (shutdown_callback_id_ != 0) return Result<void>::success();
 
@@ -399,27 +363,11 @@ public:
     Result<std::uint64_t> add(
         std::shared_ptr<GuardConditionState> guard,
         std::vector<std::shared_ptr<impl::ReaderWaitState>> readers,
-        std::shared_ptr<impl::TimerState> timer,
-        std::shared_ptr<impl::GraphEventState> graph_event, WaitableKind kind,
-        std::function<std::uint32_t()> logical_detail = {},
+        std::shared_ptr<impl::TimerState> timer, std::shared_ptr<impl::GraphEventState> graph_event,
+        WaitableKind kind, std::function<std::uint32_t()> logical_detail = {},
         std::function<std::optional<std::chrono::steady_clock::time_point>()> runtime_deadline =
             {}) {
-        std::lock_guard lock(mutex_);
-        if (closing_) {
-            return Result<std::uint64_t>::failure(
-                Error(ErrorCode::ParentDestroyed, "WaitSet is closing"));
-        }
-        if (poisoned_) {
-            return Result<std::uint64_t>::failure(
-                Error(ErrorCode::DDSError, "WaitSet topology is poisoned"));
-        }
-        if (next_registration_id_ == 0) {
-            return Result<std::uint64_t>::failure(
-                Error(ErrorCode::ResourceExhausted, "WaitSet registration IDs are exhausted"));
-        }
-
         auto registration = std::make_shared<Registration>();
-        registration->id = next_registration_id_;
         registration->kind = kind;
         registration->guard = std::move(guard);
         registration->timer = std::move(timer);
@@ -429,68 +377,81 @@ public:
         registration->logical_detail = std::move(logical_detail);
         registration->runtime_deadline = std::move(runtime_deadline);
 
-        // Publish a mutation before waking a native wait.  wait_for_notification()
-        // will not clear the control condition and re-enter an infinite wait
-        // until this mutation has finished reconciling the native WaitSet.
-        // This is the handoff that closes the notify/clear/reattach race.
-        const TopologyMutationGuard topology_mutation(*this);
-
         const std::weak_ptr<WaitSetState> weak_state = weak_from_this();
         const std::weak_ptr<Registration> weak_registration = registration;
-        const auto attach = registration->claim(
-            wait_set_id_, wake_,
-            [this, registration] { return attach_reader_conditions(*registration); },
-            [weak_state, weak_registration] {
-                const auto context = weak_state.lock();
-                const auto detached_registration = weak_registration.lock();
-                return context && detached_registration && context->detach(detached_registration);
-            });
-        if (attach == AttachResult::AlreadyRegistered) {
-            return Result<std::uint64_t>::failure(
-                Error(ErrorCode::AlreadyRegistered, "Waitable is already registered"));
+        registration->topology_callbacks.reserve(registration->readers.size());
+        for (std::size_t index = 0; index < registration->readers.size(); ++index) {
+            registration->topology_callbacks.push_back(
+                std::make_shared<const std::function<void(bool)>>(
+                    [weak_state, weak_registration, index](bool enabled) {
+                        const auto context = weak_state.lock();
+                        const auto current = weak_registration.lock();
+                        if (context && current)
+                            context->set_reader_blocking(*current, index, enabled);
+                    }));
         }
-        if (attach == AttachResult::Closing) {
-            return Result<std::uint64_t>::failure(
-                Error(ErrorCode::ParentDestroyed, "Waitable is closing"));
-        }
-        if (attach == AttachResult::DDSError) {
-            return Result<std::uint64_t>::failure(
-                Error(ErrorCode::DDSError, "Fast DDS failed to attach a reader condition"));
-        }
-        if (registration->phase.load(std::memory_order_acquire) != RegistrationPhase::Attached) {
-            registration->release(
-                wait_set_id_, [this](eprosima::fastdds::dds::Condition& condition) {
-                    return detach_native_condition(condition);
-                });
-            return Result<std::uint64_t>::failure(
-                Error(ErrorCode::ParentDestroyed, "Waitable is closing"));
+        // Reserve registry ownership before native side effects. Pending
+        // entries are invisible to readiness snapshots; close waits for their
+        // publication without holding the topology or native mutex.
+        {
+            std::lock_guard lock(mutex_);
+            if (closing_)
+                return Result<std::uint64_t>::failure(
+                    Error(ErrorCode::ParentDestroyed, "WaitSet is closing"));
+            if (poisoned_)
+                return Result<std::uint64_t>::failure(
+                    Error(ErrorCode::DDSError, "WaitSet topology is poisoned"));
+            if (next_registration_id_ == 0)
+                return Result<std::uint64_t>::failure(
+                    Error(ErrorCode::ResourceExhausted, "WaitSet registration IDs are exhausted"));
+            registration->id = next_registration_id_;
+            registration->phase.store(RegistrationPhase::Attaching, std::memory_order_release);
+            registrations_.emplace(registration->id, registration);
+            ++next_registration_id_;
         }
 
-        for (std::size_t index = 0; index < registration->readers.size(); ++index) {
-            std::lock_guard reader_lock(registration->readers[index]->callback_mutex);
-            registration->readers[index]->topology_callback =
-                [weak_state, weak_registration, index](bool enabled) {
+        const TopologyMutationGuard topology_mutation(*this);
+        AttachResult attach;
+        try {
+            std::lock_guard conditions_lock(registration->conditions_mutex);
+            attach = registration->claim(
+                wait_set_id_, wake_,
+                [this, registration] { return attach_reader_conditions(*registration); },
+                [weak_state, weak_registration] {
                     const auto context = weak_state.lock();
                     const auto current = weak_registration.lock();
-                    if (context && current) context->set_reader_blocking(*current, index, enabled);
-                };
-        }
-
-        const auto id = next_registration_id_;
-        try {
-            registrations_.emplace(id, registration);
-        } catch (...) {
-            // claim() published registration context before this allocation.  A
-            // failed map insertion must restore the waitable to the exact
-            // pre-add context so a retry is not spuriously AlreadyRegistered.
-            registration->release(
-                wait_set_id_, [this](eprosima::fastdds::dds::Condition& condition) {
-                    return detach_native_condition(condition);
+                    return context && current && context->detach(current);
                 });
+        } catch (...) {
+            // claim only allocates during preparation, before any native
+            // attachment or waitable ownership has been changed.
+            {
+                std::lock_guard lock(mutex_);
+                registrations_.erase(registration->id);
+            }
+            registration->publish(RegistrationPhase::Detached);
             throw;
         }
-        ++next_registration_id_;
-        return Result<std::uint64_t>::success(id);
+
+        bool closing;
+        {
+            std::lock_guard lock(mutex_);
+            closing = closing_;
+            registration->committed = attach == AttachResult::Attached && !closing;
+            registration->publish(RegistrationPhase::Attached);
+        }
+        if (attach != AttachResult::Attached || closing) {
+            (void)detach(registration);
+            if (attach == AttachResult::AlreadyRegistered)
+                return Result<std::uint64_t>::failure(
+                    Error(ErrorCode::AlreadyRegistered, "Waitable is already registered"));
+            if (attach == AttachResult::DDSError)
+                return Result<std::uint64_t>::failure(
+                    Error(ErrorCode::DDSError, "Fast DDS failed to attach a reader condition"));
+            return Result<std::uint64_t>::failure(
+                Error(ErrorCode::ParentDestroyed, "Waitable is closing"));
+        }
+        return Result<std::uint64_t>::success(registration->id);
     }
 
     bool remove(std::uint64_t id, WaitableKind kind) noexcept {
@@ -501,7 +462,7 @@ public:
             if (found == registrations_.end() || found->second->kind != kind) return false;
             registration = found->second;
         }
-        return detach(registration);
+        return detach(registration, false);
     }
 
     Result<void> set_interest(std::uint64_t id, WaitableKind kind, std::uint32_t mask) {
@@ -510,32 +471,47 @@ public:
             std::lock_guard lock(mutex_);
             const auto found = registrations_.find(id);
             if (found == registrations_.end() || found->second->kind != kind)
-                return Result<void>::failure(Error(ErrorCode::NotRegistered, "Registration is stale"));
+                return Result<void>::failure(
+                    Error(ErrorCode::NotRegistered, "Registration is stale"));
             registration = found->second;
         }
         std::lock_guard conditions_lock(registration->conditions_mutex);
         if (registration->phase.load(std::memory_order_acquire) != RegistrationPhase::Attached)
             return Result<void>::failure(Error(ErrorCode::NotRegistered, "Registration is stale"));
         if (kind != WaitableKind::ActionServer)
-            return Result<void>::failure(Error(ErrorCode::Unsupported, "Interest requires ActionServer"));
+            return Result<void>::failure(
+                Error(ErrorCode::Unsupported, "Interest requires ActionServer"));
         constexpr auto allowed = kActionGoalRequestBit | kActionCancelRequestBit |
                                  kActionResultRequestBit | kActionGoalExpiredBit;
         if ((mask & ~allowed) != 0)
-            return Result<void>::failure(Error(ErrorCode::InvalidArgument, "Unknown ActionServer interest bit"));
+            return Result<void>::failure(
+                Error(ErrorCode::InvalidArgument, "Unknown ActionServer interest bit"));
         const TopologyMutationGuard topology_mutation(*this);
         registration->interest.store(mask, std::memory_order_release);
         for (std::size_t index = 0; index < registration->readers.size(); ++index) {
             if (!reconcile_reader_condition(*registration, index))
-                return Result<void>::failure(Error(ErrorCode::DDSError, "Interest reconciliation failed"));
+                return Result<void>::failure(
+                    Error(ErrorCode::DDSError, "Interest reconciliation failed"));
         }
         return Result<void>::success();
     }
 
-    bool detach(const std::shared_ptr<Registration>& registration) noexcept {
+    bool detach(
+        const std::shared_ptr<Registration>& registration, bool accept_detached = true) noexcept {
+        registration->wait_for_publication();
         auto expected = RegistrationPhase::Attached;
         if (!registration->phase.compare_exchange_strong(
                 expected, RegistrationPhase::Detaching, std::memory_order_acq_rel)) {
-            return false;
+            // A close callback needs the completed outcome of the exclusive
+            // detacher, not a transient failure that can strand deferred
+            // deletion after the successful owner has already returned.
+            std::unique_lock lock(registration->publication_mutex);
+            registration->publication_cv.wait(lock, [&] {
+                return registration->phase.load(std::memory_order_acquire) !=
+                       RegistrationPhase::Detaching;
+            });
+            return accept_detached && registration->phase.load(std::memory_order_acquire) ==
+                                          RegistrationPhase::Detached;
         }
 
         // See add(): the mutation guard wakes a blocking native wait before
@@ -550,7 +526,7 @@ public:
             for (const auto& reader : registration->readers) {
                 reader->quarantine_wait_set(shared_from_this());
             }
-            registration->phase.store(RegistrationPhase::Attached, std::memory_order_release);
+            registration->publish(RegistrationPhase::Attached);
             {
                 std::lock_guard lock(mutex_);
                 poisoned_ = true;
@@ -564,7 +540,7 @@ public:
                 registrations_.erase(found);
             }
         }
-        registration->phase.store(RegistrationPhase::Detached, std::memory_order_release);
+        registration->publish(RegistrationPhase::Detached);
         return true;
     }
 
@@ -572,6 +548,7 @@ public:
     /// uses this to drop an unread request reader while its capacity is full.
     void set_reader_blocking(
         Registration& registration, std::size_t index, bool /* enabled */) noexcept {
+        registration.wait_for_publication();
         std::lock_guard conditions_lock(registration.conditions_mutex);
         if (index >= registration.readers.size() ||
             registration.phase.load(std::memory_order_acquire) != RegistrationPhase::Attached)
@@ -614,7 +591,7 @@ public:
             shutdown_callback_id_ = 0;
         }
         if (shutdown_callback_id != 0) context_->unregister_shutdown_callback(shutdown_callback_id);
-        wake_->notify();
+        wake_->wake();
         while (true) {
             std::shared_ptr<Registration> registration;
             {
@@ -630,6 +607,7 @@ public:
         }
         {
             std::lock_guard lock(native_mutex_);
+            wake_->stop();
             if (control_condition_attached_) {
                 if (!wake_->detach(native_wait_set_)) {
                     // No public object owns this private control condition.
@@ -638,7 +616,7 @@ public:
                 control_condition_attached_ = false;
             }
         }
-        wake_->notify();
+        wake_->wake();
     }
 
     Result<void> begin_wait() {
@@ -694,8 +672,7 @@ public:
     }
 
     Result<void> wait_for_notification(
-        std::chrono::steady_clock::duration timeout,
-        std::uint64_t observed_wake_generation) {
+        std::chrono::steady_clock::duration timeout, std::uint64_t observed_wake_generation) {
         if (timeout <= std::chrono::steady_clock::duration::zero()) {
             return wait_for_notification(
                 eprosima::fastrtps::Duration_t(0, 0), observed_wake_generation);
@@ -705,12 +682,12 @@ public:
         // wait slice instead of narrowing a larger public timeout; the caller
         // keeps the original absolute deadline and re-enters this function if
         // the slice expires.
-        const auto max_native_wait = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-            std::chrono::seconds(std::numeric_limits<std::int32_t>::max()) +
-            std::chrono::nanoseconds(999999999));
+        const auto max_native_wait =
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::seconds(std::numeric_limits<std::int32_t>::max()) +
+                std::chrono::nanoseconds(999999999));
         const auto clamped = std::min(timeout, max_native_wait);
-        const auto nanoseconds =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(clamped);
+        const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(clamped);
         constexpr std::int64_t kNanosecondsPerSecond = 1000000000LL;
         const auto seconds = nanoseconds.count() / kNanosecondsPerSecond;
         const auto subsecond = nanoseconds.count() % kNanosecondsPerSecond;
@@ -723,11 +700,24 @@ public:
         return wait_for_notification(eprosima::fastrtps::c_TimeInfinite, observed_wake_generation);
     }
 
-    Result<void> repair_control_guard_if_needed() noexcept {
+    Result<void> repair_control_guard_if_needed() {
+        if (wake_->exhausted.load(std::memory_order_acquire))
+            return Result<void>::failure(
+                Error(ErrorCode::ResourceExhausted, "WaitSet wake generation exhausted"));
+        if (wake_->allocation_failed.exchange(false, std::memory_order_acq_rel))
+            throw std::bad_alloc();
         if (!wake_->broken.load(std::memory_order_acquire)) return Result<void>::success();
         std::lock_guard lock(native_mutex_);
         if (!wake_->broken.load(std::memory_order_acquire)) return Result<void>::success();
-        if (!wake_->replace(native_wait_set_)) {
+        bool replaced;
+        try {
+            replaced = wake_->replace(native_wait_set_);
+        } catch (...) {
+            if (wake_->repair_failed.load(std::memory_order_acquire))
+                poisoned_.store(true, std::memory_order_release);
+            throw;
+        }
+        if (!replaced) {
             poisoned_.store(true, std::memory_order_release);
             return Result<void>::failure(
                 Error(ErrorCode::DDSError, "Fast DDS control guard replacement failed"));
@@ -746,7 +736,7 @@ private:
             }
             // This notification is intentionally after publication.  A
             // waiter that consumes it must observe the in-flight mutation.
-            state_.wake_->notify();
+            state_.wake_->wake();
         }
 
         ~TopologyMutationGuard() noexcept {
@@ -756,7 +746,7 @@ private:
                 --state_.active_topology_mutations_;
             }
             state_.topology_handoff_cv_.notify_all();
-            state_.wake_->notify();
+            state_.wake_->wake();
         }
 
         TopologyMutationGuard(const TopologyMutationGuard&) = delete;
@@ -798,19 +788,21 @@ private:
         {
             std::lock_guard lock(native_mutex_);
             try {
-                attached =
-                    condition->set_enabled_statuses(
-                        eprosima::fastdds::dds::StatusMask::data_available()) ==
-                        eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK &&
-                    native_wait_set_.attach_condition(*condition) ==
-                        eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK;
+                if (condition->set_enabled_statuses(
+                        eprosima::fastdds::dds::StatusMask::data_available()) !=
+                    eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK)
+                    return AttachResult::DDSError;
+                // Keep every condition whose attach was attempted until a
+                // conclusive detach, including errors after native mutation.
+                registration.reader_conditions[index] = condition;
+                attached = native_wait_set_.attach_condition(*condition) ==
+                           eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK;
             } catch (...) {
                 attached = false;
             }
         }
         reader_lock.unlock();
         if (!attached) return AttachResult::DDSError;
-        registration.reader_conditions[index] = condition;
         return AttachResult::Attached;
     }
 
@@ -823,17 +815,7 @@ private:
             outcome = result;
             break;
         }
-        if (outcome != AttachResult::Attached) detach_attached_reader_conditions(registration);
         return outcome;
-    }
-
-    /// Roll back partially attached conditions without touching waitable state.
-    void detach_attached_reader_conditions(Registration& registration) noexcept {
-        for (auto& condition : registration.reader_conditions) {
-            if (condition == nullptr) continue;
-            (void)detach_native_condition(*condition);
-            condition = nullptr;
-        }
     }
 
     bool detach_native_condition(eprosima::fastdds::dds::Condition& condition) noexcept {
@@ -852,10 +834,26 @@ public:
         std::lock_guard lock(mutex_);
         registrations.reserve(registrations_.size());
         for (const auto& entry : registrations_) {
-            if (entry.second->phase.load(std::memory_order_acquire) == RegistrationPhase::Attached)
+            if (entry.second->committed &&
+                entry.second->phase.load(std::memory_order_acquire) == RegistrationPhase::Attached)
                 registrations.push_back(entry.second);
         }
         return registrations;
+    }
+
+    bool commit_ready(
+        const std::vector<std::shared_ptr<Registration>>& ready,
+        std::uint64_t observed_topology) noexcept {
+        std::lock_guard lock(topology_handoff_mutex_);
+        if (active_topology_mutations_ != 0 || topology_generation() != observed_topology)
+            return false;
+        // begin_wait() guarantees one consumer. No allocation or topology
+        // mutation may intervene between validation and consuming triggers.
+        for (const auto& registration : ready) {
+            if (registration->guard && registration->kind != WaitableKind::Event)
+                (void)registration->guard->consume_trigger();
+        }
+        return true;
     }
 
     bool is_closing() const noexcept {
@@ -869,7 +867,6 @@ public:
 
     mutable impl::RankedMutex<impl::LockRank::WaitSetTopology> mutex_;
     impl::RankedMutex<impl::LockRank::WaitSetReconciliation> native_mutex_;
-    eprosima::fastdds::dds::WaitSet native_wait_set_;
     std::uint64_t next_registration_id_{1};
     std::uint64_t shutdown_callback_id_{0};
     bool control_condition_attached_{false};
@@ -881,6 +878,9 @@ public:
     std::condition_variable topology_handoff_cv_;
     std::size_t active_topology_mutations_{0};
     std::unordered_map<std::uint64_t, std::shared_ptr<Registration>> registrations_;
+    // Destroy native references before the registrations/control guards they
+    // can still reference after an indeterminate detach or repair failure.
+    eprosima::fastdds::dds::WaitSet native_wait_set_;
 };
 
 class WaitActivityGuard {
@@ -914,8 +914,7 @@ inline Result<std::uint64_t> add_guard(
 }
 
 inline Result<std::uint64_t> add_timer(
-    const std::shared_ptr<WaitSetState>& context,
-    const std::shared_ptr<impl::TimerState>& timer) {
+    const std::shared_ptr<WaitSetState>& context, const std::shared_ptr<impl::TimerState>& timer) {
     if (timer->context() != context->context_) {
         return Result<std::uint64_t>::failure(
             Error(ErrorCode::InvalidArgument, "Waitable belongs to another Context"));
@@ -968,10 +967,9 @@ inline Result<std::uint64_t> add_readers(
         return Result<std::uint64_t>::failure(
             Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
-    auto registration =
-        context->add(
-            nullptr, std::move(readers), nullptr, nullptr, kind, std::move(logical_detail),
-            std::move(runtime_deadline));
+    auto registration = context->add(
+        nullptr, std::move(readers), nullptr, nullptr, kind, std::move(logical_detail),
+        std::move(runtime_deadline));
     if (!registration) return Result<std::uint64_t>::failure(std::move(registration.error()));
     return registration;
 }

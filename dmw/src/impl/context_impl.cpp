@@ -1080,6 +1080,9 @@ Result<std::unique_ptr<Timer>> Context::Impl::create_timer(
     }
     auto timer_impl = std::make_unique<Timer::Impl>(
         context_, std::move(clock_state), options.period, options.autostart);
+    auto initialized = timer_impl->initialize();
+    if (!initialized)
+        return Result<std::unique_ptr<Timer>>::failure(std::move(initialized.error()));
     return context_->publish_created(
         operation, std::unique_ptr<Timer>(new Timer(std::move(timer_impl))));
 }

@@ -10,6 +10,7 @@
 #include "dmw/guard_condition.hpp"
 #include "impl/context.hpp"
 #include "impl/lock_rank.hpp"
+#include "impl/logical_wait_observer.hpp"
 
 namespace dmw {
 
@@ -41,16 +42,21 @@ public:
     }
 
     Result<void> notify_wait_set() {
-        std::lock_guard lock(callback_mutex);
-        if (wake_callback) return wake_callback();
+        const auto target = notification_target();
+        if (target) return target->notify();
         return Result<void>::success();
+    }
+
+    void notify_wait_set_noexcept() noexcept {
+        const auto target = notification_target();
+        if (target) target->wake();
     }
 
     void detach_wait_set() noexcept {
         std::function<void()> callback;
         {
             std::lock_guard lock(callback_mutex);
-            callback = detach_callback;
+            callback = std::move(detach_callback);
         }
         if (callback) callback();
     }
@@ -61,27 +67,24 @@ public:
 
     bool is_pending() const noexcept { return pending.load(std::memory_order_acquire); }
 
-    void set_wake_callback(std::function<Result<void>()> callback) {
+    void set_wake_target(std::shared_ptr<impl::WaitSetNotification> target) {
         std::lock_guard lock(callback_mutex);
-        wake_callback = std::move(callback);
-    }
-
-    void set_wake_callback(std::function<void()> callback) {
-        std::lock_guard lock(callback_mutex);
-        wake_callback = [callback = std::move(callback)]() mutable {
-            callback();
-            return Result<void>::success();
-        };
+        wake_target = std::move(target);
     }
 
     void close() noexcept {
         closing.store(true, std::memory_order_release);
         detach_wait_set();
-        notify_wait_set();
+        notify_wait_set_noexcept();
     }
 
 private:
     friend struct impl::Registration;
+
+    std::shared_ptr<impl::WaitSetNotification> notification_target() {
+        std::lock_guard lock(callback_mutex);
+        return wake_target;
+    }
 
     std::shared_ptr<impl::Context> context_;
     // Generations preserve merged-trigger semantics without relying on a
@@ -93,7 +96,7 @@ private:
     std::atomic<std::uint64_t> wait_set_id{0};
     std::atomic<std::uint64_t> registration_id{0};
     impl::RankedMutex<impl::LockRank::WaitableLocal> callback_mutex;
-    std::function<Result<void>()> wake_callback;
+    std::shared_ptr<impl::WaitSetNotification> wake_target;
     std::function<void()> detach_callback;
 };
 

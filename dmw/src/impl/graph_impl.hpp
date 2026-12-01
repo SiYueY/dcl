@@ -24,7 +24,6 @@ namespace impl {
 
 struct Registration;
 
-
 /// Level-triggered graph revision cursor behind one public GraphEvent.
 class GraphEventState : public std::enable_shared_from_this<GraphEventState>,
                         public LogicalWaitObserver {
@@ -66,7 +65,8 @@ public:
 
     Result<bool> take(GraphChangeInfo& info) {
         if (closing.load(std::memory_order_acquire)) {
-            return Result<bool>::failure(Error(ErrorCode::ParentDestroyed, "GraphEvent is closing"));
+            return Result<bool>::failure(
+                Error(ErrorCode::ParentDestroyed, "GraphEvent is closing"));
         }
         const auto operation = context_->try_acquire_operation();
         if (!operation) {
@@ -74,7 +74,8 @@ public:
         }
         if (const auto& metadata = context_->graph_metadata()) metadata->ingest_pending();
         if (context_->discovery_graph()->health() != impl::DiscoveryHealth::Healthy) {
-            return Result<bool>::failure(Error(ErrorCode::DDSError, "Discovery graph is unavailable"));
+            return Result<bool>::failure(
+                Error(ErrorCode::DDSError, "Discovery graph is unavailable"));
         }
         {
             std::lock_guard lock(state_mutex_);
@@ -90,16 +91,22 @@ public:
     }
 
     Result<void> notify_wait_set() {
-        std::lock_guard lock(callback_mutex);
-        if (wake_callback) return wake_callback();
+        std::shared_ptr<WaitSetNotification> target;
+        {
+            std::lock_guard lock(callback_mutex);
+            target = wake_target;
+        }
+        if (target) return target->notify();
         return Result<void>::success();
     }
 
     void notify_wait_set_noexcept() noexcept {
-        try {
-            (void)notify_wait_set();
-        } catch (...) {
+        std::shared_ptr<WaitSetNotification> target;
+        {
+            std::lock_guard lock(callback_mutex);
+            target = wake_target;
         }
+        if (target) target->wake();
     }
 
     void wake() noexcept override { notify_wait_set_noexcept(); }
@@ -108,7 +115,7 @@ public:
         std::function<void()> callback;
         {
             std::lock_guard lock(callback_mutex);
-            callback = detach_callback;
+            callback = std::move(detach_callback);
         }
         if (callback) callback();
     }
@@ -123,7 +130,7 @@ public:
     std::atomic<std::uint64_t> wait_set_id{0};
     std::atomic<std::uint64_t> registration_id{0};
     impl::RankedMutex<impl::LockRank::WaitableLocal> callback_mutex;
-    std::function<Result<void>()> wake_callback;
+    std::shared_ptr<WaitSetNotification> wake_target;
     std::function<void()> detach_callback;
 
 private:

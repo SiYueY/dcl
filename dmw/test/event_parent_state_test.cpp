@@ -4,6 +4,25 @@
 
 #include "impl/event_parent_state.hpp"
 
+namespace {
+class CountingWake final : public dmw::impl::WaitSetNotification,
+                           public std::enable_shared_from_this<CountingWake> {
+public:
+    std::atomic<std::size_t> count{0};
+    std::weak_ptr<dmw::GuardConditionState> guard;
+    void wake() noexcept override {
+        ++count;
+        // A notifier must release the waitable-local lock before calling the
+        // target. Re-entering its binding lock makes that ordering observable.
+        if (auto state = guard.lock()) state->set_wake_target(shared_from_this());
+    }
+    dmw::Result<void> notify() override {
+        wake();
+        return dmw::Result<void>::success();
+    }
+};
+}  // namespace
+
 int main() {
     auto context = std::make_shared<dmw::impl::Context>(
         nullptr, nullptr, nullptr, nullptr, 0U, dmw::RuntimeMode::DDS);
@@ -14,8 +33,10 @@ int main() {
     assert(std::get<dmw::DeadlineMissedInfo>(initial.info).total_count_change == 0);
 
     auto event = std::make_shared<dmw::GuardConditionState>(context);
-    std::atomic<std::size_t> wake_count{0};
-    event->set_wake_callback([&wake_count] { ++wake_count; });
+    auto target = std::make_shared<CountingWake>();
+    target->guard = event;
+    auto& wake_count = target->count;
+    event->set_wake_target(target);
     const auto registration =
         source->register_event(dmw::EventType::RequestedIncompatibleQos, event);
     assert(registration != 0);

@@ -20,6 +20,8 @@
 #include "dmw/subscriber.hpp"
 #include "dmw/wait_set.hpp"
 
+extern "C" void dmw_test_wake_fault(unsigned value) noexcept;
+
 namespace {
 
 using namespace std::chrono_literals;
@@ -96,9 +98,8 @@ int main() {
     // individual native wait slice instead of narrowing int32 seconds.
     const auto huge_timeout = dmw::WaitTimeout::finite(std::chrono::nanoseconds::max());
     assert(huge_timeout);
-    auto huge_wait = std::async(std::launch::async, [&] {
-        return wait_set.value()->wait(huge_timeout.value());
-    });
+    auto huge_wait = std::async(
+        std::launch::async, [&] { return wait_set.value()->wait(huge_timeout.value()); });
     std::this_thread::sleep_for(20ms);
     assert(guard.value()->trigger());
     assert_ready_for(huge_wait, registration.value());
@@ -125,6 +126,22 @@ int main() {
     assert(type);
     auto node = context.value()->create_node(dmw::NodeOptions{"wait_set_topology"});
     assert(node);
+    // An attach may mutate the native WaitSet before returning an error or
+    // throwing. Rollback must conclusively detach before dropping ownership;
+    // a retry on the same reader must not inherit an orphaned condition.
+    for (const unsigned fault : {3U, 4U}) {
+        auto fault_reader = node.value()->create_subscriber(
+            type.value(), "/dmw_wait_set_attach_rollback_" + std::to_string(fault), dmw::Qos{});
+        auto fault_wait_set = context.value()->create_wait_set();
+        assert(fault_reader && fault_wait_set);
+        dmw_test_wake_fault(fault);
+        auto failed = fault_wait_set.value()->add(*fault_reader.value());
+        dmw_test_wake_fault(0);
+        assert(!failed && failed.error().code() == dmw::ErrorCode::DDSError);
+        auto retried = fault_wait_set.value()->add(*fault_reader.value());
+        assert(retried);
+        assert(fault_wait_set.value()->remove(retried.value()));
+    }
     for (int iteration = 0; iteration < 32; ++iteration) {
         const auto topic = "/dmw_wait_set_topology_" + std::to_string(iteration);
         auto publisher = node.value()->create_publisher(type.value(), topic, dmw::Qos{});

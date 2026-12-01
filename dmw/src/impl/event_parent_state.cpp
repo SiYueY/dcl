@@ -456,7 +456,7 @@ void EventParentState::update(EventType type, EventInfo info) noexcept {
             previous_registration_id = next->registration_id;
             event = next->event.lock();
         }
-        if (event) event->notify_wait_set();
+        if (event) event->notify_wait_set_noexcept();
     }
 }
 

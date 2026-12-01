@@ -235,16 +235,76 @@ void test_ros_clock_update_wakes_waitset() {
     assert(signalled.value().ready().front().detail_mask == dmw::kWaitableReadyBit);
     assert(timer.value()->is_ready().value());
 
-    // Backward jumps only change time_until_next_call; consumed history is not
-    // rolled back.
-    const auto before = timer.value()->time_until_next_call();
-    assert(before);
+    // A backward jump establishes a fresh now + period baseline.
     assert(ros.value()->set_ros_time({10'000'000, dmw::ClockType::Ros}));
     const auto after = timer.value()->time_until_next_call();
     assert(after);
-    assert(after.value() > before.value());
+    assert(after.value() == 50ms);
     assert(!timer.value()->is_ready().value());
+    assert(ros.value()->set_ros_time({60'000'000, dmw::ClockType::Ros}));
+    dmw::TimerInfo info;
+    assert(timer.value()->consume(info).value());
+    assert(info.expected_call_time.nanoseconds == 60'000'000);
+    assert(info.elapsed_since_last_call == 50ms);
     assert(wait_set.value()->remove(registration.value()));
+}
+
+void test_ros_initialization_rebase_and_forward_grid() {
+    auto context = dmw::Context::create({});
+    assert(context);
+    auto ros = context.value()->create_clock(dmw::ClockType::Ros);
+    assert(ros && ros.value()->enable_ros_time_override(true));
+    auto timer = context.value()->create_timer(*ros.value(), dmw::TimerOptions{50ns, true});
+    assert(timer);
+    assert(!timer.value()->is_ready().value());
+    auto until = timer.value()->time_until_next_call();
+    assert(!until && until.error().code() == dmw::ErrorCode::InvalidState);
+    dmw::TimerInfo info;
+    info.elapsed_since_last_call = 73ns;
+    assert(!timer.value()->consume(info).value());
+    assert(info.elapsed_since_last_call == 73ns);
+
+    // The first valid sample is the baseline, even if no Timer query occurs
+    // between initialization and a later forward jump.
+    assert(ros.value()->set_ros_time({100, dmw::ClockType::Ros}));
+    assert(ros.value()->set_ros_time({260, dmw::ClockType::Ros}));
+    assert(timer.value()->is_ready().value());
+    assert(timer.value()->time_until_next_call().value() == -110ns);
+    assert(timer.value()->consume(info).value());
+    assert(info.expected_call_time.nanoseconds == 150);
+    assert(info.actual_call_time.nanoseconds == 260);
+    assert(info.elapsed_since_last_call == 160ns);
+    assert(timer.value()->time_until_next_call().value() == 40ns);
+
+    assert(ros.value()->set_ros_time({10, dmw::ClockType::Ros}));
+    // Changing the period after the clock reset must preserve the deadline
+    // already established with the old period, including lazy reconciliation.
+    assert(timer.value()->exchange_period(20ns).value() == 50ns);
+    assert(timer.value()->time_until_next_call().value() == 50ns);
+    assert(ros.value()->set_ros_time({70, dmw::ClockType::Ros}));
+    assert(timer.value()->consume(info).value());
+    assert(info.expected_call_time.nanoseconds == 60);
+    assert(info.elapsed_since_last_call == 60ns);
+    assert(timer.value()->time_until_next_call().value() == 10ns);
+
+    assert(ros.value()->enable_ros_time_override(false));
+    assert(ros.value()->enable_ros_time_override(true));
+    assert(ros.value()->now().value().nanoseconds == 0);
+    assert(!timer.value()->is_ready().value());
+    assert(ros.value()->set_ros_time({0, dmw::ClockType::Ros}));
+    assert(timer.value()->time_until_next_call().value() == 20ns);
+    assert(ros.value()->set_ros_time({20, dmw::ClockType::Ros}));
+    assert(timer.value()->consume(info).value());
+    assert(info.expected_call_time.nanoseconds == 20);
+    assert(info.elapsed_since_last_call == 20ns);
+
+    // A zero period remains ready through activation and uninitialized time.
+    assert(timer.value()->exchange_period(0ns));
+    assert(ros.value()->enable_ros_time_override(false));
+    assert(ros.value()->enable_ros_time_override(true));
+    assert(timer.value()->is_ready().value());
+    assert(timer.value()->consume(info).value());
+    assert(info.actual_call_time.nanoseconds == 0);
 }
 
 void test_context_shutdown() {
@@ -272,6 +332,7 @@ int main() {
     test_concurrent_consume_is_exactly_once();
     test_waitset_deadline_and_cancel();
     test_ros_clock_update_wakes_waitset();
+    test_ros_initialization_rebase_and_forward_grid();
     test_context_shutdown();
     return 0;
 }

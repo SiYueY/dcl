@@ -8,7 +8,7 @@ Result<std::unique_ptr<WaitSet>> Context::Impl::create_wait_set(const WaitSetOpt
         return Result<std::unique_ptr<WaitSet>>::failure(
             Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
-    const auto wait_set_id = impl::next_wait_set_id.fetch_add(1, std::memory_order_relaxed);
+    const auto wait_set_id = impl::allocate_wait_set_id();
     if (wait_set_id == 0) {
         return Result<std::unique_ptr<WaitSet>>::failure(
             Error(ErrorCode::ResourceExhausted, "WaitSet IDs are exhausted"));
@@ -42,8 +42,8 @@ Result<WaitableRegistration> WaitSet::Impl::add(
 Result<WaitableRegistration> WaitSet::Impl::add(
     const std::shared_ptr<impl::TimerState>& timer, WaitableKind kind) {
     if (kind != WaitableKind::Timer) {
-        return Result<WaitableRegistration>::failure(
-            Error(ErrorCode::InvalidArgument, "Timer registration requires the Timer waitable kind"));
+        return Result<WaitableRegistration>::failure(Error(
+            ErrorCode::InvalidArgument, "Timer registration requires the Timer waitable kind"));
     }
     auto registration = impl::add_timer(context_, timer);
     if (!registration)
@@ -137,6 +137,7 @@ Result<WaitResult> WaitSet::Impl::wait(WaitTimeout timeout) {
             context->wake_->generation.load(std::memory_order_acquire);
         const auto snapshot = context->snapshot();
         std::vector<ReadyWaitable> registrations;
+        std::vector<std::shared_ptr<impl::Registration>> ready_registrations;
         for (const auto& registration : snapshot) {
             if (registration->is_closing()) {
                 context->detach(registration);
@@ -144,6 +145,7 @@ Result<WaitResult> WaitSet::Impl::wait(WaitTimeout timeout) {
             }
             const auto detail = registration->ready_mask();
             if (detail == 0) continue;
+            ready_registrations.push_back(registration);
             registrations.push_back(ReadyWaitable{
                 WaitableRegistration(context->wait_set_id_, registration->id, registration->kind),
                 registration->kind, detail});
@@ -152,6 +154,7 @@ Result<WaitResult> WaitSet::Impl::wait(WaitTimeout timeout) {
         // (notably Server available↔full reader detach/reattach).
         if (context->topology_generation() != observed_topology) continue;
         if (!registrations.empty()) {
+            if (!context->commit_ready(ready_registrations, observed_topology)) continue;
             return Result<WaitResult>::success(WaitResult::ready(std::move(registrations)));
         }
         if (timeout.kind() == WaitTimeout::Kind::Poll) {
@@ -174,7 +177,8 @@ Result<WaitResult> WaitSet::Impl::wait(WaitTimeout timeout) {
             }
             if (registration->runtime_deadline &&
                 (registration->kind != WaitableKind::ActionServer ||
-                 (registration->interest.load(std::memory_order_acquire) & kActionGoalExpiredBit) != 0)) {
+                 (registration->interest.load(std::memory_order_acquire) & kActionGoalExpiredBit) !=
+                     0)) {
                 const auto runtime = registration->runtime_deadline();
                 if (runtime && *runtime < native_deadline) native_deadline = *runtime;
             }

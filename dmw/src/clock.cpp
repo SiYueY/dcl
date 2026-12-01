@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -38,15 +39,16 @@ Result<TimePoint> ClockState::now() const {
     return Result<TimePoint>::success({current_nanoseconds(), type_});
 }
 
-std::int64_t ClockState::current_nanoseconds() const noexcept {
+std::int64_t ClockState::current_nanoseconds() const noexcept { return snapshot().now; }
+
+ClockState::Snapshot ClockState::snapshot() const noexcept {
     std::lock_guard lock(mutex_);
     if (type_ == ClockType::Ros && ros_override_) {
-        return ros_time_;
+        return {ros_time_, true, ros_initialized_, rebase_generation_, rebase_time_};
     }
-    if (type_ == ClockType::Steady) {
-        return steady_nanoseconds();
-    }
-    return system_nanoseconds();
+    return {
+        type_ == ClockType::Steady ? steady_nanoseconds() : system_nanoseconds(), false, true,
+        rebase_generation_, rebase_time_};
 }
 
 bool ClockState::ros_override_active() const noexcept {
@@ -74,9 +76,17 @@ Result<void> ClockState::enable_ros_time_override(bool enabled) {
     {
         std::lock_guard lock(mutex_);
         if (ros_override_ == enabled) return Result<void>::success();
-        ros_override_ = enabled;
-        ++generation_;
+        if (generation_ == std::numeric_limits<std::uint64_t>::max())
+            return Result<void>::failure(
+                Error(ErrorCode::ResourceExhausted, "Clock generation exhausted"));
+        // Prepare every allocating notification before committing state.
         targets = collect_wake_targets_locked();
+        ros_override_ = enabled;
+        ros_initialized_ = false;
+        ros_time_ = 0;
+        ++generation_;
+        rebase_generation_ = generation_;
+        rebase_time_ = enabled ? 0 : system_nanoseconds();
     }
     for (auto& target : targets) target();
     return Result<void>::success();
@@ -94,22 +104,33 @@ Result<void> ClockState::set_ros_time(TimePoint time) {
     std::vector<std::function<void()>> targets;
     {
         std::lock_guard lock(mutex_);
-        ros_time_ = time.nanoseconds;
-        ++generation_;
-        // A committed update can pause, resume, or jump ROS time, so
-        // dependents must re-evaluate logical readiness.  Notify even when the
-        // value is unchanged: the caller signalled an update.
+        if (ros_initialized_ && ros_time_ == time.nanoseconds) return Result<void>::success();
+        if (generation_ == std::numeric_limits<std::uint64_t>::max())
+            return Result<void>::failure(
+                Error(ErrorCode::ResourceExhausted, "Clock generation exhausted"));
         if (ros_override_) targets = collect_wake_targets_locked();
+        const bool rebase = !ros_initialized_ || time.nanoseconds < ros_time_;
+        ros_time_ = time.nanoseconds;
+        ros_initialized_ = true;
+        ++generation_;
+        if (ros_override_ && rebase) {
+            rebase_generation_ = generation_;
+            rebase_time_ = ros_time_;
+        }
     }
     for (auto& target : targets) target();
     return Result<void>::success();
 }
 
-ClockState::WakeHandle ClockState::register_wake_target(std::function<void()> callback) {
+Result<ClockState::WakeHandle> ClockState::register_wake_target(std::function<void()> callback) {
     std::lock_guard lock(mutex_);
-    const auto handle = next_wake_handle_++;
+    if (next_wake_handle_ == 0)
+        return Result<WakeHandle>::failure(
+            Error(ErrorCode::ResourceExhausted, "Clock wake handle exhausted"));
+    const auto handle = next_wake_handle_;
     wake_targets_.emplace(handle, std::move(callback));
-    return handle;
+    next_wake_handle_ = handle == std::numeric_limits<WakeHandle>::max() ? 0 : handle + 1;
+    return Result<WakeHandle>::success(handle);
 }
 
 void ClockState::unregister_wake_target(WakeHandle handle) noexcept {
@@ -132,9 +153,7 @@ Clock::Clock(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 Clock::~Clock() noexcept = default;
 ClockType Clock::type() const noexcept { return impl_->type(); }
 Result<TimePoint> Clock::now() const { return impl_->now(); }
-Result<bool> Clock::ros_time_override_enabled() const {
-    return impl_->ros_time_override_enabled();
-}
+Result<bool> Clock::ros_time_override_enabled() const { return impl_->ros_time_override_enabled(); }
 Result<void> Clock::enable_ros_time_override(bool enabled) {
     return impl_->enable_ros_time_override(enabled);
 }

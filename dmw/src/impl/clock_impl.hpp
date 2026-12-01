@@ -25,6 +25,14 @@ class ClockState {
 public:
     using WakeHandle = std::uint64_t;
 
+    struct Snapshot {
+        std::int64_t now;
+        bool ros_override;
+        bool initialized;
+        std::uint64_t rebase_generation;
+        std::int64_t rebase_time;
+    };
+
     ClockState(std::shared_ptr<impl::Context> context, ClockType type) noexcept
     : context_(std::move(context)), type_(type) {}
 
@@ -39,6 +47,7 @@ public:
     /// Unlike now() this performs no Context operation-guard check, so it is
     /// safe for readiness evaluation inside a WaitSet loop.
     std::int64_t current_nanoseconds() const noexcept;
+    Snapshot snapshot() const noexcept;
 
     /// True when this is a ROS clock whose value is driven by override only.
     bool ros_override_active() const noexcept;
@@ -56,19 +65,23 @@ public:
     }
 
     /// Register a wake target invoked after each committed clock update.
-    WakeHandle register_wake_target(std::function<void()> callback);
+    Result<WakeHandle> register_wake_target(std::function<void()> callback);
 
     void unregister_wake_target(WakeHandle handle) noexcept;
 
 private:
+    friend struct ClockStateTestAccess;
     std::vector<std::function<void()>> collect_wake_targets_locked() const;
 
     std::shared_ptr<impl::Context> context_;
     const ClockType type_;
     mutable std::mutex mutex_;
     bool ros_override_{false};
+    bool ros_initialized_{false};
     std::int64_t ros_time_{0};
     std::uint64_t generation_{0};
+    std::uint64_t rebase_generation_{0};
+    std::int64_t rebase_time_{0};
     std::uint64_t next_wake_handle_{1};
     std::unordered_map<WakeHandle, std::function<void()>> wake_targets_;
 };
@@ -82,9 +95,7 @@ public:
 
     ClockType type() const noexcept { return state_->type(); }
     Result<TimePoint> now() const { return state_->now(); }
-    Result<bool> ros_time_override_enabled() const {
-        return state_->ros_time_override_enabled();
-    }
+    Result<bool> ros_time_override_enabled() const { return state_->ros_time_override_enabled(); }
     Result<void> enable_ros_time_override(bool enabled) {
         return state_->enable_ros_time_override(enabled);
     }

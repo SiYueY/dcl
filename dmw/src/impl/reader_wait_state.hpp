@@ -12,6 +12,7 @@
 
 #include "impl/context.hpp"
 #include "impl/lock_rank.hpp"
+#include "impl/logical_wait_observer.hpp"
 
 namespace dmw {
 
@@ -24,6 +25,9 @@ class ReaderWaitStateTestAccess;
 
 class ReaderWaitState {
 public:
+    using DetachCallback = std::shared_ptr<const std::function<bool()>>;
+    using TopologyCallback = std::shared_ptr<const std::function<void(bool)>>;
+
     enum class Lifecycle { Open, DeleteDeferredByWaitSet, Closed };
     ReaderWaitState(std::shared_ptr<Context> context, eprosima::fastdds::dds::DataReader* value)
     : context_(std::move(context)), reader(value) {}
@@ -42,14 +46,14 @@ public:
     /// DeleteDeferredByWaitSet and deliberately retains the reader pointer:
     /// the final successful WaitSet detach will retry its DDS deletion.
     bool close() noexcept {
-        std::function<bool()> callback;
+        DetachCallback callback;
         {
             std::unique_lock callback_lock(callback_mutex);
             closing.store(true, std::memory_order_release);
             callback_cv.wait(callback_lock, [this] { return !claim_in_progress; });
             callback = detach_callback;
         }
-        const bool detached = !callback || callback();
+        const bool detached = !callback || (*callback)();
         if (detached) {
             std::lock_guard<std::mutex> lock(reader_mutex);
             reader = nullptr;
@@ -98,19 +102,21 @@ public:
     }
 
     void notify_wait_set() noexcept {
-        std::lock_guard lock(callback_mutex);
-        if (wake_callback) {
-            wake_callback();
+        std::shared_ptr<WaitSetNotification> target;
+        {
+            std::lock_guard lock(callback_mutex);
+            target = wake_target;
         }
+        if (target) target->wake();
     }
 
     bool detach_wait_set() noexcept {
-        std::function<bool()> callback;
+        DetachCallback callback;
         {
             std::lock_guard lock(callback_mutex);
             callback = detach_callback;
         }
-        return !callback || callback();
+        return !callback || (*callback)();
     }
 
     /// Server capacity changes must remove an unread request reader from the
@@ -118,12 +124,12 @@ public:
     /// waiter cannot report it ready while the native detach is in flight.
     void set_blocking_enabled(bool enabled) noexcept {
         if (blocking_enabled.exchange(enabled, std::memory_order_acq_rel) == enabled) return;
-        std::function<void(bool)> callback;
+        TopologyCallback callback;
         {
             std::lock_guard lock(callback_mutex);
             callback = topology_callback;
         }
-        if (callback) callback(enabled);
+        if (callback) (*callback)(enabled);
         notify_wait_set();
     }
 
@@ -143,9 +149,9 @@ private:
     RankedMutex<LockRank::WaitableLocal> callback_mutex;
     std::condition_variable_any callback_cv;
     bool claim_in_progress{false};
-    std::function<void()> wake_callback;
-    std::function<bool()> detach_callback;
-    std::function<void(bool)> topology_callback;
+    std::shared_ptr<WaitSetNotification> wake_target;
+    DetachCallback detach_callback;
+    TopologyCallback topology_callback;
     std::shared_ptr<void> quarantined_wait_set;
 };
 

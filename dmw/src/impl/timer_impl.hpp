@@ -14,6 +14,7 @@
 #include "impl/clock_impl.hpp"
 #include "impl/context.hpp"
 #include "impl/lock_rank.hpp"
+#include "impl/logical_wait_observer.hpp"
 
 namespace dmw {
 
@@ -34,7 +35,7 @@ public:
     ~TimerState() noexcept;
 
     /// Register the clock-update wake relationship after construction.
-    void initialize_clock_wake_target();
+    Result<void> initialize_clock_wake_target();
 
     const std::shared_ptr<impl::Context>& context() const noexcept { return context_; }
     const std::shared_ptr<ClockState>& clock() const noexcept { return clock_; }
@@ -73,13 +74,13 @@ public:
     std::atomic<std::uint64_t> wait_set_id{0};
     std::atomic<std::uint64_t> registration_id{0};
     impl::RankedMutex<impl::LockRank::WaitableLocal> callback_mutex;
-    std::function<Result<void>()> wake_callback;
+    std::shared_ptr<WaitSetNotification> wake_target;
     std::function<void()> detach_callback;
 
 private:
     friend struct impl::Registration;
 
-    std::int64_t clock_now_nanoseconds_locked() const noexcept;
+    void reconcile_clock_locked(const ClockState::Snapshot& snapshot) const noexcept;
     void notify_wait_set_noexcept() noexcept;
 
     std::shared_ptr<impl::Context> context_;
@@ -88,8 +89,9 @@ private:
     ClockState::WakeHandle clock_wake_handle_{0};
     mutable std::mutex state_mutex_;
     bool canceled_{false};
-    std::int64_t last_call_ns_{0};
-    std::int64_t next_call_ns_{0};
+    mutable std::int64_t last_call_ns_{0};
+    mutable std::int64_t next_call_ns_{0};
+    mutable std::uint64_t rebase_generation_{0};
 };
 
 }  // namespace impl
@@ -101,6 +103,7 @@ public:
         std::chrono::nanoseconds period, bool autostart);
 
     ~Impl() noexcept { state_->close(); }
+    Result<void> initialize() { return state_->initialize_clock_wake_target(); }
 
     std::chrono::nanoseconds period() const noexcept { return state_->period(); }
     ClockType clock_type() const noexcept { return state_->clock_type(); }

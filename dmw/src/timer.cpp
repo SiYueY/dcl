@@ -60,7 +60,9 @@ TimerState::TimerState(
   clock_(std::move(clock)),
   period_ns_(period.count()),
   canceled_(!autostart) {
-    const auto now = clock_->current_nanoseconds();
+    const auto snapshot = clock_->snapshot();
+    const auto now = snapshot.now;
+    rebase_generation_ = snapshot.rebase_generation;
     last_call_ns_ = now;
     next_call_ns_ = saturating_add(now, period.count());
 }
@@ -72,32 +74,50 @@ TimerState::~TimerState() noexcept {
     }
 }
 
-void TimerState::initialize_clock_wake_target() {
+Result<void> TimerState::initialize_clock_wake_target() {
     const std::weak_ptr<TimerState> weak = weak_from_this();
-    clock_wake_handle_ = clock_->register_wake_target([weak] {
+    auto registered = clock_->register_wake_target([weak] {
         if (const auto state = weak.lock()) state->notify_wait_set_noexcept();
     });
+    if (!registered) return Result<void>::failure(std::move(registered.error()));
+    clock_wake_handle_ = registered.value();
+    return Result<void>::success();
+}
+
+void TimerState::reconcile_clock_locked(const ClockState::Snapshot& snapshot) const noexcept {
+    if (rebase_generation_ == snapshot.rebase_generation) return;
+    rebase_generation_ = snapshot.rebase_generation;
+    // Materialize the last clock reset at its own commit time. A later forward
+    // update must not postpone a deadline just because a Timer was not queried.
+    last_call_ns_ = snapshot.rebase_time;
+    next_call_ns_ =
+        saturating_add(snapshot.rebase_time, period_ns_.load(std::memory_order_acquire));
 }
 
 Result<void> TimerState::notify_wait_set() {
-    std::lock_guard lock(callback_mutex);
-    if (wake_callback) return wake_callback();
+    std::shared_ptr<WaitSetNotification> target;
+    {
+        std::lock_guard lock(callback_mutex);
+        target = wake_target;
+    }
+    if (target) return target->notify();
     return Result<void>::success();
 }
 
 void TimerState::notify_wait_set_noexcept() noexcept {
-    try {
-        (void)notify_wait_set();
-    } catch (...) {
-        // A failed wake must not escape a clock update or a destructor.
+    std::shared_ptr<WaitSetNotification> target;
+    {
+        std::lock_guard lock(callback_mutex);
+        target = wake_target;
     }
+    if (target) target->wake();
 }
 
 void TimerState::detach_wait_set() noexcept {
     std::function<void()> callback;
     {
         std::lock_guard lock(callback_mutex);
-        callback = detach_callback;
+        callback = std::move(detach_callback);
     }
     if (callback) callback();
 }
@@ -130,14 +150,21 @@ Result<bool> TimerState::is_ready() const {
     }
     std::lock_guard lock(state_mutex_);
     if (canceled_) return Result<bool>::success(false);
-    return Result<bool>::success(clock_->current_nanoseconds() >= next_call_ns_);
+    const auto snapshot = clock_->snapshot();
+    reconcile_clock_locked(snapshot);
+    const auto period = period_ns_.load(std::memory_order_acquire);
+    return Result<bool>::success(
+        period == 0 || (snapshot.initialized && snapshot.now >= next_call_ns_));
 }
 
 bool TimerState::logically_ready() const noexcept {
     if (closing.load(std::memory_order_acquire) || context_->is_shutdown()) return false;
     std::lock_guard lock(state_mutex_);
     if (canceled_) return false;
-    return clock_->current_nanoseconds() >= next_call_ns_;
+    const auto snapshot = clock_->snapshot();
+    reconcile_clock_locked(snapshot);
+    return period_ns_.load(std::memory_order_acquire) == 0 ||
+           (snapshot.initialized && snapshot.now >= next_call_ns_);
 }
 
 Result<void> TimerState::cancel() {
@@ -167,7 +194,9 @@ Result<void> TimerState::reset() {
     }
     {
         std::lock_guard lock(state_mutex_);
-        const auto now = clock_->current_nanoseconds();
+        const auto snapshot = clock_->snapshot();
+        const auto now = snapshot.now;
+        rebase_generation_ = snapshot.rebase_generation;
         canceled_ = false;
         last_call_ns_ = now;
         next_call_ns_ = saturating_add(now, period_ns_.load(std::memory_order_acquire));
@@ -175,8 +204,7 @@ Result<void> TimerState::reset() {
     return notify_wait_set();
 }
 
-Result<std::chrono::nanoseconds> TimerState::exchange_period(
-    std::chrono::nanoseconds new_period) {
+Result<std::chrono::nanoseconds> TimerState::exchange_period(std::chrono::nanoseconds new_period) {
     if (new_period < std::chrono::nanoseconds::zero()) {
         return Result<std::chrono::nanoseconds>::failure(
             Error(ErrorCode::InvalidArgument, "Timer period must not be negative"));
@@ -192,10 +220,14 @@ Result<std::chrono::nanoseconds> TimerState::exchange_period(
     }
     // The next call point is intentionally left untouched: the new period is
     // applied by the next successful consume(), or by an explicit reset().
-    const auto previous = period_ns_.exchange(new_period.count(), std::memory_order_acq_rel);
+    std::int64_t previous;
+    {
+        std::lock_guard lock(state_mutex_);
+        reconcile_clock_locked(clock_->snapshot());
+        previous = period_ns_.exchange(new_period.count(), std::memory_order_acq_rel);
+    }
     auto notified = notify_wait_set();
-    if (!notified)
-        return Result<std::chrono::nanoseconds>::failure(std::move(notified.error()));
+    if (!notified) return Result<std::chrono::nanoseconds>::failure(std::move(notified.error()));
     return Result<std::chrono::nanoseconds>::success(std::chrono::nanoseconds(previous));
 }
 
@@ -214,9 +246,15 @@ Result<std::chrono::nanoseconds> TimerState::time_until_next_call() const {
         return Result<std::chrono::nanoseconds>::failure(
             Error(ErrorCode::InvalidState, "Timer is canceled"));
     }
-    const auto remaining = saturating_sub(next_call_ns_, clock_->current_nanoseconds());
-    return Result<std::chrono::nanoseconds>::success(
-        std::chrono::nanoseconds(std::max<std::int64_t>(remaining, 0)));
+    const auto snapshot = clock_->snapshot();
+    reconcile_clock_locked(snapshot);
+    if (!snapshot.initialized)
+        return Result<std::chrono::nanoseconds>::failure(
+            Error(ErrorCode::InvalidState, "ROS time is not initialized"));
+    if (period_ns_.load(std::memory_order_acquire) == 0)
+        return Result<std::chrono::nanoseconds>::success(std::chrono::nanoseconds::zero());
+    const auto remaining = saturating_sub(next_call_ns_, snapshot.now);
+    return Result<std::chrono::nanoseconds>::success(std::chrono::nanoseconds(remaining));
 }
 
 Result<bool> TimerState::consume(TimerInfo& info) {
@@ -230,15 +268,17 @@ Result<bool> TimerState::consume(TimerInfo& info) {
     TimerInfo committed;
     {
         std::lock_guard lock(state_mutex_);
-        const auto now = clock_->current_nanoseconds();
-        if (canceled_ || now < next_call_ns_) {
+        const auto snapshot = clock_->snapshot();
+        reconcile_clock_locked(snapshot);
+        const auto now = snapshot.now;
+        const auto period = period_ns_.load(std::memory_order_acquire);
+        if (canceled_ || (period > 0 && (!snapshot.initialized || now < next_call_ns_))) {
             // success + false leaves the caller output untouched.
             return Result<bool>::success(false);
         }
-        const auto expected = next_call_ns_;
+        const auto expected = period > 0 ? next_call_ns_ : now;
         const auto elapsed = saturating_sub(now, last_call_ns_);
         last_call_ns_ = now;
-        const auto period = period_ns_.load(std::memory_order_acquire);
         next_call_ns_ = period > 0 ? next_period_grid_point(expected, period, now) : now;
 
         committed.expected_call_time = TimePoint{expected, clock_->type()};
@@ -253,18 +293,20 @@ std::optional<std::chrono::steady_clock::time_point> TimerState::steady_deadline
     if (closing.load(std::memory_order_acquire) || context_->is_shutdown()) return std::nullopt;
     std::lock_guard lock(state_mutex_);
     if (canceled_) return std::nullopt;
+    const auto snapshot = clock_->snapshot();
+    reconcile_clock_locked(snapshot);
     // A ROS clock under override can pause or jump; only a clock update may
     // advance such a timer's readiness.
-    if (clock_->ros_override_active()) return std::nullopt;
+    if (snapshot.ros_override) return std::nullopt;
 
     const auto steady_now = std::chrono::steady_clock::now();
-    const auto now_ns = clock_->current_nanoseconds();
+    const auto now_ns = snapshot.now;
+    if (period_ns_.load(std::memory_order_acquire) == 0) return steady_now;
     if (now_ns >= next_call_ns_) return steady_now;
     const auto remaining = std::chrono::nanoseconds(saturating_sub(next_call_ns_, now_ns));
     // Clamping is safe: an early wake only re-evaluates logical readiness.
-    constexpr auto kMaxNativeWait =
-        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-            std::chrono::hours(24 * 365 * 10));
+    constexpr auto kMaxNativeWait = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::hours(24 * 365 * 10));
     return steady_now + std::min(remaining, kMaxNativeWait);
 }
 
@@ -273,9 +315,8 @@ std::optional<std::chrono::steady_clock::time_point> TimerState::steady_deadline
 Timer::Impl::Impl(
     std::shared_ptr<impl::Context> context, std::shared_ptr<impl::ClockState> clock,
     std::chrono::nanoseconds period, bool autostart) {
-    state_ = std::make_shared<impl::TimerState>(
-        std::move(context), std::move(clock), period, autostart);
-    state_->initialize_clock_wake_target();
+    state_ =
+        std::make_shared<impl::TimerState>(std::move(context), std::move(clock), period, autostart);
 }
 
 Timer::Timer(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
