@@ -1,0 +1,48 @@
+{
+  "format": 1,
+  "status": "development candidate; G-NATIVE remains open",
+  "capability_witness": "0x44434c0000000007",
+  "asio": {
+    "version": "1.18.1",
+    "archive_sha256": "39c721b987b7a0d2fe2aee64310bd128cd8cc10f43481604d18cb2d8b342fd40",
+    "root": "asio-asio-1-18-1"
+  },
+  "profiles": {
+    "2.6.12": {
+      "archive_sha256": "53476bcee331f28fe83e8387122fb7f84ab39209c459bd2cc227c71e4bd21c9b",
+      "root": "Fast-DDS-2.6.12",
+      "fastcdr": "1.0.29",
+      "patch": "dcl-profile-2.6.12.patch",
+      "patch_sha256": "70540289a919855b0d063804e673ca073e1ed6a75c6ddb8ac9249b7f1451cdd2",
+      "features": [
+        "DDS custom payload pools",
+        "InfoTS absence preservation",
+        "payload pool capacity isolation",
+        "relocatable native tools installation"
+      ],
+      "abi_configuration": {
+        "SECURITY": "ON",
+        "SQLITE3_SUPPORT": "ON",
+        "FASTDDS_STATISTICS": "OFF"
+      }
+    },
+    "2.14.7": {
+      "archive_sha256": "2bf599eb65ad5daf5b322af28e766d08e2ef436f4a242ffd7e2a34145d43c0de",
+      "root": "Fast-DDS-2.14.7",
+      "fastcdr": "2.2.7",
+      "patch": "dcl-profile-2.14.7.patch",
+      "patch_sha256": "301a3bdd85542e63ee2ed1a14900dd7c4712528c040afac880f283fff37ef865",
+      "features": [
+        "DDS custom payload pools",
+        "InfoTS absence preservation",
+        "payload pool capacity isolation",
+        "relocatable native tools installation"
+      ],
+      "abi_configuration": {
+        "SECURITY": "ON",
+        "SQLITE3_SUPPORT": "ON",
+        "FASTDDS_STATISTICS": "ON"
+      }
+    }
+  }
+}

@@ -63,7 +63,9 @@ public:
 
 dmw::MessageType message_type() {
     eprosima::fastdds::dds::TypeSupport support(new QuotaType());
-    auto type = dmw::fastdds::MessageTypeAdapter::create(std::move(support), typeid(QuotaType));
+    auto type = dmw::fastdds::MessageTypeAdapter::create(
+        std::move(support), typeid(QuotaType),
+        &dmw::fastdds::detail::transactional_receive_commit<int>);
     assert(type);
     return std::move(type.value());
 }

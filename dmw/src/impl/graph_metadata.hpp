@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -16,6 +17,7 @@
 #include <fastdds/rtps/common/Guid.h>
 
 #include "dmw/result.hpp"
+#include "dmw/message_type.hpp"
 #include "impl/topic.hpp"
 #include "impl/logical_wait_observer.hpp"
 
@@ -131,6 +133,7 @@ private:
     EntityReservation entities_;
     std::shared_ptr<DiscoveryGraph> graph_;
     Topic topic_;
+    std::optional<MessageType> type_;
     eprosima::fastdds::dds::DataWriter* writer_{nullptr};
     eprosima::fastdds::dds::DataReader* reader_{nullptr};
     std::unique_ptr<GraphMetadataListener> listener_;

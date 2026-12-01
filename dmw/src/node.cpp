@@ -36,9 +36,7 @@ Result<void> Node::undeclare_parameter(std::string_view name) {
     return impl_->undeclare_parameter(name);
 }
 
-Result<bool> Node::has_parameter(std::string_view name) const {
-    return impl_->has_parameter(name);
-}
+Result<bool> Node::has_parameter(std::string_view name) const { return impl_->has_parameter(name); }
 
 Result<Parameter> Node::get_parameter(std::string_view name) const {
     return impl_->get_parameter(name);
@@ -71,15 +69,13 @@ Result<ParameterChangeSet> Node::take_parameter_changes() {
 }
 
 Result<std::unique_ptr<Publisher>> Node::create_publisher(
-    const MessageType& type, std::string_view name, const Qos& qos,
-    const PublisherOptions& options) {
-    return impl_->create_publisher(type, name, qos, options);
+    const MessageType& type, std::string_view name, const Qos& qos) {
+    return impl_->create_publisher(type, name, qos);
 }
 
 Result<std::unique_ptr<Subscriber>> Node::create_subscriber(
-    const MessageType& type, std::string_view name, const Qos& qos,
-    const SubscriberOptions& options) {
-    return impl_->create_subscriber(type, name, qos, options);
+    const MessageType& type, std::string_view name, const Qos& qos) {
+    return impl_->create_subscriber(type, name, qos);
 }
 
 Result<std::unique_ptr<Client>> Node::create_client(

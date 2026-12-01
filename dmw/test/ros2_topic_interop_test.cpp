@@ -52,8 +52,7 @@ public:
     bool serialize(void* data, eprosima::fastrtps::rtps::SerializedPayload_t* payload) override {
         eprosima::fastcdr::FastBuffer buffer(
             reinterpret_cast<char*>(payload->data), payload->max_size);
-        eprosima::fastcdr::Cdr cdr(
-            buffer, eprosima::fastcdr::Cdr::DEFAULT_ENDIAN, kRosCdrVersion);
+        eprosima::fastcdr::Cdr cdr(buffer, eprosima::fastcdr::Cdr::DEFAULT_ENDIAN, kRosCdrVersion);
         cdr.serialize_encapsulation();
         if (!callbacks()->cdr_serialize(data, cdr)) {
             return false;
@@ -69,8 +68,7 @@ public:
     bool deserialize(eprosima::fastrtps::rtps::SerializedPayload_t* payload, void* data) override {
         eprosima::fastcdr::FastBuffer buffer(
             reinterpret_cast<char*>(payload->data), static_cast<std::size_t>(payload->length));
-        eprosima::fastcdr::Cdr cdr(
-            buffer, eprosima::fastcdr::Cdr::DEFAULT_ENDIAN, kRosCdrVersion);
+        eprosima::fastcdr::Cdr cdr(buffer, eprosima::fastcdr::Cdr::DEFAULT_ENDIAN, kRosCdrVersion);
         cdr.read_encapsulation();
         return callbacks()->cdr_deserialize(cdr, data);
     }
@@ -128,8 +126,9 @@ int main() {
         (void)ros_subscriber;
 
         eprosima::fastdds::dds::TypeSupport type_support(new RosStringTypeSupport());
-        auto message_type =
-            dmw::fastdds::MessageTypeAdapter::create(type_support, typeid(std_msgs::msg::String));
+        auto message_type = dmw::fastdds::MessageTypeAdapter::create(
+            type_support, typeid(std_msgs::msg::String),
+            &dmw::fastdds::detail::transactional_receive_commit<std_msgs::msg::String>);
         assert(message_type);
         assert(message_type.value().type_name() == kWireTypeName);
 

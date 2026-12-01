@@ -11,6 +11,7 @@ include(CTest)
 option(DMW_ENABLE_DDS_INTEGRATION_TESTS "Run tests that require Fast DDS transports" OFF)
 option(DMW_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(DMW_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
+option(DMW_USE_CONTROLLED_NATIVE_PROFILE "Use the DCL controlled native payload profile" OFF)
 
 if(DMW_ENABLE_SANITIZERS AND DMW_ENABLE_TSAN)
     message(FATAL_ERROR "DMW_ENABLE_SANITIZERS and DMW_ENABLE_TSAN are mutually exclusive")
@@ -39,6 +40,21 @@ if(DMW_ENABLE_TSAN)
 endif()
 
 find_package(fastrtps 2.6.10 CONFIG REQUIRED)
+if(DMW_USE_CONTROLLED_NATIVE_PROFILE)
+    include(CheckCXXSourceCompiles)
+    include(CMakePushCheckState)
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_LIBRARIES fastrtps)
+    unset(DMW_HAS_CONTROLLED_NATIVE_PROFILE CACHE)
+    check_cxx_source_compiles("#include <cstdint>
+        extern \"C\" std::uint64_t dcl_fastdds_profile_v1() noexcept;
+        int main() { return dcl_fastdds_profile_v1() == 0; }"
+        DMW_HAS_CONTROLLED_NATIVE_PROFILE)
+    cmake_pop_check_state()
+    if(NOT DMW_HAS_CONTROLLED_NATIVE_PROFILE)
+        message(FATAL_ERROR "The selected Fast DDS library lacks the DCL controlled profile witness")
+    endif()
+endif()
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(DMW_TINYXML2 REQUIRED IMPORTED_TARGET tinyxml2)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
@@ -70,6 +86,7 @@ message(STATUS "DMW graph metadata rmw Gid size: ${DMW_RMW_GID_SIZE}")
 add_library(dmw SHARED
     src/context.cpp
     src/qos.cpp
+    src/type_identity.cpp
     src/arguments.cpp
     src/clock.cpp
     src/impl/action_impl.cpp
@@ -78,12 +95,18 @@ add_library(dmw SHARED
     src/impl/deployment.cpp
     src/impl/native_deployment.cpp
     src/impl/participant_profile.cpp
+    src/impl/native_type_identity.cpp
+    src/impl/type_identity_relations.cpp
+    src/impl/native_sample.cpp
+    src/impl/bounded_payload_pool.cpp
+    src/impl/native_profile.cpp
     src/client.cpp
     src/impl/client_impl.cpp
     src/event.cpp
     src/graph.cpp
     src/impl/graph_candidates.cpp
     src/impl/graph_metadata.cpp
+    src/impl/graph_metadata_codec.cpp
     src/impl/event_impl.cpp
     src/impl/event_parent_state.cpp
     src/guard_condition.cpp
@@ -126,6 +149,8 @@ target_include_directories(dmw
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_link_libraries(dmw PUBLIC fastrtps)
+target_compile_definitions(dmw PRIVATE
+    DMW_USE_CONTROLLED_NATIVE_PROFILE=$<BOOL:${DMW_USE_CONTROLLED_NATIVE_PROFILE}>)
 target_link_libraries(dmw PRIVATE PkgConfig::DMW_TINYXML2 OpenSSL::Crypto)
 if(DMW_ENABLE_SANITIZERS)
     # Static DMW archives contain instrumented objects. Export the runtime
@@ -231,6 +256,39 @@ if(BUILD_TESTING)
     set_tests_properties(dmw.value PROPERTIES LABELS "unit")
 
     add_executable(dmw_message_type_test test/message_type_test.cpp)
+    add_executable(dmw_type_identity_test test/type_identity_test.cpp)
+    target_include_directories(dmw_type_identity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(dmw_type_identity_test PRIVATE dmw::fastdds_binding fastcdr)
+    add_test(NAME dmw.type_identity COMMAND dmw_type_identity_test)
+    set_tests_properties(dmw.type_identity PROPERTIES LABELS "unit")
+    add_executable(dmw_native_sample_test test/native_sample_test.cpp)
+    target_include_directories(dmw_native_sample_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(dmw_native_sample_test PRIVATE dmw::fastdds_binding)
+    add_test(NAME dmw.native_sample COMMAND dmw_native_sample_test)
+    set_tests_properties(dmw.native_sample PROPERTIES LABELS "unit;integration" TIMEOUT 30)
+    add_executable(dmw_bounded_payload_pool_test test/bounded_payload_pool_test.cpp)
+    target_include_directories(dmw_bounded_payload_pool_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(dmw_bounded_payload_pool_test PRIVATE dmw::dmw)
+    add_test(NAME dmw.bounded_payload_pool COMMAND dmw_bounded_payload_pool_test)
+    set_tests_properties(dmw.bounded_payload_pool PROPERTIES LABELS "unit" TIMEOUT 30)
+    add_executable(dmw_graph_metadata_codec_test test/graph_metadata_codec_test.cpp)
+    target_include_directories(dmw_graph_metadata_codec_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(dmw_graph_metadata_codec_test PRIVATE DMW_RMW_GID_SIZE=${DMW_RMW_GID_SIZE})
+    target_link_libraries(dmw_graph_metadata_codec_test PRIVATE dmw::dmw fastcdr)
+    add_test(NAME dmw.graph_metadata_codec COMMAND dmw_graph_metadata_codec_test)
+    set_tests_properties(dmw.graph_metadata_codec PROPERTIES LABELS "unit" TIMEOUT 30)
+    if(DMW_USE_CONTROLLED_NATIVE_PROFILE)
+        add_executable(dmw_native_profile_test test/native_profile_test.cpp)
+        target_include_directories(dmw_native_profile_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(dmw_native_profile_test PRIVATE dmw::fastdds_binding)
+        add_library(dmw_test_wrong_profile SHARED test/wrong_native_profile.cpp)
+        add_test(NAME dmw.native_profile COMMAND dmw_native_profile_test)
+        add_test(NAME dmw.native_profile_mismatch
+            COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:dmw_test_wrong_profile>"
+                $<TARGET_FILE:dmw_native_profile_test> mismatch)
+        set_tests_properties(dmw.native_profile dmw.native_profile_mismatch
+            PROPERTIES LABELS "unit;integration" TIMEOUT 30)
+    endif()
     target_link_libraries(dmw_message_type_test PRIVATE dmw::fastdds_binding)
     add_test(NAME dmw.message_type COMMAND dmw_message_type_test)
     set_tests_properties(dmw.message_type PROPERTIES LABELS "unit")
@@ -275,6 +333,8 @@ if(BUILD_TESTING)
     add_library(dmw_test_native_fault SHARED test/native_fault.cpp)
     target_link_libraries(dmw_test_native_fault PRIVATE dmw::fastdds_binding ${CMAKE_DL_LIBS})
     target_compile_options(dmw_test_native_fault PRIVATE -fPIC)
+    target_compile_definitions(dmw_test_native_fault PRIVATE
+        DMW_USE_CONTROLLED_NATIVE_PROFILE=$<BOOL:${DMW_USE_CONTROLLED_NATIVE_PROFILE}>)
     add_executable(dmw_endpoint_creation_fault_test test/entity_quota_test.cpp)
     target_compile_definitions(dmw_endpoint_creation_fault_test PRIVATE DMW_TEST_NATIVE_CREATION_FAULT)
     target_include_directories(dmw_endpoint_creation_fault_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

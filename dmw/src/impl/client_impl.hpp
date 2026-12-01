@@ -27,9 +27,9 @@ public:
     using ServiceWaitState = impl::AvailabilityWaitState;
 
     Impl(
-        std::shared_ptr<impl::Context> context, std::string service_name, MessageType response_type,
-        std::shared_ptr<impl::RequestState> request_state, impl::Topic request_topic,
-        eprosima::fastdds::dds::DataWriter* request_writer,
+        std::shared_ptr<impl::Context> context, std::string service_name, MessageType request_type,
+        MessageType response_type, std::shared_ptr<impl::RequestState> request_state,
+        impl::Topic request_topic, eprosima::fastdds::dds::DataWriter* request_writer,
         std::unique_ptr<impl::RequestWriterListener> request_listener, impl::Topic response_topic,
         eprosima::fastdds::dds::DataReader* response_reader,
         std::unique_ptr<impl::ResponseReaderListener> response_listener,
@@ -37,6 +37,7 @@ public:
         impl::LocalEndpointRegistration response_metadata)
     : context_(context),
       service_name_(std::move(service_name)),
+      request_type_(std::move(request_type)),
       response_type_(std::move(response_type)),
       request_state_(std::move(request_state)),
       request_topic_(std::move(request_topic)),
@@ -99,6 +100,7 @@ private:
     std::shared_ptr<impl::EntityReservation> node_entities_;
     impl::EntityReservation entities_;
     std::string service_name_;
+    MessageType request_type_;
     MessageType response_type_;
     std::shared_ptr<impl::RequestState> request_state_;
     impl::Topic request_topic_;

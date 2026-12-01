@@ -279,7 +279,8 @@ template <typename Message>
 dmw::MessageType ros_message_type(const char* type_name) {
     eprosima::fastdds::dds::TypeSupport support(new RosActionTypeSupport<Message>(type_name));
     auto type = dmw::fastdds::MessageTypeAdapter::create(
-        std::move(support), std::type_index(typeid(RosActionTypeSupport<Message>)));
+        std::move(support), std::type_index(typeid(RosActionTypeSupport<Message>)),
+        &dmw::fastdds::detail::transactional_receive_commit<Message>);
     assert(type);
     return type.value();
 }

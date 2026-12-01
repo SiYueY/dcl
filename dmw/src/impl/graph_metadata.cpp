@@ -1,4 +1,7 @@
 #include "impl/graph_metadata.hpp"
+#include "impl/native_profile.hpp"
+#include "impl/native_payload_operation.hpp"
+#include "impl/graph_metadata_codec.hpp"
 
 #include "impl/retained_listener.hpp"
 #include "impl/native_endpoint_cleanup.hpp"
@@ -13,9 +16,6 @@
 #include <mutex>
 #include <utility>
 
-#include <fastcdr/Cdr.h>
-#include <fastcdr/FastBuffer.h>
-#include <fastcdr/config.h>
 #include <fastdds/dds/core/policy/QosPolicies.hpp>
 #include <fastdds/dds/publisher/DataWriter.hpp>
 #include <fastdds/dds/publisher/DataWriterListener.hpp>
@@ -38,107 +38,46 @@ namespace {
 /// Set while one thread folds a remote snapshot into the DiscoveryGraph.
 thread_local bool g_remote_update_in_progress = false;
 
+class RemoteUpdateScope {
+public:
+    RemoteUpdateScope() noexcept : previous_(std::exchange(g_remote_update_in_progress, true)) {}
+    ~RemoteUpdateScope() noexcept { g_remote_update_in_progress = previous_; }
+
+private:
+    const bool previous_;
+};
+
 }  // namespace
 
 bool graph_metadata_remote_update_in_progress() noexcept { return g_remote_update_in_progress; }
 
 namespace {
 
-using Cdr = eprosima::fastcdr::Cdr;
-
 constexpr std::uint32_t kMetadataPayloadSize = 65536U;
 constexpr std::uint32_t kGraphMetadataWriterDepth = 1U;
-
-#if FASTCDR_VERSION_MAJOR >= 2
-constexpr auto kCdrVersion = eprosima::fastcdr::DDS_CDR;
-#else
-constexpr auto kCdrVersion = eprosima::fastcdr::Cdr::DDS_CDR;
-#endif
-
-void write_string(Cdr& cdr, const std::string& value) { cdr << value; }
-
-void read_string(Cdr& cdr, std::string& value) { cdr >> value; }
-
-void write_gid(Cdr& cdr, const RmwGid& gid) {
-    for (const auto byte : gid.data) cdr << byte;
-}
-
-void read_gid(Cdr& cdr, RmwGid& gid) {
-    for (auto& byte : gid.data) cdr >> byte;
-}
-
-void write_gid_sequence(Cdr& cdr, const std::vector<RmwGid>& gids) {
-    cdr << static_cast<std::uint32_t>(gids.size());
-    for (const auto& gid : gids) write_gid(cdr, gid);
-}
-
-void read_gid_sequence(Cdr& cdr, std::vector<RmwGid>& gids) {
-    std::uint32_t size = 0;
-    cdr >> size;
-    gids.clear();
-    gids.resize(size);
-    for (auto& gid : gids) read_gid(cdr, gid);
-}
-
-void write_participant_entities(Cdr& cdr, const RmwParticipantEntitiesInfo& value) {
-    write_gid(cdr, value.gid);
-    cdr << static_cast<std::uint32_t>(value.node_entities_info_seq.size());
-    for (const auto& node : value.node_entities_info_seq) {
-        write_string(cdr, node.node_namespace);
-        write_string(cdr, node.node_name);
-        write_gid_sequence(cdr, node.reader_gids);
-        write_gid_sequence(cdr, node.writer_gids);
-    }
-}
-
-void read_participant_entities(Cdr& cdr, RmwParticipantEntitiesInfo& value) {
-    read_gid(cdr, value.gid);
-    std::uint32_t size = 0;
-    cdr >> size;
-    value.node_entities_info_seq.clear();
-    value.node_entities_info_seq.resize(size);
-    for (auto& node : value.node_entities_info_seq) {
-        read_string(cdr, node.node_namespace);
-        read_string(cdr, node.node_name);
-        read_gid_sequence(cdr, node.reader_gids);
-        read_gid_sequence(cdr, node.writer_gids);
-    }
-}
 
 /// Wire-compatible `rmw_dds_common::msg::ParticipantEntitiesInfo` binding.
 class ParticipantEntitiesInfoType final : public eprosima::fastdds::dds::TopicDataType {
 public:
-    ParticipantEntitiesInfoType() {
+    explicit ParticipantEntitiesInfoType(std::size_t limit) : limit_(limit) {
         m_typeSize = kMetadataPayloadSize;
         m_isGetKeyDefined = false;
         setName(kGraphMetadataTypeName);
     }
 
     bool serialize(void* data, eprosima::fastrtps::rtps::SerializedPayload_t* payload) override {
-        eprosima::fastcdr::FastBuffer buffer(
-            reinterpret_cast<char*>(payload->data), payload->max_size);
-        Cdr cdr(buffer, Cdr::DEFAULT_ENDIAN, kCdrVersion);
-        cdr.serialize_encapsulation();
-        write_participant_entities(cdr, *static_cast<RmwParticipantEntitiesInfo*>(data));
-#if FASTCDR_VERSION_MAJOR >= 2
-        payload->length = static_cast<std::uint32_t>(cdr.get_serialized_data_length());
-#else
-        payload->length = static_cast<std::uint32_t>(cdr.getSerializedDataLength());
-#endif
-        return true;
+        return encode_graph_metadata(
+            *static_cast<RmwParticipantEntitiesInfo*>(data), *payload, limit_);
     }
 
     bool deserialize(eprosima::fastrtps::rtps::SerializedPayload_t* payload, void* data) override {
-        eprosima::fastcdr::FastBuffer buffer(
-            reinterpret_cast<char*>(payload->data), static_cast<std::size_t>(payload->length));
-        Cdr cdr(buffer, Cdr::DEFAULT_ENDIAN, kCdrVersion);
-        cdr.read_encapsulation();
-        read_participant_entities(cdr, *static_cast<RmwParticipantEntitiesInfo*>(data));
-        return true;
+        return decode_graph_metadata(
+            *payload, *static_cast<RmwParticipantEntitiesInfo*>(data), limit_);
     }
 
-    std::function<std::uint32_t()> getSerializedSizeProvider(void*) override {
-        return [] { return kMetadataPayloadSize; };
+    std::function<std::uint32_t()> getSerializedSizeProvider(void* data) override {
+        return
+            [data] { return graph_metadata_size(*static_cast<RmwParticipantEntitiesInfo*>(data)); };
     }
 
     void* createData() override { return new RmwParticipantEntitiesInfo(); }
@@ -146,6 +85,9 @@ public:
     void deleteData(void* data) override { delete static_cast<RmwParticipantEntitiesInfo*>(data); }
 
     bool getKey(void*, eprosima::fastrtps::rtps::InstanceHandle_t*, bool) override { return false; }
+
+private:
+    const std::size_t limit_;
 };
 
 }  // namespace
@@ -197,9 +139,9 @@ public:
     }
 
     /// Drain the reader into the graph.  Serialized by the transport mutex.
-    void ingest(eprosima::fastdds::dds::DataReader* reader) {
+    bool ingest(eprosima::fastdds::dds::DataReader* reader, const MessageType& type) {
         const auto graph = graph_.lock();
-        if (!graph) return;
+        if (!graph) return true;
         // One pass consumes at most the samples that are already unread, so a
         // sample that is reported but not consumed (for example a not-valid
         // instance sample on newer Fast DDS) can never spin this loop forever.
@@ -208,10 +150,13 @@ public:
         while (remaining-- != 0U) {
             RmwParticipantEntitiesInfo sample;
             eprosima::fastdds::dds::SampleInfo info;
-            const auto taken = reader->take_next_sample(&sample, &info);
-            if (taken == eprosima::fastrtps::types::ReturnCode_t::RETCODE_NO_DATA) return;
-            if (taken != eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK) return;
+            NativeSample tagged(type, NativeSample::Kind::TypedOutput, &sample);
+            const auto taken = reader->take_next_sample(&tagged, &info);
+            tagged.rethrow_allocation();
+            if (taken == eprosima::fastrtps::types::ReturnCode_t::RETCODE_NO_DATA) return true;
+            if (taken != eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK) return false;
             if (!info.valid_data) continue;
+            if (!tagged.valid) return false;
             // Ignore our own publication: DMW never feeds its own snapshot back
             // into the graph as a remote update.
             const auto guid = rmw_gid_to_guid(sample.gid);
@@ -236,10 +181,10 @@ public:
                 }
                 nodes.push_back(std::move(record));
             }
-            g_remote_update_in_progress = true;
+            const RemoteUpdateScope remote_update;
             graph->apply_remote_nodes(prefix, std::move(nodes));
-            g_remote_update_in_progress = false;
         }
+        return true;
     }
 
 private:
@@ -321,7 +266,10 @@ Result<std::shared_ptr<GraphMetadataTransport>> GraphMetadataTransport::create(
             std::move(entities.error()));
     }
 
-    eprosima::fastdds::dds::TypeSupport support(new ParticipantEntitiesInfoType());
+    const auto metadata_limit = std::min(
+        context.effective_deployment().native_limits.max_metadata_bytes,
+        context.effective_deployment().native_limits.max_serialized_bytes);
+    eprosima::fastdds::dds::TypeSupport support(new ParticipantEntitiesInfoType(metadata_limit));
     auto metadata_type = dmw::fastdds::MessageTypeAdapter::create(
         std::move(support), std::type_index(typeid(ParticipantEntitiesInfoType)));
     if (!metadata_type) {
@@ -354,6 +302,7 @@ Result<std::shared_ptr<GraphMetadataTransport>> GraphMetadataTransport::create(
         }
     } creation_guard{transport.get()};
     transport->graph_ = graph;
+    transport->type_ = metadata_type.value();
 
     auto topic = context.acquire_topic(metadata_type.value(), kGraphMetadataTopicName, writer_qos);
     if (!topic) {
@@ -382,9 +331,13 @@ Result<std::shared_ptr<GraphMetadataTransport>> GraphMetadataTransport::create(
     }
     transport->local_participant_guid_ = participant_guid;
 
+    auto writer_pool =
+        prepare_payload_pool(context, device_writer_qos.value().resource_limits(), metadata_limit);
+    auto reader_pool =
+        prepare_payload_pool(context, device_reader_qos.value().resource_limits(), metadata_limit);
     auto* writer = create_native_endpoint(context, [&] {
-        return context.publisher()->create_datawriter(
-            transport->topic_.get(), device_writer_qos.value());
+        return create_native_writer(
+            context, transport->topic_.get(), device_writer_qos.value(), writer_pool);
     });
     if (writer == nullptr) {
         return Result<std::shared_ptr<GraphMetadataTransport>>::failure(
@@ -392,8 +345,8 @@ Result<std::shared_ptr<GraphMetadataTransport>> GraphMetadataTransport::create(
     }
     transport->writer_ = writer;
     auto* reader = create_native_endpoint(context, [&] {
-        return context.subscriber()->create_datareader(
-            transport->topic_.get(), device_reader_qos.value());
+        return create_native_reader(
+            context, transport->topic_.get(), device_reader_qos.value(), reader_pool);
     });
     if (reader == nullptr) {
         return Result<std::shared_ptr<GraphMetadataTransport>>::failure(
@@ -445,7 +398,16 @@ void GraphMetadataTransport::publish_local_snapshot() noexcept {
     try {
         const auto view = graph_->view();
         auto snapshot = build_local_snapshot(view, local_participant_guid_);
-        if (writer_->write(&snapshot) != eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK) {
+        const auto size = graph_metadata_size(snapshot);
+        const auto& limits = context_->effective_deployment().native_limits;
+        if (size > limits.max_metadata_bytes || size > limits.max_serialized_bytes) {
+            degraded_.store(true, std::memory_order_release);
+            return;
+        }
+        NativeSample sample(*type_, NativeSample::Kind::TypedInput, &snapshot, size);
+        NativePayloadOperation payload_operation;
+        if (writer_->write(&sample, eprosima::fastdds::dds::HANDLE_NIL) !=
+            eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK) {
             degraded_.store(true, std::memory_order_release);
         }
     } catch (...) {
@@ -468,7 +430,7 @@ void GraphMetadataTransport::ingest_pending() noexcept {
         // has fully released its internal state.  Never take from the reader
         // concurrently with one of our own metadata callbacks.
         listener_->wait_until_idle();
-        listener_->ingest(reader_);
+        if (!listener_->ingest(reader_, *type_)) degraded_.store(true, std::memory_order_release);
     } catch (const std::exception& error) {
         std::cerr << "DIAG graph metadata ingest exception: " << error.what() << std::endl;
         degraded_.store(true, std::memory_order_release);

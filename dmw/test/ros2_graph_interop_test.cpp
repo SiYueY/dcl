@@ -39,20 +39,18 @@ public:
     }
 
     bool deserialize(eprosima::fastrtps::rtps::SerializedPayload_t*, void*) override {
-        return true;
+        return false;
     }
 
     std::function<std::uint32_t()> getSerializedSizeProvider(void*) override {
         return [] { return 0U; };
     }
 
-    void* createData() override { return nullptr; }
+    void* createData() override { return new int(0); }
 
-    void deleteData(void*) override {}
+    void deleteData(void* sample) override { delete static_cast<int*>(sample); }
 
-    bool getKey(void*, eprosima::fastrtps::rtps::InstanceHandle_t*, bool) override {
-        return false;
-    }
+    bool getKey(void*, eprosima::fastrtps::rtps::InstanceHandle_t*, bool) override { return false; }
 };
 
 std::uint32_t ros_domain_id() {
@@ -67,7 +65,8 @@ std::uint32_t ros_domain_id() {
 dmw::MessageType named_type(const char* name) {
     eprosima::fastdds::dds::TypeSupport support(new NamedTypeSupport(name));
     auto type = dmw::fastdds::MessageTypeAdapter::create(
-        std::move(support), std::type_index(typeid(NamedTypeSupport)));
+        std::move(support), std::type_index(typeid(NamedTypeSupport)),
+        &dmw::fastdds::detail::transactional_receive_commit<int>);
     assert(type);
     return type.value();
 }
@@ -100,8 +99,7 @@ int main() {
     auto node = context.value()->create_node(node_options);
     assert(node);
     auto publisher = node.value()->create_publisher(
-        named_type("std_msgs::msg::dds_::String_"), "/dmw_graph_topic",
-        dmw::Qos::ros2_default());
+        named_type("std_msgs::msg::dds_::String_"), "/dmw_graph_topic", dmw::Qos::ros2_default());
     assert(publisher);
 
     // Metadata arrival must wake GraphEvent/WaitSet and readiness must drain

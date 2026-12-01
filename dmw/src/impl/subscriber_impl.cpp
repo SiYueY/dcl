@@ -1,4 +1,5 @@
 #include "impl/subscriber_impl.hpp"
+#include "impl/message_type_access.hpp"
 
 #include <cstdint>
 #include <limits>
@@ -9,6 +10,8 @@
 #include "dmw/error.hpp"
 #include "impl/event_impl.hpp"
 #include "impl/identity.hpp"
+#include "impl/message_info.hpp"
+#include "impl/native_profile.hpp"
 #include "impl/process_lifetime.hpp"
 #include "impl/native_endpoint_cleanup.hpp"
 #include "impl/qos.hpp"
@@ -18,19 +21,6 @@
 namespace dmw {
 
 #define impl_ this
-
-namespace {
-
-std::int64_t to_nanoseconds(const eprosima::fastrtps::rtps::Time_t& time) noexcept {
-    constexpr std::int64_t kNanosecondsPerSecond = 1000000000LL;
-    if (time.seconds() < 0 ||
-        time.seconds() > std::numeric_limits<std::int64_t>::max() / kNanosecondsPerSecond) {
-        return 0;
-    }
-    return static_cast<std::int64_t>(time.seconds()) * kNanosecondsPerSecond + time.nanosec();
-}
-
-}  // namespace
 
 Subscriber::Impl::~Impl() noexcept {
     cleanup_ = context_->acquire_cleanup();
@@ -57,28 +47,34 @@ Result<bool> Subscriber::Impl::read(void* message, MessageInfo& info) {
             receive_scratch_ = std::make_unique<impl::TemporarySample>(std::move(sample.value()));
         }
         eprosima::fastdds::dds::SampleInfo sample_info;
-        const auto result = reader_->take_next_sample(receive_scratch_->data(), &sample_info);
+        impl::NativeSample sample(
+            type_, impl::NativeSample::Kind::TypedOutput, receive_scratch_->data());
+        const auto result = reader_->take_next_sample(&sample, &sample_info);
+        sample.rethrow_allocation();
+        if (sample.failure == impl::NativeSample::Failure::Resource)
+            return Result<bool>::failure(
+                Error(ErrorCode::ResourceExhausted, "Received sample exceeds the payload limit"));
         if (result == eprosima::fastrtps::types::ReturnCode_t::RETCODE_NO_DATA)
             return Result<bool>::success(false);
         if (result != eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK)
             return Result<bool>::failure(impl::to_error(result, "Fast DDS take failed"));
         if (!sample_info.valid_data) continue;
+        if (!sample.valid)
+            return Result<bool>::failure(
+                Error(ErrorCode::ProtocolFault, "Native reader returned an undecoded sample"));
 
         auto committed = receive_scratch_->commit_to(message);
         if (!committed) return Result<bool>::failure(std::move(committed.error()));
 
-        MessageInfo updated;
-        updated.writer_timestamp = to_nanoseconds(sample_info.source_timestamp);
-        updated.reader_timestamp = to_nanoseconds(sample_info.reception_timestamp);
-        if (sample_info.sample_identity.writer_guid() != eprosima::fastrtps::rtps::c_Guid_Unknown) {
-            updated.writer_gid = impl::to_gid(sample_info.sample_identity.writer_guid());
-        } else if (sample_info.publication_handle.isDefined()) {
-            updated.writer_gid = impl::to_gid(
-                eprosima::fastrtps::rtps::iHandle2GUID(sample_info.publication_handle));
-        }
-        updated.to_writer_sequence =
-            impl::to_writer_sequence(sample_info.sample_identity.sequence_number());
-        info = updated;
+        // The controlled native profile preserves absent InfoTS. Stock 2.x
+        // reports zero for both absence and an explicit zero timestamp; keep
+        // that ambiguous stock value conservatively unavailable.
+        const bool source_available = impl::native_profile_enabled() ||
+                                      sample_info.source_timestamp.seconds() != 0 ||
+                                      sample_info.source_timestamp.fraction() != 0;
+        info = impl::to_message_info(
+            sample_info, dmw::impl::MessageTypeAccess::codec(type_)->m_isGetKeyDefined,
+            source_available);
         return Result<bool>::success(true);
     }
     return Result<bool>::success(false);

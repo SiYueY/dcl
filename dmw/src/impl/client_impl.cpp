@@ -1,4 +1,6 @@
 #include "impl/client_impl.hpp"
+#include "impl/native_profile.hpp"
+#include "impl/native_payload_operation.hpp"
 
 #include <memory>
 #include <new>
@@ -51,7 +53,18 @@ Result<RequestId> Client::Impl::write_request(const void* request) {
     // related identity.  It lets the Server correlate a response with the
     // exact reader instead of merely with the Client's request writer.
     params.related_sample_identity().writer_guid() = response_reader_->guid();
-    if (!request_writer_->write(const_cast<void*>(request), params))
+    auto admitted = impl::preflight_payload(*context_, request_type_, request);
+    if (!admitted) return Result<RequestId>::failure(std::move(admitted.error()));
+    impl::NativeSample sample(
+        request_type_, impl::NativeSample::Kind::TypedInput, request, admitted.value());
+    impl::NativePayloadOperation payload_operation;
+    const auto written = request_writer_->write(&sample, params);
+    sample.rethrow_allocation();
+    payload_operation.rethrow_allocation();
+    if (payload_operation.failure() == impl::NativePayloadOperation::Failure::Quota)
+        return Result<RequestId>::failure(
+            Error(ErrorCode::ResourceExhausted, "Native payload budget exhausted"));
+    if (!written)
         return Result<RequestId>::failure(
             Error(ErrorCode::DDSError, "Fast DDS request write failed"));
     auto request_id = impl::to_request_id(params.sample_identity());
@@ -79,12 +92,21 @@ Result<bool> Client::Impl::read_response(void* response, RequestId& request_id) 
             response_scratch_ = std::make_unique<impl::TemporarySample>(std::move(sample.value()));
         }
         eprosima::fastdds::dds::SampleInfo info;
-        const auto result = response_reader_->take_next_sample(response_scratch_->data(), &info);
+        impl::NativeSample sample(
+            response_type_, impl::NativeSample::Kind::TypedOutput, response_scratch_->data());
+        const auto result = response_reader_->take_next_sample(&sample, &info);
+        sample.rethrow_allocation();
+        if (sample.failure == impl::NativeSample::Failure::Resource)
+            return Result<bool>::failure(
+                Error(ErrorCode::ResourceExhausted, "Received sample exceeds the payload limit"));
         if (result == eprosima::fastrtps::types::ReturnCode_t::RETCODE_NO_DATA)
             return Result<bool>::success(false);
         if (result != eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK)
             return Result<bool>::failure(impl::to_error(result, "Fast DDS response take failed"));
         if (!info.valid_data) continue;
+        if (!sample.valid)
+            return Result<bool>::failure(Error(
+                ErrorCode::ProtocolFault, "Native response reader returned an undecoded sample"));
         const auto& related_guid = info.related_sample_identity.writer_guid();
         if (related_guid != request_writer_->guid() && related_guid != response_reader_->guid()) {
             continue;

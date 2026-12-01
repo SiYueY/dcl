@@ -1,4 +1,6 @@
 #include "impl/server_impl.hpp"
+#include "impl/native_profile.hpp"
+#include "impl/native_payload_operation.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -119,33 +121,46 @@ Result<bool> Server::Impl::read_request(void* request, RequestId& request_id) {
             return Result<bool>::failure(Error(
                 ErrorCode::ResourceExhausted, "Server pending request capacity is exhausted"));
         if (became_full) request_wait_state_->set_blocking_enabled(false);
+        struct Reservation {
+            Impl* owner;
+            bool active{true};
+            ~Reservation() noexcept {
+                if (active && owner->release_request_reservation())
+                    owner->request_wait_state_->set_blocking_enabled(true);
+            }
+        } reservation{this};
 
         if (!request_scratch_) {
             auto sample = impl::TemporarySample::create(request_type_);
             if (!sample) {
-                if (release_request_reservation()) request_wait_state_->set_blocking_enabled(true);
                 return Result<bool>::failure(std::move(sample.error()));
             }
             request_scratch_ = std::make_unique<impl::TemporarySample>(std::move(sample.value()));
         }
         eprosima::fastdds::dds::SampleInfo info;
-        const auto result = request_reader_->take_next_sample(request_scratch_->data(), &info);
+        impl::NativeSample sample(
+            request_type_, impl::NativeSample::Kind::TypedOutput, request_scratch_->data());
+        const auto result = request_reader_->take_next_sample(&sample, &info);
+        sample.rethrow_allocation();
+        if (sample.failure == impl::NativeSample::Failure::Resource)
+            return Result<bool>::failure(
+                Error(ErrorCode::ResourceExhausted, "Received sample exceeds the payload limit"));
         if (result == eprosima::fastrtps::types::ReturnCode_t::RETCODE_NO_DATA) {
-            if (release_request_reservation()) request_wait_state_->set_blocking_enabled(true);
             return Result<bool>::success(false);
         }
         if (result != eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK) {
-            if (release_request_reservation()) request_wait_state_->set_blocking_enabled(true);
             return Result<bool>::failure(impl::to_error(result, "Fast DDS request take failed"));
         }
         if (!info.valid_data) {
-            if (release_request_reservation()) request_wait_state_->set_blocking_enabled(true);
             continue;
         }
 
+        if (!sample.valid)
+            return Result<bool>::failure(Error(
+                ErrorCode::ProtocolFault, "Native request reader returned an undecoded sample"));
+
         auto id = impl::to_request_id(info.sample_identity);
         if (!id) {
-            if (release_request_reservation()) request_wait_state_->set_blocking_enabled(true);
             return Result<bool>::failure(
                 Error(ErrorCode::DDSError, "Fast DDS request has an unknown sequence"));
         }
@@ -168,6 +183,7 @@ Result<bool> Server::Impl::read_request(void* request, RequestId& request_id) {
                 insertion_error = std::current_exception();
             }
             --reservations_;
+            reservation.active = false;
         }
         if (insertion_error) {
             if (became_full) request_wait_state_->set_blocking_enabled(true);
@@ -353,7 +369,20 @@ Result<void> Server::Impl::write_claimed_response(
     eprosima::fastrtps::rtps::WriteParams params;
     params.related_sample_identity(sample_identity);
     try {
-        if (response_writer_->write(const_cast<void*>(response), params)) {
+        auto admitted = impl::preflight_payload(*context_, response_type_, response);
+        if (!admitted) {
+            std::lock_guard lock(pending_mutex_);
+            const auto pending = pending_.find(request_id);
+            if (pending != pending_.end()) pending->second.phase = PendingPhase::Pending;
+            return Result<void>::failure(std::move(admitted.error()));
+        }
+        impl::NativeSample sample(
+            response_type_, impl::NativeSample::Kind::TypedInput, response, admitted.value());
+        impl::NativePayloadOperation payload_operation;
+        const auto written = response_writer_->write(&sample, params);
+        sample.rethrow_allocation();
+        payload_operation.rethrow_allocation();
+        if (written) {
             if (release_pending_request(request_id))
                 request_wait_state_->set_blocking_enabled(true);
             return Result<void>::success();
@@ -361,7 +390,11 @@ Result<void> Server::Impl::write_claimed_response(
         std::lock_guard lock(pending_mutex_);
         const auto pending = pending_.find(request_id);
         if (pending != pending_.end()) pending->second.phase = PendingPhase::Pending;
-        return Result<void>::failure(Error(ErrorCode::DDSError, "Fast DDS response write failed"));
+        return Result<void>::failure(Error(
+            payload_operation.failure() == impl::NativePayloadOperation::Failure::Quota
+                ? ErrorCode::ResourceExhausted
+                : ErrorCode::DDSError,
+            "Fast DDS response write failed"));
     } catch (...) {
         std::lock_guard lock(pending_mutex_);
         const auto pending = pending_.find(request_id);

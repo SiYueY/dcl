@@ -12,17 +12,24 @@ namespace dmw {
 class MessageType::Impl {
 public:
     Impl(
-        eprosima::fastdds::dds::TypeSupport type_support, std::string wire_type_name,
-        std::type_index pubsub_type, fastdds::MessageTypeAdapter::ReceiveCommit receive_commit)
+        eprosima::fastdds::dds::TypeSupport type_support, TypeIdentity identity,
+        std::type_index pubsub_type, fastdds::MessageTypeAdapter::ReceiveCommit receive_commit,
+        std::string schema_digest)
     : type_support_(std::move(type_support)),
-      wire_type_name_(std::move(wire_type_name)),
+      identity_(std::move(identity)),
       pubsub_type_(pubsub_type),
-      receive_commit_(receive_commit) {}
+      receive_commit_(receive_commit),
+      schema_digest_(std::move(schema_digest)) {}
 
     static Result<MessageType> create(
         eprosima::fastdds::dds::TypeSupport type_support, std::type_index pubsub_type,
-        fastdds::MessageTypeAdapter::ReceiveCommit receive_commit);
-    std::string_view wire_type_name() const noexcept { return wire_type_name_; }
+        fastdds::MessageTypeAdapter::ReceiveCommit receive_commit, std::string_view schema_digest);
+    std::string_view wire_type_name() const noexcept { return identity_.wire_type_name(); }
+    const TypeIdentity& identity() const noexcept { return identity_; }
+    std::optional<std::string_view> schema_digest() const noexcept {
+        return schema_digest_.empty() ? std::nullopt
+                                      : std::optional<std::string_view>(schema_digest_);
+    }
     const eprosima::fastdds::dds::TypeSupport& type_support() const noexcept {
         return type_support_;
     }
@@ -36,9 +43,10 @@ private:
     friend class fastdds::MessageTypeAdapter;
 
     eprosima::fastdds::dds::TypeSupport type_support_;
-    const std::string wire_type_name_;
+    const TypeIdentity identity_;
     const std::type_index pubsub_type_;
     const fastdds::MessageTypeAdapter::ReceiveCommit receive_commit_;
+    const std::string schema_digest_;
 };
 
 }  // namespace dmw

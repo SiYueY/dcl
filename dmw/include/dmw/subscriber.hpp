@@ -17,9 +17,6 @@ namespace dmw {
 
 class Node;
 
-/// Endpoint-local subscriber options; compatibility is inherited from the parent Context.
-struct SubscriberOptions {};
-
 /// Type-erased topic reader and WaitSet waitable.
 class DMW_PUBLIC Subscriber {
 public:

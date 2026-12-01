@@ -5,11 +5,24 @@
 #include <thread>
 
 #include "dmw/context.hpp"
+#include "dmw/fastdds/message_type.hpp"
 #include "impl/process_lifetime.hpp"
 
 namespace {
 thread_local bool reject_allocation = false;
-}
+
+struct CommitValue {
+    explicit CommitValue(int input) : value(input) {}
+    CommitValue(const CommitValue& other) {
+        auto staged = std::make_unique<int>(other.value);
+        value = *staged;
+    }
+    friend void swap(CommitValue& left, CommitValue& right) noexcept {
+        std::swap(left.value, right.value);
+    }
+    int value;
+};
+}  // namespace
 
 void* operator new(std::size_t size) {
     if (reject_allocation) throw std::bad_alloc();
@@ -96,6 +109,14 @@ public:
 }  // namespace dmw::impl
 
 int main() {
+    const CommitValue input(7);
+    CommitValue output(17);
+    reject_allocation = true;
+    const auto status =
+        dmw::fastdds::detail::transactional_receive_commit<CommitValue>(&input, &output);
+    reject_allocation = false;
+    assert(status == dmw::fastdds::MessageTypeAdapter::ReceiveCommitStatus::AllocationFailure);
+    assert(output.value == 17);
     dmw::impl::ProcessLifetimeTestAccess::run();
     // This executable owns its process. Fault the production admission domain
     // once, without a reset API, and verify the public factory rejects it.

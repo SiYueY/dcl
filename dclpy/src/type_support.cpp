@@ -1,6 +1,7 @@
 #include "binding_registry.hpp"
 
 #include <cstring>
+#include <new>
 #include "dclpy/compatibility.hpp"
 
 namespace py = pybind11;
@@ -109,7 +110,15 @@ py::object OwnedSample::materialize() const {
     if (!instance) throw py::error_already_set();
     auto* destination = binding_->binding->sample_ptr(instance.ptr());
     if (!destination) throw py::import_error("Message factory returned an invalid instance");
-    unwrap(dmw::fastdds::MessageTypeAdapter::receive_commit(binding_->type)(sample_, destination));
+    using Status = dmw::fastdds::MessageTypeAdapter::ReceiveCommitStatus;
+    const auto status =
+        dmw::fastdds::MessageTypeAdapter::receive_commit(binding_->type)(sample_, destination);
+    if (status == Status::AllocationFailure) throw std::bad_alloc();
+    if (status != Status::Success) {
+        const auto code = status == Status::ResourceExhausted ? dmw::ErrorCode::ResourceExhausted
+                                                            : dmw::ErrorCode::DDSError;
+        throw MiddlewareFailure(dmw::Error(code, "Receive commit provider failed"));
+    }
     return instance;
 }
 

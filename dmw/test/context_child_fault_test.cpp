@@ -56,7 +56,9 @@ private:
 
 dmw::MessageType type(const char* name, std::shared_ptr<WriteBarrier> barrier = {}) {
     eprosima::fastdds::dds::TypeSupport support(new IntType(name, std::move(barrier)));
-    auto result = dmw::fastdds::MessageTypeAdapter::create(std::move(support), typeid(IntType));
+    auto result = dmw::fastdds::MessageTypeAdapter::create(
+        std::move(support), typeid(IntType),
+        &dmw::fastdds::detail::transactional_receive_commit<int>);
     assert(result);
     return std::move(result.value());
 }

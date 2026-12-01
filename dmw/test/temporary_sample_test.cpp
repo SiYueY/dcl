@@ -13,9 +13,27 @@ namespace {
 const unsigned char* last_payload_data = nullptr;
 std::size_t serialize_calls = 0;
 
-dmw::Result<void> failing_commit(const void*, void*) noexcept {
-    return dmw::Result<void>::failure(dmw::Error(dmw::ErrorCode::DDSError, "expected failure"));
+dmw::fastdds::MessageTypeAdapter::ReceiveCommitStatus failing_commit(const void*, void*) noexcept {
+    return dmw::fastdds::MessageTypeAdapter::ReceiveCommitStatus::Failed;
 }
+
+dmw::fastdds::MessageTypeAdapter::ReceiveCommitStatus allocation_failure(
+    const void*, void*) noexcept {
+    return dmw::fastdds::MessageTypeAdapter::ReceiveCommitStatus::AllocationFailure;
+}
+
+dmw::fastdds::MessageTypeAdapter::ReceiveCommitStatus quota_failure(const void*, void*) noexcept {
+    return dmw::fastdds::MessageTypeAdapter::ReceiveCommitStatus::ResourceExhausted;
+}
+
+struct LegacyValue {
+    int value;
+    LegacyValue& operator=(const LegacyValue& other) {
+        value = other.value;
+        throw 1;
+    }
+    friend void swap(LegacyValue&, LegacyValue&) noexcept(false) {}
+};
 
 class IntTopicDataType : public eprosima::fastdds::dds::TopicDataType {
 public:
@@ -69,11 +87,9 @@ int main() {
     auto fallback_type = dmw::fastdds::create_message_type<IntTopicDataType>();
     assert(fallback_type);
     auto fallback_sample = dmw::impl::TemporarySample::create(fallback_type.value());
-    assert(fallback_sample);
-    *static_cast<int*>(fallback_sample.value().data()) = 13;
-    assert(fallback_sample.value().commit_to(&output));
-    assert(output == 13);
-    assert(serialize_calls == 1);
+    assert(!fallback_sample);
+    assert(fallback_sample.error().code() == dmw::ErrorCode::Unsupported);
+    assert(serialize_calls == 0);
 
     eprosima::fastdds::dds::TypeSupport support(new IntTopicDataType());
     auto failing_type = dmw::fastdds::MessageTypeAdapter::create(
@@ -86,5 +102,31 @@ int main() {
     const auto failed = failing_sample.value().commit_to(&output);
     assert(!failed);
     assert(output == 17);
+
+    for (auto callback : {&allocation_failure, &quota_failure}) {
+        eprosima::fastdds::dds::TypeSupport codec(new IntTopicDataType());
+        auto descriptor = dmw::fastdds::MessageTypeAdapter::create(
+            std::move(codec), typeid(IntTopicDataType), callback);
+        assert(descriptor);
+        auto scratch = dmw::impl::TemporarySample::create(descriptor.value());
+        assert(scratch);
+        bool allocation_exception = false;
+        try {
+            auto result = scratch.value().commit_to(&output);
+            assert(
+                callback == &quota_failure && !result &&
+                result.error().code() == dmw::ErrorCode::ResourceExhausted);
+        } catch (const std::bad_alloc&) {
+            allocation_exception = true;
+        }
+        assert(allocation_exception == (callback == &allocation_failure));
+        assert(output == 17);
+    }
+    LegacyValue input{23}, destination{17};
+    const auto legacy_status =
+        dmw::fastdds::detail::transactional_receive_commit<LegacyValue>(&input, &destination);
+    assert(legacy_status == dmw::fastdds::MessageTypeAdapter::ReceiveCommitStatus::Failed);
+    assert(
+        destination.value == 23);  // Consumed-sample legacy failure permits unspecified contents.
     return 0;
 }

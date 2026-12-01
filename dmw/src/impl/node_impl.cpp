@@ -18,6 +18,7 @@
 #include "impl/process_lifetime.hpp"
 #include "impl/native_endpoint_cleanup.hpp"
 #include "impl/native_endpoint_creation.hpp"
+#include "impl/native_profile.hpp"
 #include "impl/name.hpp"
 #include "impl/remap.hpp"
 #include "impl/client_impl.hpp"
@@ -239,7 +240,7 @@ impl::LocalEndpointRegistration bind_endpoint_metadata(
 }  // namespace
 
 Result<std::unique_ptr<Publisher>> Node::Impl::create_publisher(
-    const MessageType& type, std::string_view topic_name, const Qos& qos, const PublisherOptions&) {
+    const MessageType& type, std::string_view topic_name, const Qos& qos) {
     auto logical_name = impl::resolve_remapped_name(
         impl_->name_, impl_->node_namespace_, impl_->remaps_, topic_name);
     if (!logical_name) {
@@ -261,9 +262,11 @@ Result<std::unique_ptr<Publisher>> Node::Impl::create_publisher(
     if (!topic) {
         return Result<std::unique_ptr<Publisher>>::failure(std::move(topic.error()));
     }
+    auto writer_pool =
+        impl::prepare_payload_pool(*impl_->context_, writer_qos.value().resource_limits());
     auto* writer = impl::create_native_endpoint(*impl_->context_, [&] {
-        return impl_->context_->publisher()->create_datawriter(
-            topic.value().get(), writer_qos.value());
+        return impl::create_native_writer(
+            *impl_->context_, topic.value().get(), writer_qos.value(), writer_pool);
     });
     if (writer == nullptr) {
         return Result<std::unique_ptr<Publisher>>::failure(
@@ -288,8 +291,10 @@ Result<std::unique_ptr<Publisher>> Node::Impl::create_publisher(
 }
 
 Result<std::unique_ptr<Subscriber>> Node::Impl::create_subscriber(
-    const MessageType& type, std::string_view topic_name, const Qos& qos,
-    const SubscriberOptions&) {
+    const MessageType& type, std::string_view topic_name, const Qos& qos) {
+    if (!dmw::fastdds::MessageTypeAdapter::receive_commit(type))
+        return Result<std::unique_ptr<Subscriber>>::failure(
+            Error(ErrorCode::Unsupported, "Typed receive requires a safe provider commit"));
     auto logical_name = impl::resolve_remapped_name(
         impl_->name_, impl_->node_namespace_, impl_->remaps_, topic_name);
     if (!logical_name) {
@@ -311,9 +316,11 @@ Result<std::unique_ptr<Subscriber>> Node::Impl::create_subscriber(
     if (!topic) {
         return Result<std::unique_ptr<Subscriber>>::failure(std::move(topic.error()));
     }
+    auto reader_pool =
+        impl::prepare_payload_pool(*impl_->context_, reader_qos.value().resource_limits());
     auto* reader = impl::create_native_endpoint(*impl_->context_, [&] {
-        return impl_->context_->subscriber()->create_datareader(
-            topic.value().get(), reader_qos.value());
+        return impl::create_native_reader(
+            *impl_->context_, topic.value().get(), reader_qos.value(), reader_pool);
     });
     if (reader == nullptr) {
         return Result<std::unique_ptr<Subscriber>>::failure(
@@ -339,6 +346,9 @@ Result<std::unique_ptr<Subscriber>> Node::Impl::create_subscriber(
 
 Result<std::unique_ptr<Client>> Node::Impl::create_client(
     const ServiceType& type, std::string_view service_name, const Qos& qos, const ClientOptions&) {
+    if (!dmw::fastdds::MessageTypeAdapter::receive_commit(type.response_type()))
+        return Result<std::unique_ptr<Client>>::failure(
+            Error(ErrorCode::Unsupported, "Typed receive requires a safe provider commit"));
     auto logical_name = impl::resolve_remapped_name(
         impl_->name_, impl_->node_namespace_, impl_->remaps_, service_name);
     if (!logical_name)
@@ -375,11 +385,16 @@ Result<std::unique_ptr<Client>> Node::Impl::create_client(
         std::make_unique<impl::RequestWriterListener>(std::weak_ptr(request_state));
     auto response_listener =
         std::make_unique<impl::ResponseReaderListener>(std::weak_ptr(request_state));
+    auto writer_pool =
+        impl::prepare_payload_pool(*impl_->context_, writer_qos.value().resource_limits());
+    auto reader_pool =
+        impl::prepare_payload_pool(*impl_->context_, reader_qos.value().resource_limits());
     auto* writer = impl::create_native_endpoint(
         *impl_->context_,
         [&] {
-            return impl_->context_->publisher()->create_datawriter(
-                request_topic.value().get(), writer_qos.value(), request_listener.get());
+            return impl::create_native_writer(
+                *impl_->context_, request_topic.value().get(), writer_qos.value(), writer_pool,
+                request_listener.get());
         },
         [&]() noexcept {
             impl::ProcessLifetime::instance().retain_writer_listener(std::move(request_listener));
@@ -390,8 +405,9 @@ Result<std::unique_ptr<Client>> Node::Impl::create_client(
     auto* reader = impl::create_native_endpoint(
         *impl_->context_,
         [&] {
-            return impl_->context_->subscriber()->create_datareader(
-                response_topic.value().get(), reader_qos.value(), response_listener.get());
+            return impl::create_native_reader(
+                *impl_->context_, response_topic.value().get(), reader_qos.value(), reader_pool,
+                response_listener.get());
         },
         [&]() noexcept {
             impl::ProcessLifetime::instance().retain_reader_listener(std::move(response_listener));
@@ -413,9 +429,9 @@ Result<std::unique_ptr<Client>> Node::Impl::create_client(
             impl::EndpointKind::Reader, response_topic_name, type.response_type().type_name(), qos,
             impl_->node_id_);
         client_impl = std::unique_ptr<Client::Impl>(new Client::Impl(
-            impl_->context_, std::move(logical_name.value()), type.response_type(),
-            std::move(request_state), std::move(request_topic.value()), writer,
-            std::move(request_listener), std::move(response_topic.value()), reader,
+            impl_->context_, std::move(logical_name.value()), type.request_type(),
+            type.response_type(), std::move(request_state), std::move(request_topic.value()),
+            writer, std::move(request_listener), std::move(response_topic.value()), reader,
             std::move(response_listener), std::move(request_metadata),
             std::move(response_metadata)));
     } catch (...) {
@@ -440,6 +456,9 @@ Result<std::unique_ptr<Client>> Node::Impl::create_client(
 Result<std::unique_ptr<Server>> Node::Impl::create_server(
     const ServiceType& type, std::string_view service_name, const Qos& qos,
     const ServerOptions& options) {
+    if (!dmw::fastdds::MessageTypeAdapter::receive_commit(type.request_type()))
+        return Result<std::unique_ptr<Server>>::failure(
+            Error(ErrorCode::Unsupported, "Typed receive requires a safe provider commit"));
     if (options.max_pending_requests == 0)
         return Result<std::unique_ptr<Server>>::failure(
             Error(ErrorCode::InvalidArgument, "max_pending_requests must be greater than zero"));
@@ -476,9 +495,13 @@ Result<std::unique_ptr<Server>> Node::Impl::create_server(
     }
     auto response_listener =
         std::make_unique<impl::ResponseWriterListener>(std::weak_ptr(response_state));
+    auto reader_pool =
+        impl::prepare_payload_pool(*impl_->context_, reader_qos.value().resource_limits());
+    auto writer_pool =
+        impl::prepare_payload_pool(*impl_->context_, writer_qos.value().resource_limits());
     auto* reader = impl::create_native_endpoint(*impl_->context_, [&] {
-        return impl_->context_->subscriber()->create_datareader(
-            request_topic.value().get(), reader_qos.value());
+        return impl::create_native_reader(
+            *impl_->context_, request_topic.value().get(), reader_qos.value(), reader_pool);
     });
     if (reader == nullptr)
         return Result<std::unique_ptr<Server>>::failure(
@@ -486,8 +509,9 @@ Result<std::unique_ptr<Server>> Node::Impl::create_server(
     auto* writer = impl::create_native_endpoint(
         *impl_->context_,
         [&] {
-            return impl_->context_->publisher()->create_datawriter(
-                response_topic.value().get(), writer_qos.value(), response_listener.get());
+            return impl::create_native_writer(
+                *impl_->context_, response_topic.value().get(), writer_qos.value(), writer_pool,
+                response_listener.get());
         },
         [&]() noexcept {
             impl::ProcessLifetime::instance().retain_writer_listener(std::move(response_listener));
@@ -509,10 +533,10 @@ Result<std::unique_ptr<Server>> Node::Impl::create_server(
             impl_->node_id_);
         server_impl = std::unique_ptr<Server::Impl>(new Server::Impl(
             impl_->context_, reader, writer, std::move(logical_name.value()),
-            options.max_pending_requests, type.request_type(), std::move(response_state),
-            std::move(response_listener), std::move(request_topic.value()),
-            std::move(response_topic.value()), std::move(request_metadata),
-            std::move(response_metadata)));
+            options.max_pending_requests, type.request_type(), type.response_type(),
+            std::move(response_state), std::move(response_listener),
+            std::move(request_topic.value()), std::move(response_topic.value()),
+            std::move(request_metadata), std::move(response_metadata)));
     } catch (...) {
         delete_writer_listener_noexcept(*impl_->context_, writer, response_listener);
         delete_reader_noexcept(*impl_->context_, reader);
@@ -552,12 +576,12 @@ Result<std::unique_ptr<ActionClient>> Node::Impl::create_action_client(
     auto result = impl_->create_client(
         type.get_result_type(), names->get_result, options.result_service_qos, {});
     if (!result) return Result<std::unique_ptr<ActionClient>>::failure(std::move(result.error()));
-    auto feedback = impl_->create_subscriber(
-        type.feedback_type(), names->feedback, options.feedback_topic_qos, {});
+    auto feedback =
+        impl_->create_subscriber(type.feedback_type(), names->feedback, options.feedback_topic_qos);
     if (!feedback)
         return Result<std::unique_ptr<ActionClient>>::failure(std::move(feedback.error()));
     auto status =
-        impl_->create_subscriber(type.status_type(), names->status, options.status_topic_qos, {});
+        impl_->create_subscriber(type.status_type(), names->status, options.status_topic_qos);
     if (!status) return Result<std::unique_ptr<ActionClient>>::failure(std::move(status.error()));
 
     auto client_impl = std::make_unique<ActionClient::Impl>(
@@ -610,12 +634,12 @@ Result<std::unique_ptr<ActionServer>> Node::Impl::create_action_server(
     auto result = impl_->create_server(
         type.get_result_type(), names->get_result, options.result_service_qos, {});
     if (!result) return Result<std::unique_ptr<ActionServer>>::failure(std::move(result.error()));
-    auto feedback = impl_->create_publisher(
-        type.feedback_type(), names->feedback, options.feedback_topic_qos, {});
+    auto feedback =
+        impl_->create_publisher(type.feedback_type(), names->feedback, options.feedback_topic_qos);
     if (!feedback)
         return Result<std::unique_ptr<ActionServer>>::failure(std::move(feedback.error()));
     auto status =
-        impl_->create_publisher(type.status_type(), names->status, options.status_topic_qos, {});
+        impl_->create_publisher(type.status_type(), names->status, options.status_topic_qos);
     if (!status) return Result<std::unique_ptr<ActionServer>>::failure(std::move(status.error()));
 
     auto server_impl = std::make_unique<ActionServer::Impl>(

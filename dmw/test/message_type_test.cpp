@@ -92,10 +92,6 @@ public:
 static_assert(
     std::is_same<decltype(dmw::ContextOptions::runtime_mode), dmw::RuntimeMode>::value,
     "ContextOptions must own RuntimeMode");
-static_assert(
-    std::is_empty<dmw::PublisherOptions>::value, "PublisherOptions must not override profile");
-static_assert(
-    std::is_empty<dmw::SubscriberOptions>::value, "SubscriberOptions must not override profile");
 static_assert(std::is_empty<dmw::ClientOptions>::value, "ClientOptions must not override profile");
 
 }  // namespace
@@ -590,8 +586,9 @@ int main() {
 
     eprosima::fastdds::dds::TypeSupport releasable_support(
         new NamedTopicDataType("dmw.test.ReleasableTopicDataType"));
-    auto releasable_type =
-        dmw::fastdds::MessageTypeAdapter::create(releasable_support, typeid(NamedTopicDataType));
+    auto releasable_type = dmw::fastdds::MessageTypeAdapter::create(
+        releasable_support, typeid(NamedTopicDataType),
+        &dmw::fastdds::detail::transactional_receive_commit<int>);
     assert(releasable_type);
     auto releasable_publisher =
         node.value()->create_publisher(releasable_type.value(), "releasable", dmw::Qos{});

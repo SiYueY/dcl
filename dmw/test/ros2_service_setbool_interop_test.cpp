@@ -77,8 +77,7 @@ public:
     bool serialize(void* data, eprosima::fastrtps::rtps::SerializedPayload_t* payload) override {
         eprosima::fastcdr::FastBuffer buffer(
             reinterpret_cast<char*>(payload->data), payload->max_size);
-        eprosima::fastcdr::Cdr cdr(
-            buffer, eprosima::fastcdr::Cdr::DEFAULT_ENDIAN, kRosCdrVersion);
+        eprosima::fastcdr::Cdr cdr(buffer, eprosima::fastcdr::Cdr::DEFAULT_ENDIAN, kRosCdrVersion);
         cdr.serialize_encapsulation();
         if (!CdrTraits<Message>::serialize(cdr, *static_cast<Message*>(data))) return false;
 #if FASTCDR_VERSION_MAJOR >= 2
@@ -89,12 +88,10 @@ public:
         return true;
     }
 
-    bool deserialize(
-        eprosima::fastrtps::rtps::SerializedPayload_t* payload, void* data) override {
+    bool deserialize(eprosima::fastrtps::rtps::SerializedPayload_t* payload, void* data) override {
         eprosima::fastcdr::FastBuffer buffer(
             reinterpret_cast<char*>(payload->data), static_cast<std::size_t>(payload->length));
-        eprosima::fastcdr::Cdr cdr(
-            buffer, eprosima::fastcdr::Cdr::DEFAULT_ENDIAN, kRosCdrVersion);
+        eprosima::fastcdr::Cdr cdr(buffer, eprosima::fastcdr::Cdr::DEFAULT_ENDIAN, kRosCdrVersion);
         cdr.read_encapsulation();
         return CdrTraits<Message>::deserialize(cdr, *static_cast<Message*>(data));
     }
@@ -108,9 +105,7 @@ public:
 
     void deleteData(void* data) override { delete static_cast<Message*>(data); }
 
-    bool getKey(void*, eprosima::fastrtps::rtps::InstanceHandle_t*, bool) override {
-        return false;
-    }
+    bool getKey(void*, eprosima::fastrtps::rtps::InstanceHandle_t*, bool) override { return false; }
 };
 
 template <typename F>
@@ -133,10 +128,12 @@ int main() {
             new RosServiceTypeSupport<Request>(kRequestTypeName));
         eprosima::fastdds::dds::TypeSupport response_support(
             new RosServiceTypeSupport<Response>(kResponseTypeName));
-        auto request_type =
-            dmw::fastdds::MessageTypeAdapter::create(request_support, typeid(Request));
-        auto response_type =
-            dmw::fastdds::MessageTypeAdapter::create(response_support, typeid(Response));
+        auto request_type = dmw::fastdds::MessageTypeAdapter::create(
+            request_support, typeid(Request),
+            &dmw::fastdds::detail::transactional_receive_commit<Request>);
+        auto response_type = dmw::fastdds::MessageTypeAdapter::create(
+            response_support, typeid(Response),
+            &dmw::fastdds::detail::transactional_receive_commit<Response>);
         assert(request_type && response_type);
 
         dmw::ContextOptions context_options;
@@ -202,8 +199,8 @@ int main() {
         assert(wait_until([&] {
             rclcpp::spin_some(ros_node);
             if (!request_received) {
-                const auto take = dmw_server.value()->read_request(&received_request,
-                                                                    received_request_id);
+                const auto take =
+                    dmw_server.value()->read_request(&received_request, received_request_id);
                 assert(take);
                 if (take.value()) {
                     request_received = true;

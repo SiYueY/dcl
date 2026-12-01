@@ -2,10 +2,12 @@
 #define DMW_MESSAGE_TYPE_HPP_
 
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <utility>
 
 #include "dmw/visibility_control.hpp"
+#include "dmw/type_identity.hpp"
 
 namespace dmw {
 
@@ -24,6 +26,8 @@ public:
 
     /// Return the DDS wire type name.
     std::string_view type_name() const noexcept;
+    const TypeIdentity& identity() const noexcept;
+    std::optional<std::string_view> schema_digest() const noexcept;
 
 private:
     friend class fastdds::MessageTypeAdapter;

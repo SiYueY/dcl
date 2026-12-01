@@ -31,9 +31,9 @@ public:
     impl::ParameterStoreState& parameters() noexcept { return *parameters_; }
     bool graph_registered() const noexcept { return node_id_ != 0; }
     Result<std::unique_ptr<Publisher>> create_publisher(
-        const MessageType&, std::string_view, const Qos&, const PublisherOptions&);
+        const MessageType&, std::string_view, const Qos&);
     Result<std::unique_ptr<Subscriber>> create_subscriber(
-        const MessageType&, std::string_view, const Qos&, const SubscriberOptions&);
+        const MessageType&, std::string_view, const Qos&);
     Result<std::unique_ptr<Client>> create_client(
         const ServiceType&, std::string_view, const Qos&, const ClientOptions&);
     Result<std::unique_ptr<Server>> create_server(

@@ -74,8 +74,7 @@ public:
     bool serialize(void* data, eprosima::fastrtps::rtps::SerializedPayload_t* payload) override {
         eprosima::fastcdr::FastBuffer buffer(
             reinterpret_cast<char*>(payload->data), payload->max_size);
-        eprosima::fastcdr::Cdr cdr(
-            buffer, eprosima::fastcdr::Cdr::DEFAULT_ENDIAN, kRosCdrVersion);
+        eprosima::fastcdr::Cdr cdr(buffer, eprosima::fastcdr::Cdr::DEFAULT_ENDIAN, kRosCdrVersion);
         cdr.serialize_encapsulation();
         if (!CdrTraits<Message>::serialize(cdr, *static_cast<Message*>(data))) return false;
 #if FASTCDR_VERSION_MAJOR >= 2
@@ -86,12 +85,10 @@ public:
         return true;
     }
 
-    bool deserialize(
-        eprosima::fastrtps::rtps::SerializedPayload_t* payload, void* data) override {
+    bool deserialize(eprosima::fastrtps::rtps::SerializedPayload_t* payload, void* data) override {
         eprosima::fastcdr::FastBuffer buffer(
             reinterpret_cast<char*>(payload->data), static_cast<std::size_t>(payload->length));
-        eprosima::fastcdr::Cdr cdr(
-            buffer, eprosima::fastcdr::Cdr::DEFAULT_ENDIAN, kRosCdrVersion);
+        eprosima::fastcdr::Cdr cdr(buffer, eprosima::fastcdr::Cdr::DEFAULT_ENDIAN, kRosCdrVersion);
         cdr.read_encapsulation();
         return CdrTraits<Message>::deserialize(cdr, *static_cast<Message*>(data));
     }
@@ -129,9 +126,11 @@ int main() {
         eprosima::fastdds::dds::TypeSupport response_support(
             new RosServiceTypeSupport<Response>(kResponseTypeName));
         auto request_type = dmw::fastdds::MessageTypeAdapter::create(
-            request_support, typeid(Request));
+            request_support, typeid(Request),
+            &dmw::fastdds::detail::transactional_receive_commit<Request>);
         auto response_type = dmw::fastdds::MessageTypeAdapter::create(
-            response_support, typeid(Response));
+            response_support, typeid(Response),
+            &dmw::fastdds::detail::transactional_receive_commit<Response>);
         assert(request_type);
         assert(response_type);
 
@@ -151,9 +150,11 @@ int main() {
         bool ros_service_called = false;
         auto ros_service = ros_node->create_service<AddTwoInts>(
             kDmwClientService,
-            [&ros_service_called](const std::shared_ptr<Request> request, std::shared_ptr<Response> response) {
+            [&ros_service_called](
+                const std::shared_ptr<Request> request, std::shared_ptr<Response> response) {
                 ros_service_called = true;
-                std::cerr << "DIAG ROS SERVICE CALLED a=" << request->a << " b=" << request->b << std::endl;
+                std::cerr << "DIAG ROS SERVICE CALLED a=" << request->a << " b=" << request->b
+                          << std::endl;
                 response->sum = request->a + request->b;
             });
         (void)ros_service;
@@ -230,12 +231,14 @@ int main() {
         assert(wait_until([&] {
             rclcpp::spin_some(ros_node);
             if (!request_received) {
-                auto take = dmw_server.value()->read_request(&received_request, received_request_id);
+                auto take =
+                    dmw_server.value()->read_request(&received_request, received_request_id);
                 assert(take);
                 if (take.value()) {
                     request_received = true;
                     server_response.sum = received_request.a + received_request.b;
-                    assert(dmw_server.value()->write_response(received_request_id, &server_response));
+                    assert(
+                        dmw_server.value()->write_response(received_request_id, &server_response));
                 }
             }
             return future.wait_for(std::chrono::seconds::zero()) == std::future_status::ready;

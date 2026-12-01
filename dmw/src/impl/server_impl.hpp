@@ -23,7 +23,7 @@ public:
     Impl(
         std::shared_ptr<impl::Context> context, eprosima::fastdds::dds::DataReader* request_reader,
         eprosima::fastdds::dds::DataWriter* response_writer, std::string service_name,
-        std::size_t max_pending_requests, MessageType request_type,
+        std::size_t max_pending_requests, MessageType request_type, MessageType response_type,
         std::shared_ptr<impl::ResponseState> response_state,
         std::unique_ptr<impl::ResponseWriterListener> response_listener, impl::Topic request_topic,
         impl::Topic response_topic, impl::LocalEndpointRegistration request_metadata,
@@ -34,6 +34,7 @@ public:
       service_name_(std::move(service_name)),
       max_pending_requests_(max_pending_requests),
       request_type_(std::move(request_type)),
+      response_type_(std::move(response_type)),
       response_state_(std::move(response_state)),
       response_listener_(std::move(response_listener)),
       request_wait_state_(
@@ -109,6 +110,7 @@ private:
     std::string service_name_;
     std::size_t max_pending_requests_;
     MessageType request_type_;
+    MessageType response_type_;
     std::shared_ptr<impl::ResponseState> response_state_;
     std::unique_ptr<impl::ResponseWriterListener> response_listener_;
     std::shared_ptr<impl::ReaderWaitState> request_wait_state_;

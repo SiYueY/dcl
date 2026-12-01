@@ -17,9 +17,6 @@ namespace dmw {
 
 class Node;
 
-/// Endpoint-local publisher options; compatibility is inherited from the parent Context.
-struct PublisherOptions {};
-
 /// Type-erased topic writer.
 class DMW_PUBLIC Publisher {
 public:

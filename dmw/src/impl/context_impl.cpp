@@ -1,7 +1,9 @@
 #include "impl/context_impl.hpp"
+#include "impl/message_type_access.hpp"
 
 #include <cassert>
 #include <memory>
+#include <limits>
 #include <string>
 #include <utility>
 #include <unordered_set>
@@ -26,6 +28,8 @@
 #include "impl/remap.hpp"
 #include "impl/node_impl.hpp"
 #include "impl/parameter_store.hpp"
+#include "impl/type_identity.hpp"
+#include "impl/native_profile.hpp"
 #include "impl/timer_impl.hpp"
 
 namespace dmw {
@@ -149,7 +153,11 @@ Context::Context(
   writer_qos_baseline_(std::move(writer_qos_baseline)),
   reader_qos_baseline_(std::move(reader_qos_baseline)),
   discovery_graph_(std::move(discovery_graph)),
-  outcome_(outcome ? std::move(outcome) : std::make_shared<ContextOutcome>()) {}
+  outcome_(outcome ? std::move(outcome) : std::make_shared<ContextOutcome>()) {
+    if (native_profile_enabled())
+        history_payload_budget_ = std::make_shared<HistoryPayloadBudget>(
+            deployment_.native_limits.max_context_history_payload_bytes);
+}
 
 Context::~Context() noexcept {
     shutdown();
@@ -376,11 +384,22 @@ Result<eprosima::fastdds::dds::DataWriterQos> Context::writer_qos(
     const MessageType& type, const Qos& requested) const {
     auto qos = to_writer_qos(requested, runtime_mode_, writer_qos_baseline_);
     if (!qos) return qos;
+    // A generated getKey callback alone does not establish the effective
+    // recursive key profile. S2-10 must qualify it before native publication.
+    if (dmw::impl::MessageTypeAccess::codec(type)->m_isGetKeyDefined)
+        return decltype(qos)::failure(
+            Error(ErrorCode::Unsupported, "Native keyed publication has not been qualified"));
     auto result = apply_history_count_limits(
         qos.value(), deployment_.native_limits,
-        dmw::fastdds::MessageTypeAdapter::type_support(type)->m_isGetKeyDefined,
+        dmw::impl::MessageTypeAccess::codec(type)->m_isGetKeyDefined,
         requested.max_blocking_time());
     if (!result) return decltype(qos)::failure(std::move(result.error()));
+    if (native_profile_enabled()) {
+        qos.value().endpoint().history_memory_policy =
+            eprosima::fastrtps::rtps::DYNAMIC_RESERVE_MEMORY_MODE;
+        qos.value().data_sharing().off();
+        qos.value().publish_mode().kind = eprosima::fastdds::dds::SYNCHRONOUS_PUBLISH_MODE;
+    }
     return qos;
 }
 
@@ -388,11 +407,21 @@ Result<eprosima::fastdds::dds::DataReaderQos> Context::reader_qos(
     const MessageType& type, const Qos& requested) const {
     auto qos = to_reader_qos(requested, runtime_mode_, reader_qos_baseline_);
     if (!qos) return qos;
+    // Native keyed history recovery still requires its controlled dependency
+    // qualification. Do not enable receive merely because a codec has getKey.
+    if (dmw::impl::MessageTypeAccess::codec(type)->m_isGetKeyDefined)
+        return decltype(qos)::failure(
+            Error(ErrorCode::Unsupported, "Native keyed receive has not been qualified"));
     auto result = apply_history_count_limits(
         qos.value(), deployment_.native_limits,
-        dmw::fastdds::MessageTypeAdapter::type_support(type)->m_isGetKeyDefined,
+        dmw::impl::MessageTypeAccess::codec(type)->m_isGetKeyDefined,
         requested.max_blocking_time());
     if (!result) return decltype(qos)::failure(std::move(result.error()));
+    if (native_profile_enabled()) {
+        qos.value().endpoint().history_memory_policy =
+            eprosima::fastrtps::rtps::DYNAMIC_RESERVE_MEMORY_MODE;
+        qos.value().data_sharing().off();
+    }
     return qos;
 }
 
@@ -575,19 +604,46 @@ void Context::unregister_shutdown_callback(std::uint64_t id) noexcept {
 Result<TypeRegistration> Context::acquire_type(const MessageType& type) {
     const std::string type_name(type.type_name());
     const auto pubsub_type = dmw::fastdds::MessageTypeAdapter::pubsub_type(type);
+    eprosima::fastdds::dds::TypeSupport native_support;
     {
         std::unique_lock lock(type_registry_mutex_);
         while (true) {
+            if (!identity_relations_->consistent(type.identity()))
+                return Result<TypeRegistration>::failure(
+                    Error(ErrorCode::TypeMismatch, "Complete/Minimal identity pair conflicts"));
             const auto type_it = registered_types_.find(type_name);
             if (type_it == registered_types_.end()) {
-                registered_types_.emplace(type_name, RegisteredType(type, pubsub_type));
+                registered_types_.emplace(
+                    type_name,
+                    RegisteredType(
+                        type, pubsub_type, deployment_.native_limits.max_serialized_bytes,
+                        identity_relations_));
+                native_support = registered_types_.at(type_name).native_support;
                 break;
             }
-            if (type_it->second.pubsub_type != pubsub_type) {
+            const auto match = identity_relations_->compare(
+                *type_it->second.identity_facts, type.identity(), type.identity());
+            if (match == TypeIdentityMatch::Different) {
+                return Result<TypeRegistration>::failure(
+                    Error(ErrorCode::TypeMismatch, "DDS wire type name has a different structure"));
+            }
+            if (type_it->second.pubsub_type != pubsub_type && match != TypeIdentityMatch::Same) {
                 return Result<TypeRegistration>::failure(
                     Error(ErrorCode::TypeMismatch, "DDS wire type name has a different binding"));
             }
+            const auto& existing = type_it->second.native_support;
+            const auto& incoming = dmw::impl::MessageTypeAccess::codec(type);
+            if (existing->m_isGetKeyDefined != incoming->m_isGetKeyDefined)
+                return Result<TypeRegistration>::failure(
+                    Error(ErrorCode::TypeMismatch, "DDS type key profile differs"));
+            if (incoming->m_typeSize > existing->m_typeSize ||
+                incoming->is_bounded() != existing->is_bounded())
+                return Result<TypeRegistration>::failure(Error(
+                    ErrorCode::Unsupported, "Provider exceeds the registered capacity contract"));
             if (type_it->second.phase == RegistryEntryPhase::Active) {
+                if (!identity_relations_->learn(*type_it->second.identity_facts, type.identity()))
+                    return Result<TypeRegistration>::failure(
+                        Error(ErrorCode::TypeMismatch, "Complete/Minimal identity pair conflicts"));
                 ++type_it->second.endpoint_reference_count;
                 return Result<TypeRegistration>::success(TypeRegistration(this, type_name));
             }
@@ -601,7 +657,7 @@ Result<TypeRegistration> Context::acquire_type(const MessageType& type) {
 
     eprosima::fastrtps::types::ReturnCode_t result;
     try {
-        result = participant_->register_type(dmw::fastdds::MessageTypeAdapter::type_support(type));
+        result = participant_->register_type(native_support);
     } catch (...) {
         {
             std::lock_guard lock(type_registry_mutex_);
@@ -810,6 +866,9 @@ void Context::release_type(std::string type_name) noexcept {
 }  // namespace impl
 
 Result<std::unique_ptr<Context>> Context::Impl::create(const ContextOptions& options) {
+    if (impl::native_profile_enabled() && !impl::native_profile_available())
+        return Result<std::unique_ptr<Context>>::failure(
+            Error(ErrorCode::Unsupported, "Loaded Fast DDS lacks the required controlled profile"));
     if (options.runtime_mode != RuntimeMode::DDS && options.runtime_mode != RuntimeMode::ROS2) {
         return Result<std::unique_ptr<Context>>::failure(
             Error(ErrorCode::InvalidArgument, "Invalid RuntimeMode"));
@@ -823,6 +882,10 @@ Result<std::unique_ptr<Context>> Context::Impl::create(const ContextOptions& opt
         impl::prepare_deployment(options.deployment, options.native_limits, options.runtime_mode);
     if (!deployment)
         return Result<std::unique_ptr<Context>>::failure(std::move(deployment.error()));
+    if (impl::native_profile_enabled() &&
+        options.native_limits.max_serialized_bytes > std::numeric_limits<std::uint32_t>::max() - 7U)
+        return Result<std::unique_ptr<Context>>::failure(Error(
+            ErrorCode::InvalidArgument, "Native fragment capacity cannot represent payload limit"));
     auto& qos = deployment.value().qos;
     if (!options.participant_name.empty()) {
         qos.name(options.participant_name);

@@ -85,13 +85,11 @@ public:
 
     /// Transactionally create a complete Publisher or return an Error.
     Result<std::unique_ptr<Publisher>> create_publisher(
-        const MessageType& type, std::string_view topic_name, const Qos& qos,
-        const PublisherOptions& options = {});
+        const MessageType& type, std::string_view topic_name, const Qos& qos);
 
     /// Transactionally create a complete Subscriber or return an Error.
     Result<std::unique_ptr<Subscriber>> create_subscriber(
-        const MessageType& type, std::string_view topic_name, const Qos& qos,
-        const SubscriberOptions& options = {});
+        const MessageType& type, std::string_view topic_name, const Qos& qos);
 
     /// Transactionally create both Client DDS endpoints or return an Error.
     Result<std::unique_ptr<Client>> create_client(

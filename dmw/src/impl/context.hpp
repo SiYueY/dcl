@@ -30,6 +30,8 @@
 #include "impl/graph_metadata.hpp"
 #include "impl/topic.hpp"
 #include "impl/process_lifetime.hpp"
+#include "impl/native_sample.hpp"
+#include "impl/bounded_payload_pool.hpp"
 
 namespace dmw {
 
@@ -94,6 +96,9 @@ public:
     std::uint32_t domain_id() const noexcept;
     RuntimeMode runtime_mode() const noexcept;
     const EffectiveDeployment& effective_deployment() const noexcept { return deployment_; }
+    const std::shared_ptr<HistoryPayloadBudget>& history_payload_budget() const noexcept {
+        return history_payload_budget_;
+    }
 
     const eprosima::fastdds::dds::DataWriterQos& writer_qos_baseline() const noexcept;
     const eprosima::fastdds::dds::DataReaderQos& reader_qos_baseline() const noexcept;
@@ -181,11 +186,18 @@ private:
     };
 
     struct RegisteredType {
-        RegisteredType(MessageType descriptor, std::type_index identity) noexcept
-        : type(std::move(descriptor)), pubsub_type(identity) {}
+        RegisteredType(
+            MessageType descriptor, std::type_index identity, std::size_t max_payload,
+            const std::shared_ptr<TypeIdentityRelations>& relations)
+        : type(std::move(descriptor)),
+          pubsub_type(identity),
+          identity_facts(relations->retain(type.identity())),
+          native_support(make_native_type_support(type, max_payload, relations, identity_facts)) {}
 
         MessageType type;
         std::type_index pubsub_type;
+        std::shared_ptr<TypeIdentityRelations::Facts> identity_facts;
+        eprosima::fastdds::dds::TypeSupport native_support;
         RegistryEntryPhase phase{RegistryEntryPhase::Creating};
         std::size_t endpoint_reference_count{0};
     };
@@ -211,6 +223,7 @@ private:
     const std::uint32_t domain_id_;
     const RuntimeMode runtime_mode_;
     const EffectiveDeployment deployment_;
+    std::shared_ptr<HistoryPayloadBudget> history_payload_budget_;
     const eprosima::fastdds::dds::DataWriterQos writer_qos_baseline_;
     const eprosima::fastdds::dds::DataReaderQos reader_qos_baseline_;
     std::atomic<bool> shutdown_{false};
@@ -235,6 +248,8 @@ private:
     std::condition_variable_any topic_registry_cv_;
     bool topic_registry_degraded_{false};
     std::unordered_map<std::string, RegisteredType> registered_types_;
+    const std::shared_ptr<TypeIdentityRelations> identity_relations_{
+        std::make_shared<TypeIdentityRelations>()};
     std::unordered_map<std::string, RegisteredTopic> topics_;
     std::shared_ptr<DiscoveryGraph> discovery_graph_{std::make_shared<DiscoveryGraph>()};
     std::shared_ptr<ContextOutcome> outcome_;
