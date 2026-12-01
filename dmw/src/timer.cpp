@@ -144,6 +144,9 @@ Result<bool> TimerState::is_ready() const {
     if (closing.load(std::memory_order_acquire)) {
         return Result<bool>::failure(Error(ErrorCode::ParentDestroyed, "Timer is closing"));
     }
+    if (!clock_->realtime_available())
+        return Result<bool>::failure(
+            Error(ErrorCode::InvalidState, "Realtime clock wake adapter failed"));
     const auto operation = context_->try_acquire_operation();
     if (!operation) {
         return Result<bool>::failure(Error(ErrorCode::ContextShutdown, "Context is shut down"));
@@ -188,6 +191,9 @@ Result<void> TimerState::reset() {
     if (closing.load(std::memory_order_acquire)) {
         return Result<void>::failure(Error(ErrorCode::ParentDestroyed, "Timer is closing"));
     }
+    if (!clock_->realtime_available())
+        return Result<void>::failure(
+            Error(ErrorCode::InvalidState, "Realtime clock wake adapter failed"));
     const auto operation = context_->try_acquire_operation();
     if (!operation) {
         return Result<void>::failure(Error(ErrorCode::ContextShutdown, "Context is shut down"));
@@ -213,6 +219,9 @@ Result<std::chrono::nanoseconds> TimerState::exchange_period(std::chrono::nanose
         return Result<std::chrono::nanoseconds>::failure(
             Error(ErrorCode::ParentDestroyed, "Timer is closing"));
     }
+    if (!clock_->realtime_available())
+        return Result<std::chrono::nanoseconds>::failure(
+            Error(ErrorCode::InvalidState, "Realtime clock wake adapter failed"));
     const auto operation = context_->try_acquire_operation();
     if (!operation) {
         return Result<std::chrono::nanoseconds>::failure(
@@ -236,6 +245,9 @@ Result<std::chrono::nanoseconds> TimerState::time_until_next_call() const {
         return Result<std::chrono::nanoseconds>::failure(
             Error(ErrorCode::ParentDestroyed, "Timer is closing"));
     }
+    if (!clock_->realtime_available())
+        return Result<std::chrono::nanoseconds>::failure(
+            Error(ErrorCode::InvalidState, "Realtime clock wake adapter failed"));
     const auto operation = context_->try_acquire_operation();
     if (!operation) {
         return Result<std::chrono::nanoseconds>::failure(
@@ -261,6 +273,9 @@ Result<bool> TimerState::consume(TimerInfo& info) {
     if (closing.load(std::memory_order_acquire)) {
         return Result<bool>::failure(Error(ErrorCode::ParentDestroyed, "Timer is closing"));
     }
+    if (!clock_->realtime_available())
+        return Result<bool>::failure(
+            Error(ErrorCode::InvalidState, "Realtime clock wake adapter failed"));
     const auto operation = context_->try_acquire_operation();
     if (!operation) {
         return Result<bool>::failure(Error(ErrorCode::ContextShutdown, "Context is shut down"));

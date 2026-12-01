@@ -37,6 +37,8 @@ namespace dmw {
 
 namespace impl {
 
+class RealtimeMonitor;
+
 class Context {
 public:
     class OperationGuard {
@@ -83,6 +85,7 @@ public:
         std::shared_ptr<DiscoveryGraph> discovery_graph,
         std::shared_ptr<ContextOutcome> outcome = {}, EffectiveDeployment deployment = {});
     ~Context() noexcept;
+    Result<std::shared_ptr<RealtimeMonitor>> realtime_monitor();
     /// Shared-root deleter: native teardown precedes C++ backing destruction.
     /// Fault-retained backings are owned by the immortal root retention node.
     static void destroy(Context* context) noexcept;
@@ -252,6 +255,8 @@ private:
         std::make_shared<TypeIdentityRelations>()};
     std::unordered_map<std::string, RegisteredTopic> topics_;
     std::shared_ptr<DiscoveryGraph> discovery_graph_{std::make_shared<DiscoveryGraph>()};
+    std::mutex realtime_monitor_mutex_;
+    std::shared_ptr<RealtimeMonitor> realtime_monitor_;
     std::shared_ptr<ContextOutcome> outcome_;
     std::unique_ptr<DiscoveryListener> participant_listener_;
     std::shared_ptr<GraphMetadataTransport> graph_metadata_;

@@ -1,16 +1,18 @@
 #ifndef DMW_IMPL__CLOCK_IMPL_HPP_
 #define DMW_IMPL__CLOCK_IMPL_HPP_
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
+#include <map>
 #include <utility>
 #include <vector>
 
 #include "dmw/clock.hpp"
 #include "impl/context.hpp"
+#include "impl/realtime_monitor.hpp"
 
 namespace dmw {
 
@@ -21,7 +23,7 @@ namespace impl {
 /// The state owns no public Clock/Timer object.  Dependents (Timer, WaitSet)
 /// register a wake callback and are notified outside the clock lock whenever a
 /// committed clock update changes logical readiness.
-class ClockState {
+class ClockState : public std::enable_shared_from_this<ClockState> {
 public:
     using WakeHandle = std::uint64_t;
 
@@ -35,6 +37,13 @@ public:
 
     ClockState(std::shared_ptr<impl::Context> context, ClockType type) noexcept
     : context_(std::move(context)), type_(type) {}
+
+    ~ClockState() noexcept;
+    Result<void> initialize_realtime_monitor();
+    void on_realtime_change(bool backward, bool failed) noexcept;
+    bool realtime_available() const noexcept {
+        return !realtime_failed_.load(std::memory_order_acquire);
+    }
 
     ClockType type() const noexcept { return type_; }
 
@@ -83,7 +92,10 @@ private:
     std::uint64_t rebase_generation_{0};
     std::int64_t rebase_time_{0};
     std::uint64_t next_wake_handle_{1};
-    std::unordered_map<WakeHandle, std::function<void()>> wake_targets_;
+    std::map<WakeHandle, std::shared_ptr<const std::function<void()>>> wake_targets_;
+    std::shared_ptr<RealtimeMonitor> realtime_monitor_;
+    RealtimeMonitor::Handle realtime_handle_{0};
+    std::atomic<bool> realtime_failed_{false};
 };
 
 }  // namespace impl

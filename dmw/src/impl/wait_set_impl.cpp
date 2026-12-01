@@ -139,6 +139,9 @@ Result<WaitResult> WaitSet::Impl::wait(WaitTimeout timeout) {
         std::vector<ReadyWaitable> registrations;
         std::vector<std::shared_ptr<impl::Registration>> ready_registrations;
         for (const auto& registration : snapshot) {
+            if (registration->timer && !registration->timer->clock()->realtime_available())
+                return Result<WaitResult>::failure(
+                    Error(ErrorCode::InvalidState, "Realtime clock wake adapter failed"));
             if (registration->is_closing()) {
                 context->detach(registration);
                 continue;

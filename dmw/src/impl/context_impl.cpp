@@ -31,6 +31,7 @@
 #include "impl/type_identity.hpp"
 #include "impl/native_profile.hpp"
 #include "impl/timer_impl.hpp"
+#include "impl/realtime_monitor.hpp"
 
 namespace dmw {
 
@@ -559,6 +560,26 @@ void Context::shutdown() noexcept {
     request_shutdown();
     std::unique_lock lock(operation_mutex_);
     operation_cv_.wait(lock, [this] { return is_shutdown_complete(); });
+    lock.unlock();
+    std::shared_ptr<RealtimeMonitor> monitor;
+    {
+        std::lock_guard monitor_lock(realtime_monitor_mutex_);
+        monitor = realtime_monitor_;
+    }
+    if (monitor) monitor->stop();
+}
+
+Result<std::shared_ptr<RealtimeMonitor>> Context::realtime_monitor() {
+    std::lock_guard lock(realtime_monitor_mutex_);
+    if (is_shutdown())
+        return Result<std::shared_ptr<RealtimeMonitor>>::failure(
+            Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    if (!realtime_monitor_) {
+        auto created = RealtimeMonitor::create();
+        if (!created) return created;
+        realtime_monitor_ = std::move(created.value());
+    }
+    return Result<std::shared_ptr<RealtimeMonitor>>::success(realtime_monitor_);
 }
 
 void Context::record_native_fault() noexcept {
@@ -1058,6 +1079,9 @@ Result<std::unique_ptr<Clock>> Context::Impl::create_clock(ClockType type) {
             Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
     auto clock_impl = std::make_unique<Clock::Impl>(context_, type);
+    auto initialized = clock_impl->state()->initialize_realtime_monitor();
+    if (!initialized)
+        return Result<std::unique_ptr<Clock>>::failure(std::move(initialized.error()));
     return context_->publish_created(
         operation, std::unique_ptr<Clock>(new Clock(std::move(clock_impl))));
 }

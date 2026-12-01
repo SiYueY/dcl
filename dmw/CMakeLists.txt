@@ -96,6 +96,7 @@ add_library(dmw SHARED
     src/type_identity.cpp
     src/arguments.cpp
     src/clock.cpp
+    src/impl/realtime_monitor.cpp
     src/impl/action_impl.cpp
     src/impl/action_goal_registry.cpp
     src/impl/context_impl.cpp
@@ -431,6 +432,17 @@ if(BUILD_TESTING)
     target_link_libraries(dmw_wait_set_wake_test PRIVATE dmw::dmw dmw_test_wake_fault)
     add_test(NAME dmw.wait_set_wake COMMAND dmw_wait_set_wake_test)
     set_tests_properties(dmw.wait_set_wake PROPERTIES LABELS "unit" TIMEOUT 30)
+    add_executable(dmw_realtime_clock_vm_test test/realtime_clock_vm_test.cpp)
+    target_include_directories(dmw_realtime_clock_vm_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(dmw_realtime_clock_vm_test PRIVATE dmw::dmw)
+    # Invoked only by the isolated VM qualification runner, never by CTest.
+    add_library(dmw_test_realtime_fault SHARED test/realtime_monitor_fault.cpp)
+    target_link_libraries(dmw_test_realtime_fault PRIVATE ${CMAKE_DL_LIBS})
+    add_executable(dmw_realtime_monitor_test test/realtime_monitor_test.cpp)
+    target_include_directories(dmw_realtime_monitor_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(dmw_realtime_monitor_test PRIVATE dmw::dmw dmw_test_realtime_fault)
+    add_test(NAME dmw.realtime_monitor COMMAND dmw_realtime_monitor_test)
+    set_tests_properties(dmw.realtime_monitor PROPERTIES LABELS "unit" TIMEOUT 30)
     add_executable(dmw_wait_set_claim_test test/wait_set_claim_test.cpp)
     target_include_directories(dmw_wait_set_claim_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(dmw_wait_set_claim_test PRIVATE dmw::dmw)
