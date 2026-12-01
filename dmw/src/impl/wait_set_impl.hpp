@@ -666,6 +666,10 @@ public:
                 // Do not clear the control wake for an unfinished mutation.
                 return Result<void>::success();
             }
+            if (poisoned_.load(std::memory_order_acquire) || context_->is_shutdown() ||
+                is_closing()) {
+                return Result<void>::success();
+            }
             std::lock_guard lock(native_mutex_);
             if (!wake_->clear_if_unchanged(observed_wake_generation))
                 return Result<void>::success();

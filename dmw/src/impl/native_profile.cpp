@@ -18,7 +18,7 @@ bool native_profile_enabled() noexcept { return DMW_USE_CONTROLLED_NATIVE_PROFIL
 
 bool native_profile_available() noexcept {
 #if DMW_USE_CONTROLLED_NATIVE_PROFILE
-    return dcl_fastdds_profile_v1() == 0x44434c000000000fULL;
+    return dcl_fastdds_profile_v1() == 0x44434c000000001fULL;
 #else
     return false;
 #endif

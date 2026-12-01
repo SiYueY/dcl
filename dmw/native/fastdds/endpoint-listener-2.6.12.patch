@@ -1,0 +1,158 @@
+diff --git a/src/cpp/fastdds/subscriber/DataReaderImpl.hpp b/src/cpp/fastdds/subscriber/DataReaderImpl.hpp
+--- a/src/cpp/fastdds/subscriber/DataReaderImpl.hpp
++++ b/src/cpp/fastdds/subscriber/DataReaderImpl.hpp
+@@ -21,6 +21,8 @@
+ #define _FASTRTPS_DATAREADERIMPL_HPP_
+ #ifndef DOXYGEN_SHOULD_SKIP_THIS_PUBLIC
+ 
++#include <mutex>
++
+ #include <fastdds/dds/core/LoanableCollection.hpp>
+ #include <fastdds/dds/core/LoanableSequence.hpp>
+ #include <fastdds/dds/core/status/StatusMask.hpp>
+@@ -246,6 +248,10 @@
+     ReturnCode_t set_listener(
+             DataReaderListener* listener);
+ 
++    ReturnCode_t set_listener(
++            DataReaderListener* listener,
++            const StatusMask& mask);
++
+     const DataReaderListener* get_listener() const;
+ 
+     /* TODO
+@@ -358,6 +364,7 @@
+ 
+     //!Listener
+     DataReaderListener* listener_ = nullptr;
++    mutable std::mutex listener_mutex_;
+ 
+     fastrtps::rtps::GUID_t guid_;
+ 
+diff --git a/src/cpp/fastdds/subscriber/DataReaderImpl.cpp b/src/cpp/fastdds/subscriber/DataReaderImpl.cpp
+--- a/src/cpp/fastdds/subscriber/DataReaderImpl.cpp
++++ b/src/cpp/fastdds/subscriber/DataReaderImpl.cpp
+@@ -1138,12 +1138,24 @@
+ ReturnCode_t DataReaderImpl::set_listener(
+         DataReaderListener* listener)
+ {
++    std::lock_guard<std::mutex> lock(listener_mutex_);
+     listener_ = listener;
+     return ReturnCode_t::RETCODE_OK;
+ }
+ 
++ReturnCode_t DataReaderImpl::set_listener(
++        DataReaderListener* listener,
++        const StatusMask& mask)
++{
++    std::lock_guard<std::mutex> lock(listener_mutex_);
++    listener_ = listener;
++    user_datareader_->status_mask_ = mask;
++    return ReturnCode_t::RETCODE_OK;
++}
++
+ const DataReaderListener* DataReaderImpl::get_listener() const
+ {
++    std::lock_guard<std::mutex> lock(listener_mutex_);
+     return listener_;
+ }
+ 
+@@ -1589,10 +1601,12 @@
+ DataReaderListener* DataReaderImpl::get_listener_for(
+         const StatusMask& status)
+ {
+-    if (listener_ != nullptr &&
+-            user_datareader_->get_status_mask().is_active(status))
+-    {
+-        return listener_;
++    {
++        std::lock_guard<std::mutex> lock(listener_mutex_);
++        if (listener_ != nullptr && user_datareader_->get_status_mask().is_active(status))
++        {
++            return listener_;
++        }
+     }
+     return subscriber_->get_listener_for(status);
+ }
+diff --git a/src/cpp/fastdds/subscriber/DataReader.cpp b/src/cpp/fastdds/subscriber/DataReader.cpp
+--- a/src/cpp/fastdds/subscriber/DataReader.cpp
++++ b/src/cpp/fastdds/subscriber/DataReader.cpp
+@@ -316,13 +316,7 @@
+         DataReaderListener* listener,
+         const StatusMask& mask)
+ {
+-    ReturnCode_t ret_val = impl_->set_listener(listener);
+-    if (ret_val == ReturnCode_t::RETCODE_OK)
+-    {
+-        status_mask_ = mask;
+-    }
+-
+-    return ret_val;
++    return impl_->set_listener(listener, mask);
+ }
+ 
+ const DataReaderListener* DataReader::get_listener() const
+diff --git a/src/cpp/fastdds/publisher/DataWriterImpl.hpp b/src/cpp/fastdds/publisher/DataWriterImpl.hpp
+--- a/src/cpp/fastdds/publisher/DataWriterImpl.hpp
++++ b/src/cpp/fastdds/publisher/DataWriterImpl.hpp
+@@ -267,6 +267,10 @@
+     ReturnCode_t set_listener(
+             DataWriterListener* listener);
+ 
++    ReturnCode_t set_listener(
++            DataWriterListener* listener,
++            const StatusMask& mask);
++
+     /**
+      * This operation can be used to retrieve the instance key that corresponds to an
+      * @ref eprosima::fastdds::dds::Entity::instance_handle_ "instance_handle".
+@@ -347,7 +351,7 @@
+     DataWriterListener* listener_ = nullptr;
+ 
+     //! Mutex to protect listener_
+-    std::mutex listener_mutex_;
++    mutable std::mutex listener_mutex_;
+ 
+     //!Listener to capture the events of the Writer
+     class InnerDataWriterListener : public fastrtps::rtps::WriterListener
+diff --git a/src/cpp/fastdds/publisher/DataWriterImpl.cpp b/src/cpp/fastdds/publisher/DataWriterImpl.cpp
+--- a/src/cpp/fastdds/publisher/DataWriterImpl.cpp
++++ b/src/cpp/fastdds/publisher/DataWriterImpl.cpp
+@@ -1060,8 +1060,19 @@
+     return ReturnCode_t::RETCODE_OK;
+ }
+ 
++ReturnCode_t DataWriterImpl::set_listener(
++        DataWriterListener* listener,
++        const StatusMask& mask)
++{
++    std::lock_guard<std::mutex> lock(listener_mutex_);
++    listener_ = listener;
++    user_datawriter_->status_mask_ = mask;
++    return ReturnCode_t::RETCODE_OK;
++}
++
+ const DataWriterListener* DataWriterImpl::get_listener() const
+ {
++    std::lock_guard<std::mutex> lock(listener_mutex_);
+     return listener_;
+ }
+ 
+diff --git a/src/cpp/fastdds/publisher/DataWriter.cpp b/src/cpp/fastdds/publisher/DataWriter.cpp
+--- a/src/cpp/fastdds/publisher/DataWriter.cpp
++++ b/src/cpp/fastdds/publisher/DataWriter.cpp
+@@ -251,13 +251,7 @@
+         DataWriterListener* listener,
+         const StatusMask& mask)
+ {
+-    ReturnCode_t ret_val = impl_->set_listener(listener);
+-    if (ret_val == ReturnCode_t::RETCODE_OK)
+-    {
+-        status_mask_ = mask;
+-    }
+-
+-    return ret_val;
++    return impl_->set_listener(listener, mask);
+ }
+ 
+ const DataWriterListener* DataWriter::get_listener() const

@@ -10,7 +10,7 @@
 +extern "C" RTPS_DllAPI std::uint64_t dcl_fastdds_profile_v1() noexcept
 +{
 +    // Custom payload pools, InfoTS, capacity isolation, participant callback drain.
-+    return 0x44434c000000000fULL;
++    return 0x44434c000000001fULL;
 +}
 --- a/src/cpp/rtps/history/TopicPayloadPoolRegistry_impl/TopicPayloadPoolRegistry.hpp
 +++ b/src/cpp/rtps/history/TopicPayloadPoolRegistry_impl/TopicPayloadPoolRegistry.hpp

@@ -117,6 +117,12 @@ Result<WaitResult> WaitSet::Impl::wait(WaitTimeout timeout) {
     while (true) {
         auto repaired = context->repair_control_guard_if_needed();
         if (!repaired) return Result<WaitResult>::failure(std::move(repaired.error()));
+        const auto observed_topology = context->topology_generation();
+        // Capture the wake generation before checking terminal/poison state or
+        // waitable readiness so a notification from a concurrent poison,
+        // shutdown, close, or trigger cannot be cleared before native wait.
+        const auto observed_wake_generation =
+            context->wake_->generation.load(std::memory_order_acquire);
         if (context->poisoned_.load(std::memory_order_acquire))
             return Result<WaitResult>::failure(
                 Error(ErrorCode::DDSError, "WaitSet topology is poisoned"));
@@ -129,12 +135,6 @@ Result<WaitResult> WaitSet::Impl::wait(WaitTimeout timeout) {
                 Error(ErrorCode::ParentDestroyed, "WaitSet is closing"));
         }
 
-        const auto observed_topology = context->topology_generation();
-        // A notification that arrives after this observation must not be
-        // cleared before native wait starts.  This closes the final lost-wake
-        // window for logical GuardConditions, which have no native condition.
-        const auto observed_wake_generation =
-            context->wake_->generation.load(std::memory_order_acquire);
         const auto snapshot = context->snapshot();
         std::vector<ReadyWaitable> registrations;
         std::vector<std::pair<std::shared_ptr<impl::Registration>, std::uint64_t>>

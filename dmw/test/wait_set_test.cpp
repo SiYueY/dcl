@@ -71,6 +71,71 @@ void assert_ready_for(
     assert(wait_result.value().ready().front().registration == registration);
 }
 
+void native_events(dmw::Context& context, dmw::Node& node, const dmw::MessageType& type) {
+    dmw::Qos qos;
+    assert(qos.set_deadline(dmw::QosDuration::finite(20ms).value()));
+    auto publisher = node.create_publisher(type, "/wait_set_native_event", qos);
+    auto subscriber = node.create_subscriber(type, "/wait_set_native_event", qos);
+    assert(publisher && subscriber);
+    auto first = publisher.value()->create_event(dmw::EventType::OfferedDeadlineMissed);
+    auto second = publisher.value()->create_event(dmw::EventType::OfferedDeadlineMissed);
+    auto received = subscriber.value()->create_event(dmw::EventType::RequestedDeadlineMissed);
+    auto wait_set = context.create_wait_set();
+    assert(first && second && received && wait_set);
+    const auto first_token = wait_set.value()->add(*first.value());
+    const auto second_token = wait_set.value()->add(*second.value());
+    const auto received_token = wait_set.value()->add(*received.value());
+    assert(first_token && second_token && received_token);
+    assert(wait_until([&] {
+        auto readers = publisher.value()->matched_subscriber_count();
+        auto writers = subscriber.value()->matched_publisher_count();
+        return readers && readers.value() != 0 && writers && writers.value() != 0;
+    }));
+    const int sample = 42;
+    assert(publisher.value()->write(&sample));
+    bool observed[3]{};
+    const auto limit = std::chrono::steady_clock::now() + 2s;
+    while ((!observed[0] || !observed[1] || !observed[2]) &&
+           std::chrono::steady_clock::now() < limit) {
+        const auto ready = wait_set.value()->wait(dmw::WaitTimeout::finite(100ms).value());
+        assert(ready);
+        for (const auto& item : ready.value().ready()) {
+            dmw::Event* event = nullptr;
+            unsigned index = 0;
+            if (item.registration == first_token.value()) {
+                event = first.value().get();
+                index = 0;
+            }
+            if (item.registration == second_token.value()) {
+                event = second.value().get();
+                index = 1;
+            }
+            if (item.registration == received_token.value()) {
+                event = received.value().get();
+                index = 2;
+            }
+            assert(event);
+            dmw::EventInfo info;
+            const auto taken = event->take(info);
+            assert(taken && taken.value());
+            const auto& deadline = std::get<dmw::DeadlineMissedInfo>(info);
+            assert(deadline.total_count > 0 && deadline.total_count_change > 0);
+            observed[index] = true;
+        }
+    }
+    assert(observed[0] && observed[1] && observed[2]);
+    publisher.value().reset();
+    subscriber.value().reset();
+    dmw::EventInfo sentinel = dmw::MessageLostInfo{123, 45};
+    const auto after_close = first.value()->take(sentinel);
+    assert(!after_close && after_close.error().code() == dmw::ErrorCode::ParentDestroyed);
+    assert(std::get<dmw::MessageLostInfo>(sentinel).total_count == 123);
+    const auto stale = wait_set.value()->remove(received_token.value());
+    assert(!stale && stale.error().code() == dmw::ErrorCode::NotRegistered);
+    const auto empty = wait_set.value()->wait(dmw::WaitTimeout::poll());
+    assert(empty && empty.value().status() == dmw::WaitStatus::Timeout);
+}
+
 void detach_fault(unsigned mode) {
     dmw::ContextOptions options;
     options.domain_id = 186;
@@ -172,6 +237,7 @@ int main(int argc, char** argv) {
     assert(type);
     auto node = context.value()->create_node(dmw::NodeOptions{"wait_set_topology"});
     assert(node);
+    native_events(*context.value(), *node.value(), type.value());
     // An attach may mutate the native WaitSet before returning an error or
     // throwing. Rollback must conclusively detach before dropping ownership;
     // a retry on the same reader must not inherit an orphaned condition.
