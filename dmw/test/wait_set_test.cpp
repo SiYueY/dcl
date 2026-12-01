@@ -1,4 +1,5 @@
 #include <cassert>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <future>
@@ -70,10 +71,55 @@ void assert_ready_for(
     assert(wait_result.value().ready().front().registration == registration);
 }
 
+void detach_fault(unsigned mode) {
+    dmw::ContextOptions options;
+    options.domain_id = 186;
+    auto context = dmw::Context::create(options);
+    assert(context);
+    auto node = context.value()->create_node(dmw::NodeOptions{"detach_fault"});
+    auto type = dmw::fastdds::create_message_type<IntTopicDataType, int>();
+    assert(node && type);
+    auto reader = node.value()->create_subscriber(type.value(), "/detach_fault", dmw::Qos{});
+    auto waiter = context.value()->create_wait_set();
+    assert(reader && waiter);
+    auto token = waiter.value()->add(*reader.value());
+    assert(token);
+    auto active = std::async(
+        std::launch::async, [&] { return waiter.value()->wait(dmw::WaitTimeout::infinite()); });
+    dmw_test_wake_fault(mode);
+    const auto removed = waiter.value()->remove(token.value());
+    assert(!removed && removed.error().code() == dmw::ErrorCode::DDSError);
+    assert(active.wait_for(2s) == std::future_status::ready);
+    const auto failed = active.get();
+    assert(!failed && failed.error().code() == dmw::ErrorCode::DDSError);
+    // Closing the reader cannot delete native memory behind an unconfirmed
+    // condition reference. It transfers the whole native root to its safety
+    // owner and closes admission instead of releasing the uncertain reader.
+    reader.value().reset();
+    const auto outcome = context.value()->shutdown_info();
+    assert(outcome.state == dmw::ShutdownState::FaultRetained);
+    assert(outcome.retained_native_roots == 1);
+    assert(outcome.first_error && outcome.first_error->code() == dmw::ErrorCode::DDSError);
+    assert(!context.value()->create_clock(dmw::ClockType::Steady));
+    waiter.value().reset();
+    node.value().reset();
+    assert(!context.value()->shutdown());
+    assert(!context.value()->finalize());
+    context.value().reset();
+    // Deliberate process-lifetime native quarantine is inspected above;
+    // no global DDS teardown is allowed to reclaim its retained references.
+    std::_Exit(EXIT_SUCCESS);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (std::getenv("DMW_ENABLE_DDS_INTEGRATION") == nullptr) return 0;
+    if (argc == 2) {
+        const auto mode = static_cast<unsigned>(std::strtoul(argv[1], nullptr, 10));
+        assert(mode >= 5 && mode <= 8);
+        detach_fault(mode);
+    }
 
     dmw::ContextOptions options;
     options.participant_name = "dmw-wait-set-test";
@@ -250,6 +296,38 @@ int main() {
     auto reused_token = wait_set.value()->add(*exclusive_guard.value());
     assert(reused_token);
     assert(wait_set.value()->remove(reused_token.value()));
+
+    // Topology/control notifications recheck readiness without extending a
+    // finite caller deadline, even while another thread continually mutates.
+    auto deadline_wait_set = context.value()->create_wait_set();
+    auto deadline_guard = context.value()->create_guard_condition();
+    assert(deadline_wait_set && deadline_guard);
+    std::atomic<bool> stop_mutations{false};
+    std::promise<void> mutation_started;
+    auto started = mutation_started.get_future();
+    std::thread mutator([&] {
+        bool first = true;
+        while (!stop_mutations.load()) {
+            const auto token = deadline_wait_set.value()->add(*deadline_guard.value());
+            assert(token);
+            if (first) {
+                mutation_started.set_value();
+                first = false;
+            }
+            assert(deadline_wait_set.value()->remove(token.value()));
+        }
+    });
+    started.wait();
+    auto bounded_wait = std::async(std::launch::async, [&] {
+        return deadline_wait_set.value()->wait(dmw::WaitTimeout::finite(40ms).value());
+    });
+    const auto bounded = bounded_wait.wait_for(500ms);
+    stop_mutations.store(true);
+    mutator.join();
+    const auto timed_out = bounded_wait.get();
+    assert(bounded == std::future_status::ready);
+    assert(timed_out && timed_out.value().status() == dmw::WaitStatus::Timeout);
+    assert(timed_out.value().ready().empty());
 
     auto shutdown_wait_set = context.value()->create_wait_set();
     assert(shutdown_wait_set);

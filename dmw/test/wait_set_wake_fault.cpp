@@ -51,4 +51,17 @@ ReturnCode_t WaitSet::attach_condition(const Condition& condition) {
     return result;
 }
 
+ReturnCode_t WaitSet::detach_condition(const Condition& condition) {
+    const auto armed = mode.load();
+    if (armed == 5) return ReturnCode_t::RETCODE_ERROR;
+    if (armed == 7) throw std::bad_alloc();
+    using Function = ReturnCode_t (*)(WaitSet*, const Condition&);
+    static const auto real =
+        original<Function>("_ZN8eprosima7fastdds3dds7WaitSet16detach_conditionERKNS1_9ConditionE");
+    const auto result = real(this, condition);
+    if (armed == 6) return ReturnCode_t::RETCODE_ERROR;
+    if (armed == 8) throw std::bad_alloc();
+    return result;
+}
+
 }  // namespace eprosima::fastdds::dds

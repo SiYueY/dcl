@@ -105,11 +105,18 @@ int main() {
     guard_registration->kind = dmw::WaitableKind::GuardCondition;
     assert(guard->trigger());
     const auto generation = state->topology_generation();
-    assert(guard_registration->ready_mask() != 0);
+    std::uint64_t observed_guard = 0;
+    assert(guard_registration->ready_mask(&observed_guard) != 0);
     state->topology_generation_.fetch_add(1);
-    const std::vector<std::shared_ptr<Registration>> ready{guard_registration};
+    std::vector<std::pair<std::shared_ptr<Registration>, std::uint64_t>> ready{
+        {guard_registration, observed_guard}};
     assert(!state->commit_ready(ready, generation));
     assert(guard_registration->ready_mask() != 0);
+    // A trigger after this readiness snapshot belongs to a later consume.
+    assert(guard->trigger());
+    assert(state->commit_ready(ready, state->topology_generation()));
+    assert(guard_registration->ready_mask(&observed_guard) != 0);
+    ready.front().second = observed_guard;
     assert(state->commit_ready(ready, state->topology_generation()));
     assert(guard_registration->ready_mask() == 0);
     // Closing a WaitSet must drain an in-flight registration publication.
@@ -146,4 +153,23 @@ int main() {
     draining->publish(RegistrationPhase::Detached);
     assert(joined.get());
     assert(!drained_state->detach(draining, false));
+    // A pending native topology mutation must not make a finite caller wait
+    // indefinitely for the handoff. Release it even if the timed assertion
+    // fails, so a regression reports failure rather than hanging cleanup.
+    auto deadline_state = std::make_shared<WaitSetState>(context, 4);
+    {
+        std::lock_guard lock(deadline_state->topology_handoff_mutex_);
+        deadline_state->active_topology_mutations_ = 1;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(40);
+    auto timed = std::async(
+        std::launch::async, [&] { return deadline_state->wait_for_notification(deadline, 0); });
+    const auto bounded = timed.wait_for(std::chrono::milliseconds(500));
+    {
+        std::lock_guard lock(deadline_state->topology_handoff_mutex_);
+        deadline_state->active_topology_mutations_ = 0;
+    }
+    deadline_state->topology_handoff_cv_.notify_all();
+    assert(timed.get());
+    assert(bounded == std::future_status::ready);
 }

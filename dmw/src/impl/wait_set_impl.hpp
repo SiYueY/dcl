@@ -232,13 +232,14 @@ struct Registration {
 
     /// Observe readiness without consuming a GuardCondition. The wait owner
     /// commits triggers only after validating its complete topology snapshot.
-    std::uint32_t ready_mask() noexcept {
+    std::uint32_t ready_mask(std::uint64_t* observed_guard = nullptr) noexcept {
         if (guard) {
             if (kind == WaitableKind::Event) {
                 return guard->pending.load(std::memory_order_acquire) ? kWaitableReadyBit : 0U;
             }
-            return guard->trigger_generation.load(std::memory_order_acquire) !=
-                           guard->consumed_generation.load(std::memory_order_acquire)
+            const auto triggered = guard->trigger_generation.load(std::memory_order_acquire);
+            if (observed_guard) *observed_guard = triggered;
+            return triggered != guard->consumed_generation.load(std::memory_order_acquire)
                        ? kWaitableReadyBit
                        : 0U;
         }
@@ -454,15 +455,22 @@ public:
         return Result<std::uint64_t>::success(registration->id);
     }
 
-    bool remove(std::uint64_t id, WaitableKind kind) noexcept {
+    Result<void> remove(std::uint64_t id, WaitableKind kind) {
         std::shared_ptr<Registration> registration;
         {
             std::lock_guard lock(mutex_);
             const auto found = registrations_.find(id);
-            if (found == registrations_.end() || found->second->kind != kind) return false;
+            if (found == registrations_.end() || found->second->kind != kind)
+                return Result<void>::failure(
+                    Error(ErrorCode::NotRegistered, "WaitSet registration is stale"));
             registration = found->second;
         }
-        return detach(registration, false);
+        if (detach(registration, false)) return Result<void>::success();
+        if (poisoned_.load(std::memory_order_acquire))
+            return Result<void>::failure(
+                Error(ErrorCode::DDSError, "Native WaitSet detach was not confirmed"));
+        return Result<void>::failure(
+            Error(ErrorCode::NotRegistered, "WaitSet registration is stale"));
     }
 
     Result<void> set_interest(std::uint64_t id, WaitableKind kind, std::uint32_t mask) {
@@ -646,58 +654,50 @@ public:
     }
 
     Result<void> wait_for_notification(
-        const eprosima::fastrtps::Duration_t& timeout, std::uint64_t observed_wake_generation) {
+        std::chrono::steady_clock::time_point deadline, std::uint64_t observed_wake_generation) {
         eprosima::fastdds::dds::ConditionSeq active_conditions;
         eprosima::fastrtps::types::ReturnCode_t result;
         {
-            // Clearing an already-observed control wake and entering the next
-            // native wait must be ordered with topology mutation publication.
-            // Otherwise a mutator can notify, block on native_mutex_, and have
-            // its wake cleared before it reconciles the native WaitSet.
             std::unique_lock topology_lock(topology_handoff_mutex_);
-            topology_handoff_cv_.wait(
-                topology_lock, [this] { return active_topology_mutations_ == 0; });
-            std::lock_guard lock(native_mutex_);
-            if (!wake_->clear_if_unchanged(observed_wake_generation)) {
+            const auto reconciled = [this] { return active_topology_mutations_ == 0; };
+            if (deadline == std::chrono::steady_clock::time_point::max()) {
+                topology_handoff_cv_.wait(topology_lock, reconciled);
+            } else if (!topology_handoff_cv_.wait_until(topology_lock, deadline, reconciled)) {
+                // Do not clear the control wake for an unfinished mutation.
                 return Result<void>::success();
             }
+            std::lock_guard lock(native_mutex_);
+            if (!wake_->clear_if_unchanged(observed_wake_generation))
+                return Result<void>::success();
             topology_lock.unlock();
+            auto timeout = eprosima::fastrtps::c_TimeInfinite;
+            if (deadline != std::chrono::steady_clock::time_point::max()) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) return Result<void>::success();
+                // Recompute after the handoff; its duration must not extend
+                // the caller's absolute deadline. Clamp only the native slice.
+                const auto max_native =
+                    std::chrono::seconds(std::numeric_limits<std::int32_t>::max());
+                const auto remaining = std::min(
+                    deadline - now,
+                    std::chrono::duration_cast<std::chrono::steady_clock::duration>(max_native));
+                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(remaining);
+                constexpr std::int64_t kNanosPerSecond = 1000000000LL;
+                timeout = eprosima::fastrtps::Duration_t(
+                    static_cast<std::int32_t>(ns.count() / kNanosPerSecond),
+                    static_cast<std::uint32_t>(ns.count() % kNanosPerSecond));
+            }
             result = native_wait_set_.wait(active_conditions, timeout);
         }
         if (result == eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK ||
-            result == eprosima::fastrtps::types::ReturnCode_t::RETCODE_TIMEOUT) {
+            result == eprosima::fastrtps::types::ReturnCode_t::RETCODE_TIMEOUT)
             return Result<void>::success();
-        }
         return Result<void>::failure(impl::to_error(result, "Fast DDS WaitSet wait failed"));
     }
 
-    Result<void> wait_for_notification(
-        std::chrono::steady_clock::duration timeout, std::uint64_t observed_wake_generation) {
-        if (timeout <= std::chrono::steady_clock::duration::zero()) {
-            return wait_for_notification(
-                eprosima::fastrtps::Duration_t(0, 0), observed_wake_generation);
-        }
-
-        // Fast DDS Duration_t stores seconds in int32_t.  Clamp one native
-        // wait slice instead of narrowing a larger public timeout; the caller
-        // keeps the original absolute deadline and re-enters this function if
-        // the slice expires.
-        const auto max_native_wait =
-            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                std::chrono::seconds(std::numeric_limits<std::int32_t>::max()) +
-                std::chrono::nanoseconds(999999999));
-        const auto clamped = std::min(timeout, max_native_wait);
-        const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(clamped);
-        constexpr std::int64_t kNanosecondsPerSecond = 1000000000LL;
-        const auto seconds = nanoseconds.count() / kNanosecondsPerSecond;
-        const auto subsecond = nanoseconds.count() % kNanosecondsPerSecond;
-        const eprosima::fastrtps::Duration_t duration(
-            static_cast<std::int32_t>(seconds), static_cast<std::uint32_t>(subsecond));
-        return wait_for_notification(duration, observed_wake_generation);
-    }
-
     Result<void> wait_for_notification(std::uint64_t observed_wake_generation) {
-        return wait_for_notification(eprosima::fastrtps::c_TimeInfinite, observed_wake_generation);
+        return wait_for_notification(
+            std::chrono::steady_clock::time_point::max(), observed_wake_generation);
     }
 
     Result<void> repair_control_guard_if_needed() {
@@ -842,16 +842,17 @@ public:
     }
 
     bool commit_ready(
-        const std::vector<std::shared_ptr<Registration>>& ready,
+        const std::vector<std::pair<std::shared_ptr<Registration>, std::uint64_t>>& ready,
         std::uint64_t observed_topology) noexcept {
         std::lock_guard lock(topology_handoff_mutex_);
         if (active_topology_mutations_ != 0 || topology_generation() != observed_topology)
             return false;
         // begin_wait() guarantees one consumer. No allocation or topology
         // mutation may intervene between validation and consuming triggers.
-        for (const auto& registration : ready) {
+        for (const auto& candidate : ready) {
+            const auto& registration = candidate.first;
             if (registration->guard && registration->kind != WaitableKind::Event)
-                (void)registration->guard->consume_trigger();
+                (void)registration->guard->consume_trigger(candidate.second);
         }
         return true;
     }

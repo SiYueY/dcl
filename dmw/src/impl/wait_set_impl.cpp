@@ -87,18 +87,15 @@ Result<void> WaitSet::Impl::remove(WaitableRegistration registration) {
     if (!operation) {
         return Result<void>::failure(Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
-    if (!context->remove(registration.registration_id_, registration.kind_)) {
-        return Result<void>::failure(
-            Error(ErrorCode::NotRegistered, "WaitSet registration is stale"));
-    }
-    return Result<void>::success();
+    return context->remove(registration.registration_id_, registration.kind_);
 }
 
 Result<void> WaitSet::Impl::set_interest(
     WaitableRegistration registration, std::uint32_t detail_mask) {
     const auto context = context_;
     if (!registration.valid() || registration.wait_set_id_ != context->wait_set_id_)
-        return Result<void>::failure(Error(ErrorCode::NotRegistered, "Registration is stale"));
+        return Result<void>::failure(
+            Error(ErrorCode::InvalidArgument, "Registration belongs to another WaitSet"));
     const auto operation = context->context_->try_acquire_operation();
     if (!operation)
         return Result<void>::failure(Error(ErrorCode::ContextShutdown, "Context is shut down"));
@@ -120,6 +117,9 @@ Result<WaitResult> WaitSet::Impl::wait(WaitTimeout timeout) {
     while (true) {
         auto repaired = context->repair_control_guard_if_needed();
         if (!repaired) return Result<WaitResult>::failure(std::move(repaired.error()));
+        if (context->poisoned_.load(std::memory_order_acquire))
+            return Result<WaitResult>::failure(
+                Error(ErrorCode::DDSError, "WaitSet topology is poisoned"));
         if (context->context_->is_shutdown()) {
             return Result<WaitResult>::failure(
                 Error(ErrorCode::ContextShutdown, "Context is shut down"));
@@ -137,7 +137,8 @@ Result<WaitResult> WaitSet::Impl::wait(WaitTimeout timeout) {
             context->wake_->generation.load(std::memory_order_acquire);
         const auto snapshot = context->snapshot();
         std::vector<ReadyWaitable> registrations;
-        std::vector<std::shared_ptr<impl::Registration>> ready_registrations;
+        std::vector<std::pair<std::shared_ptr<impl::Registration>, std::uint64_t>>
+            ready_registrations;
         for (const auto& registration : snapshot) {
             if (registration->timer && !registration->timer->clock()->realtime_available())
                 return Result<WaitResult>::failure(
@@ -146,20 +147,20 @@ Result<WaitResult> WaitSet::Impl::wait(WaitTimeout timeout) {
                 context->detach(registration);
                 continue;
             }
-            const auto detail = registration->ready_mask();
+            std::uint64_t guard_generation = 0;
+            const auto detail = registration->ready_mask(&guard_generation);
             if (detail == 0) continue;
-            ready_registrations.push_back(registration);
+            ready_registrations.emplace_back(registration, guard_generation);
             registrations.push_back(ReadyWaitable{
                 WaitableRegistration(context->wait_set_id_, registration->id, registration->kind),
                 registration->kind, detail});
         }
         // Do not expose a readiness set assembled across a topology change
         // (notably Server available↔full reader detach/reattach).
-        if (context->topology_generation() != observed_topology) continue;
-        if (!registrations.empty()) {
-            if (!context->commit_ready(ready_registrations, observed_topology)) continue;
+        const bool stable = context->topology_generation() == observed_topology;
+        if (stable && !registrations.empty() &&
+            context->commit_ready(ready_registrations, observed_topology))
             return Result<WaitResult>::success(WaitResult::ready(std::move(registrations)));
-        }
         if (timeout.kind() == WaitTimeout::Kind::Poll) {
             return Result<WaitResult>::success(WaitResult::timeout());
         }
@@ -167,6 +168,9 @@ Result<WaitResult> WaitSet::Impl::wait(WaitTimeout timeout) {
             std::chrono::steady_clock::now() >= deadline) {
             return Result<WaitResult>::success(WaitResult::timeout());
         }
+
+        // Even continuous topology retries must reach the caller deadline.
+        if (!stable || !registrations.empty()) continue;
 
         // Fold the earliest Clock-bound Timer deadline into the native wait so
         // a timer wakes an otherwise infinite wait without a polling slice.
@@ -188,19 +192,7 @@ Result<WaitResult> WaitSet::Impl::wait(WaitTimeout timeout) {
         }
 
         if (context->topology_generation() != observed_topology) continue;
-        Result<void> wake = Result<void>::success();
-        if (native_deadline != std::chrono::steady_clock::time_point::max()) {
-            const auto remaining = native_deadline - std::chrono::steady_clock::now();
-            if (remaining <= std::chrono::steady_clock::duration::zero()) {
-                // A ROS/System clock jump moved the runtime deadline after it
-                // was computed.  Re-evaluate instead of blocking on a stale
-                // deadline; the next iteration recomputes it from the clock.
-                continue;
-            }
-            wake = context->wait_for_notification(remaining, observed_wake_generation);
-        } else {
-            wake = context->wait_for_notification(observed_wake_generation);
-        }
+        auto wake = context->wait_for_notification(native_deadline, observed_wake_generation);
         if (!wake) {
             return Result<WaitResult>::failure(wake.error());
         }

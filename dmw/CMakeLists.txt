@@ -550,6 +550,13 @@ if(BUILD_TESTING)
     )
 
     if(DMW_ENABLE_DDS_INTEGRATION_TESTS)
+        foreach(detach_fault RANGE 5 8)
+            add_test(NAME dmw.wait_set_detach_fault.${detach_fault}
+                     COMMAND dmw_wait_set_test ${detach_fault})
+            set_tests_properties(dmw.wait_set_detach_fault.${detach_fault} PROPERTIES
+                ENVIRONMENT "DMW_ENABLE_DDS_INTEGRATION=1"
+                LABELS "integration;native-fault" TIMEOUT 10)
+        endforeach()
         add_executable(dmw_interop_peer test/interop_peer.cpp)
         target_link_libraries(dmw_interop_peer PRIVATE dmw::fastdds_binding)
 

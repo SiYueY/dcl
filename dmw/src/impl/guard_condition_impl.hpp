@@ -28,13 +28,12 @@ public:
 
     Result<void> trigger();
 
-    bool consume_trigger() noexcept {
+    bool consume_trigger(std::uint64_t observed) noexcept {
         auto consumed = consumed_generation.load(std::memory_order_acquire);
         while (true) {
-            const auto triggered = trigger_generation.load(std::memory_order_acquire);
-            if (consumed == triggered) return false;
+            if (consumed >= observed) return false;
             if (consumed_generation.compare_exchange_weak(
-                    consumed, triggered, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    consumed, observed, std::memory_order_acq_rel, std::memory_order_acquire)) {
                 pending.store(false, std::memory_order_release);
                 return true;
             }
