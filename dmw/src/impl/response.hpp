@@ -41,7 +41,7 @@ class ResponseState : public std::enable_shared_from_this<ResponseState> {
 public:
     /// Removed is terminal for an exact response reader: writing a response
     /// after its reader has disappeared is neither useful nor required.
-    enum class TargetStatus { Ready, Removed, TimedOut, Unavailable };
+    enum class TargetStatus { Ready, Removed, TimedOut, Unavailable, Shutdown };
 
     explicit ResponseState(std::weak_ptr<DiscoveryGraph> graph = {}) noexcept
     : graph_(std::move(graph)) {}
@@ -92,12 +92,15 @@ public:
                 readers_.begin(), readers_.end(),
                 [&reader](const ReaderCount& candidate) { return candidate.guid == reader; });
         };
+        if (shutdown_) return TargetStatus::Shutdown;
         if (degraded_) return TargetStatus::Unavailable;
         while (true) {
+            if (shutdown_) return TargetStatus::Shutdown;
             if (degraded_ || status == TargetStatus::Unavailable) return TargetStatus::Unavailable;
             if (status == TargetStatus::Removed) return TargetStatus::Removed;
             if (ready()) return TargetStatus::Ready;
             if (cv_.wait_until(lock, deadline) == std::cv_status::timeout) {
+                if (shutdown_) return TargetStatus::Shutdown;
                 return TargetStatus::TimedOut;
             }
             lock.unlock();
@@ -112,6 +115,7 @@ public:
     TargetStatus check_target(const eprosima::fastrtps::rtps::GUID_t& reader) const noexcept {
         const auto status = target_status(reader);
         std::lock_guard lock(mutex_);
+        if (shutdown_) return TargetStatus::Shutdown;
         if (degraded_ || status == TargetStatus::Unavailable) return TargetStatus::Unavailable;
         if (status == TargetStatus::Removed) return TargetStatus::Removed;
         return std::any_of(
@@ -125,6 +129,12 @@ public:
         std::lock_guard lock(mutex_);
         degraded_ = true;
         readers_.clear();
+        cv_.notify_all();
+    }
+
+    void notify_shutdown() noexcept {
+        std::lock_guard lock(mutex_);
+        shutdown_ = true;
         cv_.notify_all();
     }
 
@@ -159,6 +169,7 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     bool degraded_{false};
+    bool shutdown_{false};
     std::vector<ReaderCount> readers_;
     std::weak_ptr<DiscoveryGraph> graph_;
     DiscoveryGraph::Subscription subscription_;

@@ -195,7 +195,7 @@ int main() {
     assert(peer_subscriber);
     assert(peer_subscriber.value()->topic_name() == "/remap/output");
     auto peer_client = peer_node.value()->create_client(
-        service_type, "new_service", dmw::Qos::ros2_services_default(), {});
+        service_type, "new_service", dmw::Qos::ros2_services_default());
     assert(peer_client);
     assert(peer_client.value()->service_name() == "/remap/new_service");
     wait_for_service(*peer_client.value());

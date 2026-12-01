@@ -164,6 +164,23 @@ int main() {
         assert(service_timeout);
         const auto available = dmw_client.value()->wait_for_service(service_timeout.value());
         assert(available && available.value());
+        // Wait for same-version ROS 2 graph metadata association so bidirectional
+        // EDP matching has settled on Volatile Jazzy endpoints before single-shot write.
+        assert(wait_until([&] {
+            rclcpp::spin_some(ros_node);
+            const auto snap = context.value()->graph_snapshot();
+            assert(snap);
+            for (const auto& service : snap.value().services) {
+                if (service.service_name != kDmwClientService) continue;
+                for (const auto& endpoint : service.endpoints) {
+                    if (endpoint.kind == dmw::ServiceEndpointKind::Server &&
+                        !endpoint.node_name.empty()) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }));
 
         Request request;
         request.data = true;

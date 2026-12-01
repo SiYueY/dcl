@@ -79,8 +79,8 @@ Result<std::unique_ptr<Subscriber>> Node::create_subscriber(
 }
 
 Result<std::unique_ptr<Client>> Node::create_client(
-    const ServiceType& type, std::string_view name, const Qos& qos, const ClientOptions& options) {
-    return impl_->create_client(type, name, qos, options);
+    const ServiceType& type, std::string_view name, const Qos& qos) {
+    return impl_->create_client(type, name, qos);
 }
 
 Result<std::unique_ptr<Server>> Node::create_server(

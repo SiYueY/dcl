@@ -18,12 +18,13 @@
 
 #include "impl/lock_rank.hpp"
 #include "impl/discovery_graph.hpp"
+#include "impl/logical_wait_observer.hpp"
 
 namespace dmw {
 
 namespace impl {
 
-/// Tracks request and response endpoint observations by remote participant.
+/// Tracks matched request readers and response writers by remote endpoint GUID.
 class RequestState {
 public:
     explicit RequestState(
@@ -36,23 +37,28 @@ public:
       response_topic_(std::move(response_topic)),
       response_type_(std::move(response_type)),
       require_node_association_(require_node_association) {}
+
+    void set_wake_observer(std::weak_ptr<LogicalWaitObserver> observer) noexcept {
+        std::lock_guard lock(mutex_);
+        wake_observer_ = std::move(observer);
+    }
+
     void observe_request_reader(
         const eprosima::fastdds::dds::InstanceHandle_t& handle, std::int32_t change) {
-        update(request_participants_, handle, change);
+        update(request_endpoints_, handle, change);
     }
 
     void observe_response_writer(
         const eprosima::fastdds::dds::InstanceHandle_t& handle, std::int32_t change) {
-        update(response_participants_, handle, change);
+        update(response_endpoints_, handle, change);
     }
 
     bool is_available() const {
         // Do not hold the request-state lock while entering the discovery
-        // graph.  It has a lower rank, and a
-        // DDS callback is deliberately only a local snapshot rather than
-        // discovery authority.
-        std::vector<ParticipantCount> requests;
-        std::vector<ParticipantCount> responses;
+        // graph.  It has a lower rank, and a DDS callback is deliberately only
+        // a local snapshot rather than discovery authority.
+        std::vector<EndpointCount> requests;
+        std::vector<EndpointCount> responses;
         std::weak_ptr<DiscoveryGraph> graph;
         std::string request_topic;
         std::string request_type;
@@ -61,8 +67,8 @@ public:
         {
             std::lock_guard lock(mutex_);
             if (degraded_) return false;
-            requests = request_participants_;
-            responses = response_participants_;
+            requests = request_endpoints_;
+            responses = response_endpoints_;
             graph = graph_;
             request_topic = request_topic_;
             request_type = request_type_;
@@ -72,26 +78,37 @@ public:
 
         const auto discovery = graph.lock();
         if (discovery && discovery->health() != DiscoveryHealth::Healthy) return false;
+
+        // Collect unique participant prefixes that have at least one matched
+        // request reader AND at least one matched response writer.
+        std::vector<GuidPrefix> candidate_prefixes;
         for (const auto& request : requests) {
-            const auto response = std::find_if(
-                responses.begin(), responses.end(), [&request](const ParticipantCount& candidate) {
-                    return candidate.prefix == request.prefix;
-                });
-            if (response == responses.end() || request.count != response->count) continue;
-            if (discovery) {
-                const auto pairing = discovery->service(
-                    request.prefix, request_topic, request_type, response_topic, response_type,
-                    require_node_association_);
-                if (pairing == ServiceState::Unavailable) return false;
-                if (pairing == ServiceState::Incomplete || pairing == ServiceState::Unknown)
-                    continue;
-                if (pairing == ServiceState::Complete) return true;
-                // Once endpoint discovery is installed, a DDS callback
-                // alone is not authority for service availability.  Wait for
-                // the exact request-reader/response-writer graph commit.
+            const auto& prefix = request.guid.guidPrefix;
+            if (std::find(candidate_prefixes.begin(), candidate_prefixes.end(), prefix) !=
+                candidate_prefixes.end()) {
                 continue;
             }
-            return true;
+            const bool has_response = std::any_of(
+                responses.begin(), responses.end(),
+                [&prefix](const EndpointCount& value) { return value.guid.guidPrefix == prefix; });
+            if (has_response) candidate_prefixes.push_back(prefix);
+        }
+
+        for (const auto& prefix : candidate_prefixes) {
+            if (!discovery) return true;
+            std::vector<eprosima::fastrtps::rtps::GUID_t> matched_req;
+            for (const auto& value : requests) {
+                if (value.guid.guidPrefix == prefix) matched_req.push_back(value.guid);
+            }
+            std::vector<eprosima::fastrtps::rtps::GUID_t> matched_resp;
+            for (const auto& value : responses) {
+                if (value.guid.guidPrefix == prefix) matched_resp.push_back(value.guid);
+            }
+            const auto pairing = discovery->service(
+                prefix, request_topic, request_type, response_topic, response_type,
+                require_node_association_, &matched_req, &matched_resp);
+            if (pairing == ServiceState::Unavailable) return false;
+            if (pairing == ServiceState::Complete) return true;
         }
         return false;
     }
@@ -103,52 +120,65 @@ public:
     }
 
     void degrade() noexcept {
-        std::lock_guard lock(mutex_);
-        degraded_ = true;
-        request_participants_.clear();
-        response_participants_.clear();
+        std::shared_ptr<LogicalWaitObserver> observer;
+        {
+            std::lock_guard lock(mutex_);
+            degraded_ = true;
+            request_endpoints_.clear();
+            response_endpoints_.clear();
+            observer = wake_observer_.lock();
+        }
+        if (observer) observer->wake();
     }
 
 private:
     using GuidPrefix = eprosima::fastrtps::rtps::GuidPrefix_t;
 
-    struct ParticipantCount {
-        GuidPrefix prefix;
+    struct EndpointCount {
+        eprosima::fastrtps::rtps::GUID_t guid;
         std::size_t count{0};
     };
 
     void update(
-        std::vector<ParticipantCount>& participants,
+        std::vector<EndpointCount>& endpoints,
         const eprosima::fastdds::dds::InstanceHandle_t& handle, std::int32_t change) {
         if (!handle.isDefined() || change == 0) return;
-        const auto prefix = eprosima::fastrtps::rtps::iHandle2GUID(handle).guidPrefix;
-        if (prefix == eprosima::fastrtps::rtps::c_GuidPrefix_Unknown) return;
-
-        std::lock_guard lock(mutex_);
-        const auto found = std::find_if(
-            participants.begin(), participants.end(),
-            [&prefix](const ParticipantCount& candidate) { return candidate.prefix == prefix; });
-        if (change > 0) {
-            if (found == participants.end()) {
-                participants.push_back(ParticipantCount{prefix, static_cast<std::size_t>(change)});
-            } else {
-                found->count += static_cast<std::size_t>(change);
-            }
+        const auto guid = eprosima::fastrtps::rtps::iHandle2GUID(handle);
+        if (guid == eprosima::fastrtps::rtps::GUID_t::unknown() ||
+            guid.guidPrefix == eprosima::fastrtps::rtps::c_GuidPrefix_Unknown) {
             return;
         }
-        if (found == participants.end()) return;
-        const auto decrement = static_cast<std::size_t>(-static_cast<std::int64_t>(change));
-        if (decrement >= found->count) {
-            participants.erase(found);
-        } else {
-            found->count -= decrement;
+
+        std::shared_ptr<LogicalWaitObserver> observer;
+        {
+            std::lock_guard lock(mutex_);
+            const auto found = std::find_if(
+                endpoints.begin(), endpoints.end(),
+                [&guid](const EndpointCount& candidate) { return candidate.guid == guid; });
+            if (change > 0) {
+                if (found == endpoints.end()) {
+                    endpoints.push_back(EndpointCount{guid, static_cast<std::size_t>(change)});
+                } else {
+                    found->count += static_cast<std::size_t>(change);
+                }
+            } else if (found != endpoints.end()) {
+                const auto decrement = static_cast<std::size_t>(-static_cast<std::int64_t>(change));
+                if (decrement >= found->count) {
+                    endpoints.erase(found);
+                } else {
+                    found->count -= decrement;
+                }
+            }
+            observer = wake_observer_.lock();
         }
+        if (observer) observer->wake();
     }
 
     mutable RankedMutex<LockRank::RequestState> mutex_;
     bool degraded_{false};
-    std::vector<ParticipantCount> request_participants_;
-    std::vector<ParticipantCount> response_participants_;
+    std::vector<EndpointCount> request_endpoints_;
+    std::vector<EndpointCount> response_endpoints_;
+    std::weak_ptr<LogicalWaitObserver> wake_observer_;
     std::weak_ptr<DiscoveryGraph> graph_;
     std::string request_topic_;
     std::string request_type_;

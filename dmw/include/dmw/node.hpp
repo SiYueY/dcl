@@ -95,8 +95,7 @@ public:
 
     /// Transactionally create both Client DDS endpoints or return an Error.
     Result<std::unique_ptr<Client>> create_client(
-        const ServiceType& type, std::string_view service_name, const Qos& qos,
-        const ClientOptions& options = {});
+        const ServiceType& type, std::string_view service_name, const Qos& qos);
 
     /// Transactionally create both Server DDS endpoints or return an Error.
     Result<std::unique_ptr<Server>> create_server(

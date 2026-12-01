@@ -5,6 +5,8 @@
 #include <memory>
 #include <utility>
 
+#include "dmw/visibility_control.hpp"
+
 namespace dmw {
 namespace impl {
 class AvailabilityWaitState;
@@ -13,9 +15,10 @@ class AvailabilityWaitState;
 /// Captures interruption before entering a blocking availability wait.
 /// A token is valid only for the endpoint that prepared it. It does not keep
 /// the endpoint alive; the caller must protect its lifetime during the wait.
-class AvailabilityWaitToken {
+class DMW_PUBLIC AvailabilityWaitToken {
 public:
     AvailabilityWaitToken() noexcept = default;
+    bool valid() const noexcept;
 
 private:
     friend class impl::AvailabilityWaitState;

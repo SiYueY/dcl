@@ -394,7 +394,7 @@ Result<std::unique_ptr<Subscriber>> Node::Impl::create_subscriber(
 }
 
 Result<std::unique_ptr<Client>> Node::Impl::create_client(
-    const ServiceType& type, std::string_view service_name, const Qos& qos, const ClientOptions&) {
+    const ServiceType& type, std::string_view service_name, const Qos& qos) {
     if (!dmw::fastdds::MessageTypeAdapter::receive_commit(type.response_type()))
         return Result<std::unique_ptr<Client>>::failure(
             Error(ErrorCode::Unsupported, "Typed receive requires a safe provider commit"));
@@ -617,13 +617,13 @@ Result<std::unique_ptr<ActionClient>> Node::Impl::create_action_client(
     // Five endpoints are created as one transaction: any failure destroys the
     // already-created constituents, so no partial Action is ever exposed.
     auto goal =
-        impl_->create_client(type.send_goal_type(), names->send_goal, options.goal_service_qos, {});
+        impl_->create_client(type.send_goal_type(), names->send_goal, options.goal_service_qos);
     if (!goal) return Result<std::unique_ptr<ActionClient>>::failure(std::move(goal.error()));
-    auto cancel = impl_->create_client(
-        type.cancel_goal_type(), names->cancel_goal, options.cancel_service_qos, {});
+    auto cancel =
+        impl_->create_client(type.cancel_goal_type(), names->cancel_goal, options.cancel_service_qos);
     if (!cancel) return Result<std::unique_ptr<ActionClient>>::failure(std::move(cancel.error()));
-    auto result = impl_->create_client(
-        type.get_result_type(), names->get_result, options.result_service_qos, {});
+    auto result =
+        impl_->create_client(type.get_result_type(), names->get_result, options.result_service_qos);
     if (!result) return Result<std::unique_ptr<ActionClient>>::failure(std::move(result.error()));
     auto feedback =
         impl_->create_subscriber(type.feedback_type(), names->feedback, options.feedback_topic_qos);

@@ -43,7 +43,7 @@ public:
     Result<std::unique_ptr<Subscriber>> create_subscriber(
         const MessageType&, std::string_view, const Qos&);
     Result<std::unique_ptr<Client>> create_client(
-        const ServiceType&, std::string_view, const Qos&, const ClientOptions&);
+        const ServiceType&, std::string_view, const Qos&);
     Result<std::unique_ptr<Server>> create_server(
         const ServiceType&, std::string_view, const Qos&, const ServerOptions&);
     Result<std::unique_ptr<ActionClient>> create_action_client(

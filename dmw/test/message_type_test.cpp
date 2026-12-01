@@ -92,7 +92,6 @@ public:
 static_assert(
     std::is_same<decltype(dmw::ContextOptions::runtime_mode), dmw::RuntimeMode>::value,
     "ContextOptions must own RuntimeMode");
-static_assert(std::is_empty<dmw::ClientOptions>::value, "ClientOptions must not override profile");
 
 }  // namespace
 

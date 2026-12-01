@@ -307,55 +307,160 @@ public:
     ServiceState service(
         const eprosima::fastrtps::rtps::GuidPrefix_t& prefix, const std::string& request_topic,
         const std::string& request_type, const std::string& response_topic,
-        const std::string& response_type, bool require_node_association = false) const {
+        const std::string& response_type, bool require_node_association = false,
+        const std::vector<eprosima::fastrtps::rtps::GUID_t>* matched_request_readers = nullptr,
+        const std::vector<eprosima::fastrtps::rtps::GUID_t>* matched_response_writers = nullptr)
+        const {
         if (health() != DiscoveryHealth::Healthy) return ServiceState::Unavailable;
         std::lock_guard lock(mutex_);
+
+        const auto participant_it = std::find_if(
+            participants_.begin(), participants_.end(),
+            [&](const auto& value) { return value->prefix == prefix; });
+        if (participant_it != participants_.end() &&
+            (*participant_it)->lifecycle == DiscoveryChange::Removed) {
+            return ServiceState::Unknown;
+        }
+
+        const auto is_matched = [](const std::vector<eprosima::fastrtps::rtps::GUID_t>* matched,
+                                   const eprosima::fastrtps::rtps::GUID_t& guid) {
+            if (matched == nullptr) return true;
+            return std::find(matched->begin(), matched->end(), guid) != matched->end();
+        };
+
+        // Check if this prefix corresponds to our own local participant.
+        bool is_local_participant = false;
+        for (const auto& local : local_endpoints_) {
+            if (local.guid.guidPrefix == prefix) {
+                is_local_participant = true;
+                break;
+            }
+        }
+
         bool relevant = false;
-        std::vector<eprosima::fastrtps::rtps::GUID_t> request_readers;
-        std::vector<eprosima::fastrtps::rtps::GUID_t> response_writers;
+        std::vector<eprosima::fastrtps::rtps::GUID_t> all_request_readers;
+        std::vector<eprosima::fastrtps::rtps::GUID_t> all_response_writers;
+        std::vector<eprosima::fastrtps::rtps::GUID_t> compat_request_readers;
+        std::vector<eprosima::fastrtps::rtps::GUID_t> compat_response_writers;
+
+        auto record_endpoint = [&](const eprosima::fastrtps::rtps::GUID_t& guid, EndpointKind kind,
+                                   const std::string& topic, const std::string& type) {
+            if (topic == request_topic && type == request_type && kind == EndpointKind::Reader) {
+                relevant = true;
+                if (std::find(all_request_readers.begin(), all_request_readers.end(), guid) ==
+                    all_request_readers.end()) {
+                    all_request_readers.push_back(guid);
+                    if (is_matched(matched_request_readers, guid)) {
+                        compat_request_readers.push_back(guid);
+                    }
+                }
+            }
+            if (topic == response_topic && type == response_type && kind == EndpointKind::Writer) {
+                relevant = true;
+                if (std::find(all_response_writers.begin(), all_response_writers.end(), guid) ==
+                    all_response_writers.end()) {
+                    all_response_writers.push_back(guid);
+                    if (is_matched(matched_response_writers, guid)) {
+                        compat_response_writers.push_back(guid);
+                    }
+                }
+            }
+        };
+
+        if (is_local_participant) {
+            for (const auto& value : local_endpoints_) {
+                if (value.guid.guidPrefix != prefix) continue;
+                record_endpoint(value.guid, value.kind, value.topic, value.type);
+            }
+        }
         for (const auto& value : endpoints_) {
             if (value.guid.guidPrefix != prefix || value.lifecycle == DiscoveryChange::Removed ||
                 !value.participant || value.participant->lifecycle == DiscoveryChange::Removed) {
                 continue;
             }
-            if (value.topic == request_topic && value.type == request_type) {
-                relevant = true;
-                if (value.kind == EndpointKind::Reader) request_readers.push_back(value.guid);
-            }
-            if (value.topic == response_topic && value.type == response_type) {
-                relevant = true;
-                if (value.kind == EndpointKind::Writer) response_writers.push_back(value.guid);
-            }
+            record_endpoint(value.guid, value.kind, value.topic, value.type);
         }
-        if (request_readers.empty() || response_writers.empty()) {
+
+        if (compat_request_readers.empty() || compat_response_writers.empty()) {
             return relevant ? ServiceState::Incomplete : ServiceState::Unknown;
         }
         if (!require_node_association) return ServiceState::Complete;
 
-        const auto participant = std::find_if(
-            remote_nodes_.begin(), remote_nodes_.end(),
-            [&prefix](const RemoteParticipantNodes& value) { return value.prefix == prefix; });
-        if (participant == remote_nodes_.end() ||
-            participant->status != RemoteMetadataStatus::PresentValid) {
+        if (is_local_participant) {
+            for (const auto& node : local_nodes_) {
+                bool has_req = false;
+                bool has_resp = false;
+                for (const auto& ep : local_endpoints_) {
+                    if (ep.node_id != node.id) continue;
+                    if (!has_req &&
+                        std::find(
+                            compat_request_readers.begin(), compat_request_readers.end(),
+                            ep.guid) != compat_request_readers.end()) {
+                        has_req = true;
+                    }
+                    if (!has_resp &&
+                        std::find(
+                            compat_response_writers.begin(), compat_response_writers.end(),
+                            ep.guid) != compat_response_writers.end()) {
+                        has_resp = true;
+                    }
+                    if (has_req && has_resp) return ServiceState::Complete;
+                }
+            }
             return ServiceState::Incomplete;
         }
 
+        // Remote participant in ROS 2 mode (§3.5.6):
+        // Check metadata status for the current active participant generation.
+        const std::uint64_t current_generation =
+            participant_it != participants_.end() ? (*participant_it)->generation : 0;
+        const auto meta = std::find_if(
+            remote_nodes_.begin(), remote_nodes_.end(),
+            [&prefix](const RemoteParticipantNodes& value) { return value.prefix == prefix; });
+
+        RemoteMetadataStatus status = RemoteMetadataStatus::Absent;
+        if (meta != remote_nodes_.end() && meta->generation == current_generation) {
+            status = meta->status;
+        }
+
+        if (status == RemoteMetadataStatus::PresentEmpty ||
+            status == RemoteMetadataStatus::Conflict) {
+            // Explicit empty or conflicting metadata is a metadata-present fact
+            // and MUST NOT trigger absent-metadata structural fallback.
+            return ServiceState::Incomplete;
+        }
+
+        if (status == RemoteMetadataStatus::Absent) {
+            // Availability-only structural fallback (§3.5.6): allowed ONLY when
+            // each required role has strictly one active endpoint in this
+            // active participant (zero role ambiguity) and both are compatible.
+            if (all_request_readers.size() == 1 && all_response_writers.size() == 1 &&
+                compat_request_readers.size() == 1 && compat_response_writers.size() == 1) {
+                return ServiceState::Complete;
+            }
+            return ServiceState::Incomplete;
+        }
+
+        // PresentValid: must find one logical Node owning both a compatible
+        // request reader and a compatible response writer.
         const auto wire_gid = [](const eprosima::fastrtps::rtps::GUID_t& guid) {
             std::array<std::uint8_t, 16> result{};
             std::copy_n(guid.guidPrefix.value, 12, result.begin());
             std::copy_n(guid.entityId.value, 4, result.begin() + 12);
             return result;
         };
-        for (const auto& node : participant->nodes) {
+        for (const auto& node : meta->nodes) {
             const bool has_request = std::any_of(
-                request_readers.begin(), request_readers.end(), [&](const auto& guid) {
+                compat_request_readers.begin(), compat_request_readers.end(),
+                [&](const auto& guid) {
                     const auto gid = wire_gid(guid);
                     return std::find(node.reader_gids.begin(), node.reader_gids.end(), gid) !=
                            node.reader_gids.end();
                 });
             if (!has_request) continue;
             const bool has_response = std::any_of(
-                response_writers.begin(), response_writers.end(), [&](const auto& guid) {
+                compat_response_writers.begin(), compat_response_writers.end(),
+                [&](const auto& guid) {
                     const auto gid = wire_gid(guid);
                     return std::find(node.writer_gids.begin(), node.writer_gids.end(), gid) !=
                            node.writer_gids.end();

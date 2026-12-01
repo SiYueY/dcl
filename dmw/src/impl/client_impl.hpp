@@ -51,6 +51,7 @@ public:
       response_metadata_(std::move(response_metadata)),
       service_wait_state_(std::make_shared<ServiceWaitState>()) {
         const std::weak_ptr<ServiceWaitState> weak_state = service_wait_state_;
+        if (request_state_) request_state_->set_wake_observer(weak_state);
         if (context_->runtime_mode() == RuntimeMode::ROS2) {
             if (const auto& metadata = context_->graph_metadata()) {
                 metadata->observe_pending(service_wait_state_);

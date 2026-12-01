@@ -3,6 +3,7 @@
 
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 
@@ -17,6 +18,32 @@
 #include "impl/temporary_sample.hpp"
 
 namespace dmw {
+
+namespace impl {
+
+/// RC-05 authoritative disposition of one private Server response write path.
+enum class ResponseDisposition {
+    /// Native writer accepted the response sample; pending request is retired.
+    Accepted,
+    /// Target client response reader was confirmed Removed before native write;
+    /// write was suppressed and pending request is retired.
+    SuppressedTargetGone,
+    /// Failure occurred strictly before native write() was entered; pending
+    /// request has been restored to Pending and MAY be retried with the same
+    /// RequestId and immutable response.
+    ProvenPreCommitFailure,
+    /// Native write() was entered and returned false or threw; commit outcome
+    /// is unprovable. Request is moved to FaultCleanup (never Pending) and MUST
+    /// NOT be retried.
+    IndeterminateFailure
+};
+
+struct ResponseWriteOutcome {
+    ResponseDisposition disposition{ResponseDisposition::ProvenPreCommitFailure};
+    std::optional<Error> error;
+};
+
+}  // namespace impl
 
 class Server::Impl {
 public:
@@ -42,7 +69,12 @@ public:
       request_topic_(std::move(request_topic)),
       response_topic_(std::move(response_topic)),
       request_metadata_(std::move(request_metadata)),
-      response_metadata_(std::move(response_metadata)) {}
+      response_metadata_(std::move(response_metadata)) {
+        const std::weak_ptr<impl::ResponseState> weak_response = response_state_;
+        shutdown_callback_id_ = context_->register_shutdown_callback([weak_response] {
+            if (const auto state = weak_response.lock()) state->notify_shutdown();
+        });
+    }
     ~Impl() noexcept;
 
     void retain_node_entities(std::shared_ptr<impl::EntityReservation> reservation) noexcept {
@@ -62,9 +94,16 @@ public:
     // the write claim's linearization point, without holding protocol locks
     // during discovery waits or DDS serialization.
     Result<eprosima::fastrtps::rtps::SampleIdentity> claim_response(const RequestId& request_id);
+    impl::ResponseWriteOutcome write_claimed_response_detailed(
+        const RequestId& request_id,
+        const eprosima::fastrtps::rtps::SampleIdentity& sample_identity, const void* response);
+    impl::ResponseWriteOutcome write_response_detailed(
+        const RequestId& request_id, const void* response);
     Result<void> write_claimed_response(
         const RequestId& request_id,
         const eprosima::fastrtps::rtps::SampleIdentity& sample_identity, const void* response);
+    /// Retire a FaultCleanup entry once its fault owner has completed safe cleanup.
+    bool retire_fault_request(const RequestId& request_id) noexcept;
     Result<void> check_pending_request(const RequestId& request_id);
     Result<Qos> request_actual_qos() const;
     Result<Qos> response_actual_qos() const;
@@ -73,7 +112,7 @@ public:
     }
 
 private:
-    enum class PendingPhase { Pending, Responding };
+    enum class PendingPhase { Pending, Responding, FaultCleanup };
 
     struct PendingRequest {
         eprosima::fastrtps::rtps::SampleIdentity sample_identity;
@@ -101,6 +140,12 @@ private:
         return was_full;
     }
 
+    void mark_fault_cleanup(const RequestId& request_id) noexcept {
+        std::lock_guard lock(pending_mutex_);
+        const auto found = pending_.find(request_id);
+        if (found != pending_.end()) found->second.phase = PendingPhase::FaultCleanup;
+    }
+
     std::shared_ptr<impl::Context> context_;
     impl::Context::OperationGuard cleanup_;
     std::shared_ptr<impl::EntityReservation> node_entities_;
@@ -114,6 +159,7 @@ private:
     std::shared_ptr<impl::ResponseState> response_state_;
     std::unique_ptr<impl::ResponseWriterListener> response_listener_;
     std::shared_ptr<impl::ReaderWaitState> request_wait_state_;
+    std::uint64_t shutdown_callback_id_{0};
     std::mutex request_read_mutex_;
     std::unique_ptr<impl::TemporarySample> request_scratch_;
     impl::Topic request_topic_;

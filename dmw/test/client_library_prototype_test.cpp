@@ -364,7 +364,7 @@ int main() {
         message_type.value(), "/prototype_topic", dmw::Qos::ros2_default());
     assert(subscriber);
     auto client = client_node.value()->create_client(
-        service_type, "/prototype_service", dmw::Qos::ros2_services_default(), {});
+        service_type, "/prototype_service", dmw::Qos::ros2_services_default());
     assert(client);
     auto action_client =
         client_node.value()->create_action_client(action_type, "/prototype_action");
@@ -559,7 +559,7 @@ int main() {
     assert(std::find(topics.begin(), topics.end(), "ros_discovery_info") == topics.end());
 
     auto missing = client_node.value()->create_client(
-        service_type, "/prototype_missing_service", dmw::Qos::ros2_services_default(), {});
+        service_type, "/prototype_missing_service", dmw::Qos::ros2_services_default());
     assert(missing);
     auto poll = missing.value()->wait_for_service(dmw::WaitTimeout::poll());
     assert(poll && !poll.value());

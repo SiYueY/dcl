@@ -163,7 +163,7 @@ int main() {
         service_type, kServiceName, dmw::Qos::ros2_services_default(), {});
     assert(server);
     auto client = node.value()->create_client(
-        service_type, kServiceName, dmw::Qos::ros2_services_default(), {});
+        service_type, kServiceName, dmw::Qos::ros2_services_default());
     assert(client);
 
     snapshot = ctx.graph_snapshot();
@@ -189,7 +189,7 @@ int main() {
     auto other_node = other.value()->create_node(other_options);
     assert(other_node);
     auto other_client = other_node.value()->create_client(
-        service_type, kServiceName, dmw::Qos::ros2_services_default(), {});
+        service_type, kServiceName, dmw::Qos::ros2_services_default());
     assert(other_client);
 
     snapshot = other.value()->graph_snapshot();

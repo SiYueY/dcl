@@ -71,6 +71,11 @@ Result<std::chrono::steady_clock::time_point> response_target_deadline(
 
 Server::Impl::~Impl() noexcept {
     cleanup_ = context_->acquire_cleanup();
+    if (shutdown_callback_id_ != 0) {
+        context_->unregister_shutdown_callback(shutdown_callback_id_);
+        shutdown_callback_id_ = 0;
+    }
+    if (response_state_) response_state_->notify_shutdown();
     if (!impl::release_writer(
             *context_, response_writer_, [this] { response_listener_->close_and_drain(); })) {
         impl::ProcessLifetime::instance().retain_writer_listener(std::move(response_listener_));
@@ -211,12 +216,17 @@ Result<bool> Server::Impl::read_request(void* request, RequestId& request_id) {
 }
 
 Result<void> Server::Impl::check_pending_request(const RequestId& request_id) {
+    if (context_->is_shutdown())
+        return Result<void>::failure(Error(ErrorCode::ContextShutdown, "Context is shut down"));
     std::lock_guard lock(pending_mutex_);
     const auto pending = pending_.find(request_id);
     if (pending == pending_.end())
         return Result<void>::failure(Error(ErrorCode::NotFound, "Request is not pending"));
     if (pending->second.phase == PendingPhase::Responding)
         return Result<void>::failure(Error(ErrorCode::Busy, "Response is in progress"));
+    if (pending->second.phase == PendingPhase::FaultCleanup)
+        return Result<void>::failure(
+            Error(ErrorCode::ProtocolFault, "Request is in indeterminate fault cleanup"));
     return Result<void>::success();
 }
 
@@ -224,7 +234,7 @@ Result<void> Server::Impl::discard_request(const RequestId& request_id) {
     const auto operation = context_->try_acquire_operation();
     if (!operation)
         return Result<void>::failure(Error(ErrorCode::ContextShutdown, "Context is shut down"));
-    bool was_full;
+    bool was_full = false;
     {
         std::lock_guard lock(pending_mutex_);
         const auto pending = pending_.find(request_id);
@@ -232,11 +242,30 @@ Result<void> Server::Impl::discard_request(const RequestId& request_id) {
             return Result<void>::failure(Error(ErrorCode::NotFound, "Request is not pending"));
         if (pending->second.phase == PendingPhase::Responding)
             return Result<void>::failure(Error(ErrorCode::Busy, "Response is in progress"));
+        if (pending->second.phase == PendingPhase::FaultCleanup)
+            return Result<void>::failure(
+                Error(ErrorCode::ProtocolFault, "Request is in indeterminate fault cleanup"));
         was_full = pending_.size() + reservations_ == max_pending_requests_;
         pending_.erase(pending);
     }
     if (was_full) request_wait_state_->set_blocking_enabled(true);
     return Result<void>::success();
+}
+
+bool Server::Impl::retire_fault_request(const RequestId& request_id) noexcept {
+    bool was_full = false;
+    bool retired = false;
+    {
+        std::lock_guard lock(pending_mutex_);
+        const auto pending = pending_.find(request_id);
+        if (pending != pending_.end() && pending->second.phase == PendingPhase::FaultCleanup) {
+            was_full = pending_.size() + reservations_ == max_pending_requests_;
+            pending_.erase(pending);
+            retired = true;
+        }
+    }
+    if (retired && was_full) request_wait_state_->set_blocking_enabled(true);
+    return retired;
 }
 
 Result<eprosima::fastrtps::rtps::SampleIdentity> Server::Impl::claim_response(
@@ -251,75 +280,116 @@ Result<eprosima::fastrtps::rtps::SampleIdentity> Server::Impl::claim_response(
         return Result<Identity>::failure(Error(ErrorCode::NotFound, "Request is not pending"));
     if (pending->second.phase == PendingPhase::Responding)
         return Result<Identity>::failure(Error(ErrorCode::Busy, "Response is in progress"));
+    if (pending->second.phase == PendingPhase::FaultCleanup)
+        return Result<Identity>::failure(
+            Error(ErrorCode::ProtocolFault, "Request is in indeterminate fault cleanup"));
     pending->second.phase = PendingPhase::Responding;
     return Result<Identity>::success(pending->second.sample_identity);
 }
 
-Result<void> Server::Impl::write_response(const RequestId& request_id, const void* response) {
-    if (response == nullptr)
-        return Result<void>::failure(
-            Error(ErrorCode::InvalidArgument, "Response must not be null"));
+impl::ResponseWriteOutcome Server::Impl::write_response_detailed(
+    const RequestId& request_id, const void* response) {
+    if (response == nullptr) {
+        return impl::ResponseWriteOutcome{
+            impl::ResponseDisposition::ProvenPreCommitFailure,
+            Error(ErrorCode::InvalidArgument, "Response must not be null")};
+    }
     auto claimed = claim_response(request_id);
-    if (!claimed) return Result<void>::failure(std::move(claimed.error()));
-    return write_claimed_response(request_id, claimed.value(), response);
+    if (!claimed) {
+        const auto code = claimed.error().code();
+        return impl::ResponseWriteOutcome{
+            code == ErrorCode::ProtocolFault ? impl::ResponseDisposition::IndeterminateFailure
+                                             : impl::ResponseDisposition::ProvenPreCommitFailure,
+            std::move(claimed.error())};
+    }
+    return write_claimed_response_detailed(request_id, claimed.value(), response);
+}
+
+Result<void> Server::Impl::write_response(const RequestId& request_id, const void* response) {
+    auto outcome = write_response_detailed(request_id, response);
+    if (outcome.disposition == impl::ResponseDisposition::Accepted ||
+        outcome.disposition == impl::ResponseDisposition::SuppressedTargetGone) {
+        return Result<void>::success();
+    }
+    return Result<void>::failure(
+        outcome.error ? std::move(*outcome.error)
+                      : Error(ErrorCode::ProtocolFault, "Response write failed"));
 }
 
 Result<void> Server::Impl::write_claimed_response(
     const RequestId& request_id, const eprosima::fastrtps::rtps::SampleIdentity& sample_identity,
     const void* response) {
-    // Restore the claim on every failure, including exceptions before DDS
-    // write. Successful writes erase the entry before this guard runs.
+    auto outcome = write_claimed_response_detailed(request_id, sample_identity, response);
+    if (outcome.disposition == impl::ResponseDisposition::Accepted ||
+        outcome.disposition == impl::ResponseDisposition::SuppressedTargetGone) {
+        return Result<void>::success();
+    }
+    return Result<void>::failure(
+        outcome.error ? std::move(*outcome.error)
+                      : Error(ErrorCode::ProtocolFault, "Response write failed"));
+}
+
+impl::ResponseWriteOutcome Server::Impl::write_claimed_response_detailed(
+    const RequestId& request_id, const eprosima::fastrtps::rtps::SampleIdentity& sample_identity,
+    const void* response) {
+    // Restore the claim ONLY for proven pre-commit failures (before entering
+    // native response_writer_->write()). Once native write() is entered, this
+    // guard is disarmed and any failure transitions to FaultCleanup instead.
     struct RestorePending {
         Impl& owner;
         const RequestId& id;
+        bool armed{true};
         ~RestorePending() noexcept {
+            if (!armed) return;
             std::lock_guard lock(owner.pending_mutex_);
             const auto found = owner.pending_.find(id);
-            if (found != owner.pending_.end()) found->second.phase = PendingPhase::Pending;
+            if (found != owner.pending_.end() && found->second.phase == PendingPhase::Responding) {
+                found->second.phase = PendingPhase::Pending;
+            }
         }
     } restore{*this, request_id};
-    if (response == nullptr)
-        return Result<void>::failure(
-            Error(ErrorCode::InvalidArgument, "Response must not be null"));
+
+    if (response == nullptr) {
+        return {
+            impl::ResponseDisposition::ProvenPreCommitFailure,
+            Error(ErrorCode::InvalidArgument, "Response must not be null")};
+    }
     const auto operation = context_->try_acquire_operation();
-    if (!operation)
-        return Result<void>::failure(Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    if (!operation) {
+        return {
+            impl::ResponseDisposition::ProvenPreCommitFailure,
+            Error(ErrorCode::ContextShutdown, "Context is shut down")};
+    }
 
     const bool has_target_reader = is_reader_guid(sample_identity.writer_guid());
     auto deadline = response_target_deadline(*response_writer_);
     if (!deadline) {
-        std::lock_guard lock(pending_mutex_);
-        const auto pending = pending_.find(request_id);
-        if (pending != pending_.end()) pending->second.phase = PendingPhase::Pending;
-        return Result<void>::failure(std::move(deadline.error()));
+        return {impl::ResponseDisposition::ProvenPreCommitFailure, std::move(deadline.error())};
     }
     const auto response_deadline = deadline.value();
     if (has_target_reader) {
-        impl::ResponseState::TargetStatus target;
-        try {
-            target =
-                response_state_->wait_for_target(sample_identity.writer_guid(), response_deadline);
-        } catch (...) {
-            std::lock_guard lock(pending_mutex_);
-            const auto pending = pending_.find(request_id);
-            if (pending != pending_.end()) pending->second.phase = PendingPhase::Pending;
-            throw;
-        }
+        const auto target =
+            response_state_->wait_for_target(sample_identity.writer_guid(), response_deadline);
         if (target != impl::ResponseState::TargetStatus::Ready) {
             if (target == impl::ResponseState::TargetStatus::Removed) {
+                restore.armed = false;
                 if (release_pending_request(request_id))
                     request_wait_state_->set_blocking_enabled(true);
-                return Result<void>::success();
+                return {impl::ResponseDisposition::SuppressedTargetGone, {}};
             }
-            std::lock_guard lock(pending_mutex_);
-            const auto pending = pending_.find(request_id);
-            if (pending != pending_.end()) pending->second.phase = PendingPhase::Pending;
+            if (target == impl::ResponseState::TargetStatus::Shutdown) {
+                return {
+                    impl::ResponseDisposition::ProvenPreCommitFailure,
+                    Error(ErrorCode::ContextShutdown, "Context is shut down")};
+            }
             if (target == impl::ResponseState::TargetStatus::Unavailable) {
-                return Result<void>::failure(
-                    Error(ErrorCode::DDSError, "Response reader discovery context is unavailable"));
+                return {
+                    impl::ResponseDisposition::ProvenPreCommitFailure,
+                    Error(ErrorCode::DDSError, "Response reader discovery context is unavailable")};
             }
-            return Result<void>::failure(
-                Error(ErrorCode::Timeout, "Response reader did not match before the deadline"));
+            return {
+                impl::ResponseDisposition::ProvenPreCommitFailure,
+                Error(ErrorCode::Timeout, "Response reader did not match before the deadline")};
         }
     }
 
@@ -327,55 +397,55 @@ Result<void> Server::Impl::write_claimed_response(
     // transition to Context shutdown or a terminal discovery update while the
     // response target wait was in progress.
     if (context_->is_shutdown()) {
-        std::lock_guard lock(pending_mutex_);
-        const auto pending = pending_.find(request_id);
-        if (pending != pending_.end()) pending->second.phase = PendingPhase::Pending;
-        return Result<void>::failure(Error(ErrorCode::ContextShutdown, "Context is shut down"));
+        return {
+            impl::ResponseDisposition::ProvenPreCommitFailure,
+            Error(ErrorCode::ContextShutdown, "Context is shut down")};
     }
     if (has_target_reader) {
         auto final_target = response_state_->check_target(sample_identity.writer_guid());
         if (final_target == impl::ResponseState::TargetStatus::TimedOut) {
-            try {
-                // A target may disappear transiently between the first wait
-                // and the write commit.  Continue only until the original
-                // absolute deadline; never start a second 100 ms interval.
-                final_target = response_state_->wait_for_target(
-                    sample_identity.writer_guid(), response_deadline);
-            } catch (...) {
-                std::lock_guard lock(pending_mutex_);
-                const auto pending = pending_.find(request_id);
-                if (pending != pending_.end()) pending->second.phase = PendingPhase::Pending;
-                throw;
-            }
+            // A target may disappear transiently between the first wait and the
+            // write commit. Continue only until the original absolute deadline.
+            final_target =
+                response_state_->wait_for_target(sample_identity.writer_guid(), response_deadline);
         }
         if (final_target == impl::ResponseState::TargetStatus::Removed) {
+            restore.armed = false;
             if (release_pending_request(request_id))
                 request_wait_state_->set_blocking_enabled(true);
-            return Result<void>::success();
+            return {impl::ResponseDisposition::SuppressedTargetGone, {}};
         }
         if (final_target != impl::ResponseState::TargetStatus::Ready) {
-            std::lock_guard lock(pending_mutex_);
-            const auto pending = pending_.find(request_id);
-            if (pending != pending_.end()) pending->second.phase = PendingPhase::Pending;
-            if (final_target == impl::ResponseState::TargetStatus::Unavailable) {
-                return Result<void>::failure(
-                    Error(ErrorCode::DDSError, "Response reader discovery context is unavailable"));
+            if (final_target == impl::ResponseState::TargetStatus::Shutdown) {
+                return {
+                    impl::ResponseDisposition::ProvenPreCommitFailure,
+                    Error(ErrorCode::ContextShutdown, "Context is shut down")};
             }
-            return Result<void>::failure(
-                Error(ErrorCode::Timeout, "Response reader is unavailable before write"));
+            if (final_target == impl::ResponseState::TargetStatus::Unavailable) {
+                return {
+                    impl::ResponseDisposition::ProvenPreCommitFailure,
+                    Error(ErrorCode::DDSError, "Response reader discovery context is unavailable")};
+            }
+            return {
+                impl::ResponseDisposition::ProvenPreCommitFailure,
+                Error(ErrorCode::Timeout, "Response reader is unavailable before write")};
         }
+    }
+
+    // Pre-commit admission check runs strictly BEFORE entering native write().
+    auto admitted = impl::preflight_payload(*context_, response_type_, response);
+    if (!admitted) {
+        return {impl::ResponseDisposition::ProvenPreCommitFailure, std::move(admitted.error())};
     }
 
     eprosima::fastrtps::rtps::WriteParams params;
     params.related_sample_identity(sample_identity);
+
+    // Cross the native commit boundary: beyond this point we cannot prove that
+    // Fast DDS did not commit or emit the sample on the wire, so failure MUST
+    // move the request to FaultCleanup (never Pending) and forbid retries.
+    restore.armed = false;
     try {
-        auto admitted = impl::preflight_payload(*context_, response_type_, response);
-        if (!admitted) {
-            std::lock_guard lock(pending_mutex_);
-            const auto pending = pending_.find(request_id);
-            if (pending != pending_.end()) pending->second.phase = PendingPhase::Pending;
-            return Result<void>::failure(std::move(admitted.error()));
-        }
         impl::NativeSample sample(
             response_type_, impl::NativeSample::Kind::TypedInput, response, admitted.value());
         impl::NativePayloadOperation payload_operation;
@@ -385,21 +455,22 @@ Result<void> Server::Impl::write_claimed_response(
         if (written) {
             if (release_pending_request(request_id))
                 request_wait_state_->set_blocking_enabled(true);
-            return Result<void>::success();
+            return {impl::ResponseDisposition::Accepted, {}};
         }
-        std::lock_guard lock(pending_mutex_);
-        const auto pending = pending_.find(request_id);
-        if (pending != pending_.end()) pending->second.phase = PendingPhase::Pending;
-        return Result<void>::failure(Error(
-            payload_operation.failure() == impl::NativePayloadOperation::Failure::Quota
-                ? ErrorCode::ResourceExhausted
-                : ErrorCode::DDSError,
-            "Fast DDS response write failed"));
+        mark_fault_cleanup(request_id);
+        return {
+            impl::ResponseDisposition::IndeterminateFailure,
+            Error(
+                ErrorCode::ProtocolFault,
+                "Fast DDS response write failed with indeterminate commit outcome")};
     } catch (...) {
-        std::lock_guard lock(pending_mutex_);
-        const auto pending = pending_.find(request_id);
-        if (pending != pending_.end()) pending->second.phase = PendingPhase::Pending;
-        throw;
+        mark_fault_cleanup(request_id);
+        context_->record_native_fault();
+        return {
+            impl::ResponseDisposition::IndeterminateFailure,
+            Error(
+                ErrorCode::ProtocolFault,
+                "Fast DDS response write threw with indeterminate commit outcome")};
     }
 }
 

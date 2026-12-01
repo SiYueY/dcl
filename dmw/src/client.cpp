@@ -6,6 +6,8 @@
 
 namespace dmw {
 
+bool AvailabilityWaitToken::valid() const noexcept { return !identity_.expired(); }
+
 Client::Client(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
 Client::~Client() noexcept = default;

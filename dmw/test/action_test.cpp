@@ -439,8 +439,10 @@ int main() {
         assert(server.value()->status_snapshot().value().empty());
     }
 
-    // Serializer exceptions must roll back both the Goal reservation and the
-    // response claim. A subsequent acceptance of the same id must succeed.
+    // Proven pre-commit failure (size provider throws before native write) must
+    // roll back both the Goal reservation and response claim so retry succeeds;
+    // post-attempt indeterminate failure (serializer throws inside native write)
+    // must return ProtocolFault, roll back the Goal reservation, and forbid retry.
     {
         const auto request = make_payload(90, 90);
         assert(client.value()->write_goal_request(&request));
@@ -450,10 +452,6 @@ int main() {
         dmw::GoalInfo info;
         info.goal_id = goal_id_of(raw);
         auto accepted = make_payload(90, 1);
-        ActionPayloadType::throw_on_serialize.store(true);
-        auto failed = server.value()->accept_goal(request_id, info, &accepted, dmw::GoalAcceptMode::Execute);
-        assert(!failed && failed.error().code() == dmw::ErrorCode::DDSError);
-        assert(!server.value()->goal_state(info.goal_id));
         ActionPayloadType::throw_on_size.store(true);
         bool threw = false;
         try {
@@ -468,6 +466,24 @@ int main() {
         ActionPayload response{};
         dmw::RequestId response_id;
         assert(client.value()->read_goal_response(&response, response_id).value());
+    }
+    {
+        const auto request = make_payload(91, 91);
+        assert(client.value()->write_goal_request(&request));
+        ActionPayload raw{};
+        dmw::RequestId request_id;
+        assert(server.value()->read_goal_request(&raw, request_id).value());
+        dmw::GoalInfo info;
+        info.goal_id = goal_id_of(raw);
+        auto accepted = make_payload(91, 1);
+        ActionPayloadType::throw_on_serialize.store(true);
+        auto failed = server.value()->accept_goal(request_id, info, &accepted, dmw::GoalAcceptMode::Execute);
+        assert(!failed && failed.error().code() == dmw::ErrorCode::ProtocolFault);
+        assert(!server.value()->goal_state(info.goal_id));
+        // Retrying after indeterminate failure is forbidden (ProtocolFault).
+        auto retry = server.value()->accept_goal(request_id, info, &accepted, dmw::GoalAcceptMode::Execute);
+        assert(!retry && retry.error().code() == dmw::ErrorCode::ProtocolFault);
+        assert(!server.value()->goal_state(info.goal_id));
     }
 
     assert(server_context.value()->shutdown());

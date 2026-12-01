@@ -16,9 +16,6 @@ namespace dmw {
 
 class Node;
 
-/// Endpoint-local client options; compatibility is inherited from the parent Context.
-struct ClientOptions {};
-
 /// Type-erased service client and WaitSet waitable.
 class DMW_PUBLIC Client {
 public:
