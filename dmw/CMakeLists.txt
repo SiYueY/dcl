@@ -130,6 +130,7 @@ add_library(dmw SHARED
     src/impl/server_impl.cpp
     src/subscriber.cpp
     src/impl/subscriber_impl.cpp
+    src/time_jump_event.cpp
     src/timer.cpp
     src/wait_set.cpp
     src/impl/wait_set_impl.cpp
@@ -461,6 +462,12 @@ if(BUILD_TESTING)
     target_link_libraries(dmw_timer_test PRIVATE dmw::dmw)
     add_test(NAME dmw.timer COMMAND dmw_timer_test)
     set_tests_properties(dmw.timer PROPERTIES LABELS "unit")
+
+    add_executable(dmw_time_jump_event_test test/time_jump_event_test.cpp)
+    target_include_directories(dmw_time_jump_event_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(dmw_time_jump_event_test PRIVATE dmw::dmw)
+    add_test(NAME dmw.time_jump_event COMMAND dmw_time_jump_event_test)
+    set_tests_properties(dmw.time_jump_event PROPERTIES LABELS "unit;integration" TIMEOUT 30)
 
     add_executable(dmw_graph_test test/graph_test.cpp)
     target_link_libraries(dmw_graph_test PRIVATE dmw::fastdds_binding)

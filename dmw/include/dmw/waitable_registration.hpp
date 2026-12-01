@@ -16,7 +16,8 @@ enum class WaitableKind {
     ActionServer,
     Event,
     GraphEvent,
-    GuardCondition
+    GuardCondition,
+    TimeJumpEvent
 };
 
 /// Opaque identity of a registration in one WaitSet.
@@ -28,10 +29,9 @@ public:
 
     WaitableKind kind() const noexcept { return kind_; }
 
-    friend bool operator==(
-        const WaitableRegistration& lhs, const WaitableRegistration& rhs) noexcept {
-        return lhs.wait_set_id_ == rhs.wait_set_id_ &&
-               lhs.registration_id_ == rhs.registration_id_ && lhs.kind_ == rhs.kind_;
+    bool operator==(const WaitableRegistration& other) const noexcept {
+        return wait_set_id_ == other.wait_set_id_ &&
+               registration_id_ == other.registration_id_ && kind_ == other.kind_;
     }
 
     friend bool operator!=(

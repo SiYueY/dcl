@@ -1,5 +1,6 @@
-#include <cassert>
 #include <atomic>
+#include <cassert>
+#include <limits>
 #include <memory>
 
 #include "impl/event_parent_state.hpp"
@@ -47,9 +48,21 @@ int main() {
         dmw::IncompatibleQosInfo{1, 1, dmw::QosPolicyKind::Reliability});
     assert(event->is_pending());
     assert(wake_count.load() == 1);
+    const auto incompatible = source->snapshot(dmw::EventType::RequestedIncompatibleQos);
+    assert(
+        std::get<dmw::IncompatibleQosInfo>(incompatible.info).last_policy_kind ==
+        dmw::QosPolicyKind::Reliability);
     event->clear_pending();
     source->unregister_event(registration);
     assert(source->event_registration_count() == 0);
+
+    // Cumulative delta arithmetic saturates in int64_t instead of overflowing.
+    constexpr auto kMaxI64 = std::numeric_limits<std::int64_t>::max();
+    source->update(dmw::EventType::MessageLost, dmw::MessageLostInfo{kMaxI64, kMaxI64 - 2});
+    source->update(dmw::EventType::MessageLost, dmw::MessageLostInfo{kMaxI64, 10});
+    const auto saturated = source->snapshot(dmw::EventType::MessageLost);
+    assert(std::get<dmw::MessageLostInfo>(saturated.info).total_count == kMaxI64);
+    assert(std::get<dmw::MessageLostInfo>(saturated.info).total_count_change == kMaxI64);
 
     source->update(dmw::EventType::RequestedDeadlineMissed, dmw::DeadlineMissedInfo{3, 3});
     source->update(dmw::EventType::RequestedDeadlineMissed, dmw::DeadlineMissedInfo{5, 2});

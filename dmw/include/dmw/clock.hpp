@@ -32,6 +32,7 @@ public:
 
 private:
     friend class Context;
+    friend class Node;
     class Impl;
     explicit Clock(std::unique_ptr<Impl> impl) noexcept;
     std::unique_ptr<Impl> impl_;

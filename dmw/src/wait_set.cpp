@@ -9,6 +9,7 @@
 #include "impl/context_impl.hpp"
 #include "impl/action_impl.hpp"
 #include "impl/graph_impl.hpp"
+#include "impl/time_jump_event_impl.hpp"
 #include "impl/timer_impl.hpp"
 #include "impl/wait_set_impl.hpp"
 
@@ -40,6 +41,10 @@ Result<WaitableRegistration> WaitSet::add(Server& value) {
 
 Result<WaitableRegistration> WaitSet::add(Event& value) {
     return impl_->add(value.impl_->wait_state(), WaitableKind::Event);
+}
+
+Result<WaitableRegistration> WaitSet::add(TimeJumpEvent& value) {
+    return impl_->add(value.impl_->wait_state(), WaitableKind::TimeJumpEvent);
 }
 
 Result<WaitableRegistration> WaitSet::add(Timer& value) {

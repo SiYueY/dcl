@@ -98,4 +98,21 @@ Result<std::unique_ptr<ActionServer>> Node::create_action_server(
     return impl_->create_action_server(type, action_name, options);
 }
 
+Result<std::unique_ptr<Clock>> Node::ros_clock() const { return impl_->ros_clock(); }
+
+Result<ClockUpdateToken> Node::prepare_ros_time_update() const {
+    auto prepared = impl_->prepare_ros_time_update();
+    if (!prepared) return Result<ClockUpdateToken>::failure(std::move(prepared.error()));
+    return Result<ClockUpdateToken>::success(
+        ClockUpdateToken(prepared.value().first, prepared.value().second));
+}
+
+Result<void> Node::update_ros_time(const ClockUpdateToken& token, TimePoint time) {
+    return impl_->update_ros_time(token.clock_identity_, token.generation_, time);
+}
+
+Result<std::unique_ptr<TimeJumpEvent>> Node::create_time_jump_event() {
+    return impl_->create_time_jump_event();
+}
+
 }  // namespace dmw

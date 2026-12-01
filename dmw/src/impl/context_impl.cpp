@@ -1068,6 +1068,10 @@ Result<std::unique_ptr<Node>> Context::Impl::create_node(const NodeOptions& opti
         return Result<std::unique_ptr<Node>>::failure(
             Error(ErrorCode::DDSError, "Failed to register Node in the discovery graph"));
     }
+    auto clock_initialized = node_impl->initialize_ros_clock();
+    if (!clock_initialized) {
+        return Result<std::unique_ptr<Node>>::failure(std::move(clock_initialized.error()));
+    }
     return context_->publish_created(
         operation, std::unique_ptr<Node>(new Node(std::move(node_impl))));
 }

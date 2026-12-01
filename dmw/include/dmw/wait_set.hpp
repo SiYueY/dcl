@@ -21,6 +21,7 @@ class GraphEvent;
 class GuardCondition;
 class Server;
 class Subscriber;
+class TimeJumpEvent;
 class Timer;
 
 /// Reserved extension point for WaitSet creation.
@@ -48,6 +49,7 @@ public:
     Result<WaitableRegistration> add(Event& event);
     Result<WaitableRegistration> add(GraphEvent& graph_event);
     Result<WaitableRegistration> add(GuardCondition& guard_condition);
+    Result<WaitableRegistration> add(TimeJumpEvent& time_jump_event);
 
     /// Remove a registration created by this WaitSet.
     Result<void> remove(WaitableRegistration registration);

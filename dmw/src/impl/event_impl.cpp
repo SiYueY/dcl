@@ -1,5 +1,6 @@
 #include "impl/event_impl.hpp"
 
+#include <limits>
 #include <memory>
 #include <utility>
 
@@ -9,34 +10,47 @@ namespace dmw {
 
 namespace {
 
+std::int64_t saturating_sub(std::int64_t lhs, std::int64_t rhs) noexcept {
+    if (rhs < 0 && lhs > std::numeric_limits<std::int64_t>::max() + rhs) {
+        return std::numeric_limits<std::int64_t>::max();
+    }
+    if (rhs > 0 && lhs < std::numeric_limits<std::int64_t>::min() + rhs) {
+        return std::numeric_limits<std::int64_t>::min();
+    }
+    return lhs - rhs;
+}
+
 EventInfo difference(const EventInfo& current, const EventInfo& cursor) {
     if (const auto* value = std::get_if<DeadlineMissedInfo>(&current)) {
         const auto& previous = std::get<DeadlineMissedInfo>(cursor);
         return DeadlineMissedInfo{
-            value->total_count, value->total_count_change - previous.total_count_change};
+            value->total_count,
+            saturating_sub(value->total_count_change, previous.total_count_change)};
     }
     if (const auto* value = std::get_if<LivelinessLostInfo>(&current)) {
         const auto& previous = std::get<LivelinessLostInfo>(cursor);
         return LivelinessLostInfo{
-            value->total_count, value->total_count_change - previous.total_count_change};
+            value->total_count,
+            saturating_sub(value->total_count_change, previous.total_count_change)};
     }
     if (const auto* value = std::get_if<LivelinessChangedInfo>(&current)) {
         const auto& previous = std::get<LivelinessChangedInfo>(cursor);
         return LivelinessChangedInfo{
             value->alive_count, value->not_alive_count,
-            value->alive_count_change - previous.alive_count_change,
-            value->not_alive_count_change - previous.not_alive_count_change};
+            saturating_sub(value->alive_count_change, previous.alive_count_change),
+            saturating_sub(value->not_alive_count_change, previous.not_alive_count_change)};
     }
     if (const auto* value = std::get_if<IncompatibleQosInfo>(&current)) {
         const auto& previous = std::get<IncompatibleQosInfo>(cursor);
         return IncompatibleQosInfo{
-            value->total_count, value->total_count_change - previous.total_count_change,
-            value->last_policy};
+            value->total_count,
+            saturating_sub(value->total_count_change, previous.total_count_change),
+            value->last_policy_kind};
     }
     const auto& value = std::get<MessageLostInfo>(current);
     const auto& previous = std::get<MessageLostInfo>(cursor);
     return MessageLostInfo{
-        value.total_count, value.total_count_change - previous.total_count_change};
+        value.total_count, saturating_sub(value.total_count_change, previous.total_count_change)};
 }
 
 }  // namespace

@@ -59,31 +59,43 @@ EventInfo empty_event_info(EventType type) {
     return DeadlineMissedInfo{};
 }
 
+std::int64_t saturating_add(std::int64_t lhs, std::int64_t rhs) noexcept {
+    if (rhs > 0 && lhs > std::numeric_limits<std::int64_t>::max() - rhs) {
+        return std::numeric_limits<std::int64_t>::max();
+    }
+    if (rhs < 0 && lhs < std::numeric_limits<std::int64_t>::min() - rhs) {
+        return std::numeric_limits<std::int64_t>::min();
+    }
+    return lhs + rhs;
+}
+
 void accumulate(EventInfo& total, const EventInfo& update) noexcept {
     if (auto* value = std::get_if<DeadlineMissedInfo>(&total)) {
         const auto& delta = std::get<DeadlineMissedInfo>(update);
         value->total_count = delta.total_count;
-        value->total_count_change += delta.total_count_change;
+        value->total_count_change = saturating_add(value->total_count_change, delta.total_count_change);
     } else if (auto* value = std::get_if<LivelinessLostInfo>(&total)) {
         const auto& delta = std::get<LivelinessLostInfo>(update);
         value->total_count = delta.total_count;
-        value->total_count_change += delta.total_count_change;
+        value->total_count_change = saturating_add(value->total_count_change, delta.total_count_change);
     } else if (auto* value = std::get_if<LivelinessChangedInfo>(&total)) {
         const auto& delta = std::get<LivelinessChangedInfo>(update);
         value->alive_count = delta.alive_count;
         value->not_alive_count = delta.not_alive_count;
-        value->alive_count_change += delta.alive_count_change;
-        value->not_alive_count_change += delta.not_alive_count_change;
+        value->alive_count_change = saturating_add(value->alive_count_change, delta.alive_count_change);
+        value->not_alive_count_change =
+            saturating_add(value->not_alive_count_change, delta.not_alive_count_change);
     } else if (auto* value = std::get_if<IncompatibleQosInfo>(&total)) {
         const auto& delta = std::get<IncompatibleQosInfo>(update);
         value->total_count = delta.total_count;
-        value->total_count_change += delta.total_count_change;
-        value->last_policy = delta.last_policy;
+        value->total_count_change = saturating_add(value->total_count_change, delta.total_count_change);
+        value->last_policy_kind = delta.last_policy_kind;
     } else {
         auto& message_lost = std::get<MessageLostInfo>(total);
         const auto& delta = std::get<MessageLostInfo>(update);
         message_lost.total_count = delta.total_count;
-        message_lost.total_count_change += delta.total_count_change;
+        message_lost.total_count_change =
+            saturating_add(message_lost.total_count_change, delta.total_count_change);
     }
 }
 
@@ -143,8 +155,8 @@ public:
             source->update(
                 EventType::OfferedDeadlineMissed,
                 DeadlineMissedInfo{
-                    static_cast<std::int32_t>(status.total_count),
-                    static_cast<std::int32_t>(status.total_count_change)});
+                    static_cast<std::int64_t>(status.total_count),
+                    static_cast<std::int64_t>(status.total_count_change)});
         }
     }
 
@@ -157,8 +169,8 @@ public:
             source->update(
                 EventType::OfferedIncompatibleQos,
                 IncompatibleQosInfo{
-                    static_cast<std::int32_t>(status.total_count),
-                    static_cast<std::int32_t>(status.total_count_change),
+                    static_cast<std::int64_t>(status.total_count),
+                    static_cast<std::int64_t>(status.total_count_change),
                     to_qos_policy(status.last_policy_id)});
         }
     }
@@ -172,8 +184,8 @@ public:
             source->update(
                 EventType::LivelinessLost,
                 LivelinessLostInfo{
-                    static_cast<std::int32_t>(status.total_count),
-                    static_cast<std::int32_t>(status.total_count_change)});
+                    static_cast<std::int64_t>(status.total_count),
+                    static_cast<std::int64_t>(status.total_count_change)});
         }
     }
 
@@ -199,8 +211,8 @@ public:
             source->update(
                 EventType::RequestedDeadlineMissed,
                 DeadlineMissedInfo{
-                    static_cast<std::int32_t>(status.total_count),
-                    static_cast<std::int32_t>(status.total_count_change)});
+                    static_cast<std::int64_t>(status.total_count),
+                    static_cast<std::int64_t>(status.total_count_change)});
         }
     }
 
@@ -213,8 +225,10 @@ public:
             source->update(
                 EventType::LivelinessChanged,
                 LivelinessChangedInfo{
-                    status.alive_count, status.not_alive_count, status.alive_count_change,
-                    status.not_alive_count_change});
+                    static_cast<std::int64_t>(status.alive_count),
+                    static_cast<std::int64_t>(status.not_alive_count),
+                    static_cast<std::int64_t>(status.alive_count_change),
+                    static_cast<std::int64_t>(status.not_alive_count_change)});
         }
     }
 
@@ -227,8 +241,8 @@ public:
             source->update(
                 EventType::RequestedIncompatibleQos,
                 IncompatibleQosInfo{
-                    static_cast<std::int32_t>(status.total_count),
-                    static_cast<std::int32_t>(status.total_count_change),
+                    static_cast<std::int64_t>(status.total_count),
+                    static_cast<std::int64_t>(status.total_count_change),
                     to_qos_policy(status.last_policy_id)});
         }
     }
@@ -242,8 +256,8 @@ public:
             source->update(
                 EventType::MessageLost,
                 MessageLostInfo{
-                    static_cast<std::size_t>(std::max(status.total_count, 0)),
-                    static_cast<std::size_t>(std::max(status.total_count_change, 0))});
+                    static_cast<std::int64_t>(std::max(status.total_count, 0)),
+                    static_cast<std::int64_t>(std::max(status.total_count_change, 0))});
         }
     }
 

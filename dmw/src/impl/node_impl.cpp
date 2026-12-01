@@ -24,6 +24,7 @@
 #include "impl/client_impl.hpp"
 #include "impl/server_impl.hpp"
 #include "impl/response.hpp"
+#include "impl/time_jump_event_impl.hpp"
 
 namespace dmw {
 
@@ -94,9 +95,56 @@ Node::Impl::Impl(
   parameters_(std::make_unique<impl::ParameterStoreState>(
       allow_undeclared_parameters,
       impl::select_parameter_overrides(parameter_overrides, fully_qualified_name_))),
+  ros_clock_(std::make_shared<impl::ClockState>(
+      context_, ClockType::Ros, context_->runtime_mode() == RuntimeMode::ROS2)),
   node_id_(context_->discovery_graph()->add_local_node(name_, node_namespace_)) {}
 
-Node::Impl::~Impl() noexcept { context_->discovery_graph()->release_local_node(node_id_); }
+Node::Impl::~Impl() noexcept {
+    if (ros_clock_) ros_clock_->close_node_clock();
+    context_->discovery_graph()->release_local_node(node_id_);
+}
+
+Result<void> Node::Impl::initialize_ros_clock() {
+    return ros_clock_->initialize_realtime_monitor();
+}
+
+Result<std::unique_ptr<Clock>> Node::Impl::ros_clock() const {
+    const auto operation = context_->try_acquire_operation();
+    if (!operation) {
+        return Result<std::unique_ptr<Clock>>::failure(
+            Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    }
+    auto clock_impl = std::make_unique<Clock::Impl>(ros_clock_);
+    return context_->publish_created(
+        operation, std::unique_ptr<Clock>(new Clock(std::move(clock_impl))));
+}
+
+Result<std::pair<std::uint64_t, std::uint64_t>> Node::Impl::prepare_ros_time_update() const {
+    return ros_clock_->prepare_ros_time_update();
+}
+
+Result<void> Node::Impl::update_ros_time(
+    std::uint64_t clock_identity, std::uint64_t generation, TimePoint time) {
+    return ros_clock_->update_ros_time(clock_identity, generation, time);
+}
+
+Result<std::unique_ptr<TimeJumpEvent>> Node::Impl::create_time_jump_event() {
+    const auto operation = context_->try_acquire_operation();
+    if (!operation) {
+        return Result<std::unique_ptr<TimeJumpEvent>>::failure(
+            Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    }
+    auto wait_state = std::make_shared<GuardConditionState>(context_);
+    auto registration = ros_clock_->register_jump_event(wait_state);
+    if (!registration) {
+        return Result<std::unique_ptr<TimeJumpEvent>>::failure(std::move(registration.error()));
+    }
+    auto event_impl = std::make_unique<TimeJumpEvent::Impl>(
+        ros_clock_, std::move(wait_state), registration.value().id,
+        registration.value().initial_revision);
+    return context_->publish_created(
+        operation, std::unique_ptr<TimeJumpEvent>(new TimeJumpEvent(std::move(event_impl))));
+}
 
 Result<Parameter> Node::Impl::declare_parameter(
     std::string_view name, const ParameterValue& default_value,

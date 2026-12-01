@@ -234,7 +234,7 @@ struct Registration {
     /// commits triggers only after validating its complete topology snapshot.
     std::uint32_t ready_mask(std::uint64_t* observed_guard = nullptr) noexcept {
         if (guard) {
-            if (kind == WaitableKind::Event) {
+            if (kind == WaitableKind::Event || kind == WaitableKind::TimeJumpEvent) {
                 return guard->pending.load(std::memory_order_acquire) ? kWaitableReadyBit : 0U;
             }
             const auto triggered = guard->trigger_generation.load(std::memory_order_acquire);
@@ -855,7 +855,8 @@ public:
         // mutation may intervene between validation and consuming triggers.
         for (const auto& candidate : ready) {
             const auto& registration = candidate.first;
-            if (registration->guard && registration->kind != WaitableKind::Event)
+            if (registration->guard && registration->kind != WaitableKind::Event &&
+                registration->kind != WaitableKind::TimeJumpEvent)
                 (void)registration->guard->consume_trigger(candidate.second);
         }
         return true;

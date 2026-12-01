@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "dmw/node.hpp"
+#include "impl/clock_impl.hpp"
 #include "impl/context.hpp"
 #include "impl/parameter_store.hpp"
 
@@ -30,6 +31,13 @@ public:
     const impl::ParameterStoreState& parameters() const noexcept { return *parameters_; }
     impl::ParameterStoreState& parameters() noexcept { return *parameters_; }
     bool graph_registered() const noexcept { return node_id_ != 0; }
+    Result<void> initialize_ros_clock();
+    const std::shared_ptr<impl::ClockState>& ros_clock_state() const noexcept { return ros_clock_; }
+    Result<std::unique_ptr<Clock>> ros_clock() const;
+    Result<std::pair<std::uint64_t, std::uint64_t>> prepare_ros_time_update() const;
+    Result<void> update_ros_time(
+        std::uint64_t clock_identity, std::uint64_t generation, TimePoint time);
+    Result<std::unique_ptr<TimeJumpEvent>> create_time_jump_event();
     Result<std::unique_ptr<Publisher>> create_publisher(
         const MessageType&, std::string_view, const Qos&);
     Result<std::unique_ptr<Subscriber>> create_subscriber(
@@ -64,6 +72,7 @@ private:
     std::string fully_qualified_name_;
     std::vector<RemapRule> remaps_;
     std::unique_ptr<impl::ParameterStoreState> parameters_;
+    std::shared_ptr<impl::ClockState> ros_clock_;
     std::uint64_t node_id_{0};
 };
 

@@ -18,20 +18,20 @@ enum class EventType {
 };
 
 struct DeadlineMissedInfo {
-    std::int32_t total_count{0};
-    std::int32_t total_count_change{0};
+    std::int64_t total_count{0};
+    std::int64_t total_count_change{0};
 };
 
 struct LivelinessLostInfo {
-    std::int32_t total_count{0};
-    std::int32_t total_count_change{0};
+    std::int64_t total_count{0};
+    std::int64_t total_count_change{0};
 };
 
 struct LivelinessChangedInfo {
-    std::int32_t alive_count{0};
-    std::int32_t not_alive_count{0};
-    std::int32_t alive_count_change{0};
-    std::int32_t not_alive_count_change{0};
+    std::int64_t alive_count{0};
+    std::int64_t not_alive_count{0};
+    std::int64_t alive_count_change{0};
+    std::int64_t not_alive_count_change{0};
 };
 
 enum class QosPolicyKind {
@@ -45,14 +45,14 @@ enum class QosPolicyKind {
 };
 
 struct IncompatibleQosInfo {
-    std::int32_t total_count{0};
-    std::int32_t total_count_change{0};
-    QosPolicyKind last_policy{QosPolicyKind::Unknown};
+    std::int64_t total_count{0};
+    std::int64_t total_count_change{0};
+    QosPolicyKind last_policy_kind{QosPolicyKind::Unknown};
 };
 
 struct MessageLostInfo {
-    std::size_t total_count{0};
-    std::size_t total_count_change{0};
+    std::int64_t total_count{0};
+    std::int64_t total_count_change{0};
 };
 
 using EventInfo = std::variant<

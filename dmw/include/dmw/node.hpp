@@ -7,11 +7,12 @@
 #include <utility>
 #include <vector>
 
-#include "dmw/client.hpp"
-#include "dmw/arguments.hpp"
 #include "dmw/action_client.hpp"
 #include "dmw/action_server.hpp"
 #include "dmw/action_type.hpp"
+#include "dmw/arguments.hpp"
+#include "dmw/client.hpp"
+#include "dmw/clock.hpp"
 #include "dmw/message_type.hpp"
 #include "dmw/parameter.hpp"
 #include "dmw/parameter_change_set.hpp"
@@ -22,6 +23,7 @@
 #include "dmw/server.hpp"
 #include "dmw/service_type.hpp"
 #include "dmw/subscriber.hpp"
+#include "dmw/time_jump_event.hpp"
 #include "dmw/visibility_control.hpp"
 
 namespace dmw {
@@ -110,6 +112,18 @@ public:
     Result<std::unique_ptr<ActionServer>> create_action_server(
         const ActionType& type, std::string_view action_name,
         const ActionServerOptions& options = {});
+
+    /// Return a Clock facade sharing this Node's ROS clock backing.
+    Result<std::unique_ptr<Clock>> ros_clock() const;
+
+    /// Capture this Node's ROS clock identity and activation generation.
+    Result<ClockUpdateToken> prepare_ros_time_update() const;
+
+    /// Apply one validated ROS time sample against a previously prepared token.
+    Result<void> update_ros_time(const ClockUpdateToken& token, TimePoint time);
+
+    /// Create an independent TimeJumpEvent cursor on this Node's ROS clock.
+    Result<std::unique_ptr<TimeJumpEvent>> create_time_jump_event();
 
 private:
     friend class Context;
