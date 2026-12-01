@@ -68,6 +68,22 @@ int main() {
     assert(liveliness_info.alive_count_change == 2);
     assert(liveliness_info.not_alive_count_change == 2);
 
+    const auto deadline_registration =
+        source->register_event(dmw::EventType::RequestedDeadlineMissed, event);
+    assert(deadline_registration != 0);
+    // A native update between a take snapshot and its acknowledgement must
+    // stay pending. Clearing unconditionally would lose the later event wake.
+    source->update(dmw::EventType::RequestedDeadlineMissed, dmw::DeadlineMissedInfo{6, 1});
+    const auto consumed = source->snapshot(dmw::EventType::RequestedDeadlineMissed);
+    source->update(dmw::EventType::RequestedDeadlineMissed, dmw::DeadlineMissedInfo{7, 1});
+    source->clear_pending_if_current(
+        dmw::EventType::RequestedDeadlineMissed, consumed.generation, *event);
+    assert(event->is_pending());
+    const auto latest = source->snapshot(dmw::EventType::RequestedDeadlineMissed);
+    source->clear_pending_if_current(
+        dmw::EventType::RequestedDeadlineMissed, latest.generation, *event);
+    assert(!event->is_pending());
+
     source->close();
     assert(!source->alive.load());
     return 0;

@@ -54,6 +54,9 @@ public:
     void unregister_event(std::uint64_t registration_id) noexcept;
     std::size_t event_registration_count() const noexcept;
     Snapshot snapshot(EventType type) const;
+    /// A take may acknowledge only the generation it actually observed.
+    void clear_pending_if_current(
+        EventType type, std::uint64_t observed, GuardConditionState& event) noexcept;
     bool is_exhausted() const noexcept { return exhausted_.load(std::memory_order_acquire); }
     void update(EventType type, EventInfo info) noexcept;
     /// Called after the owning DDS endpoint has detached its listener and

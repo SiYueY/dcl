@@ -405,6 +405,12 @@ EventParentState::Snapshot EventParentState::snapshot(EventType type) const {
         current.generation == 0 ? empty_event_info(type) : current.info, current.generation};
 }
 
+void EventParentState::clear_pending_if_current(
+    EventType type, std::uint64_t observed, GuardConditionState& event) noexcept {
+    std::lock_guard lock(mutex);
+    if (slot(type).generation == observed) event.clear_pending();
+}
+
 void EventParentState::update(EventType type, EventInfo info) noexcept {
     std::uint64_t notification_limit = 0;
     bool notify_all = false;

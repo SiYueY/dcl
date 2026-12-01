@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 
 #include "dmw/event.hpp"
 #include "impl/event_parent_state.hpp"
@@ -34,6 +35,7 @@ private:
     std::shared_ptr<impl::EventParentState> parent_;
     EventType type_;
     std::shared_ptr<GuardConditionState> wait_state_;
+    std::mutex take_mutex_;
     impl::EventParentState::Snapshot cursor_;
     std::uint64_t registration_id_;
 };

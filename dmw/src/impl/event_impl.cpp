@@ -42,6 +42,7 @@ EventInfo difference(const EventInfo& current, const EventInfo& cursor) {
 }  // namespace
 
 Result<bool> Event::Impl::take(EventInfo& info) {
+    std::lock_guard lock(take_mutex_);
     const auto operation = parent_->context->try_acquire_operation();
     if (!operation) {
         return Result<bool>::failure(Error(ErrorCode::ContextShutdown, "Context is shut down"));
@@ -60,7 +61,7 @@ Result<bool> Event::Impl::take(EventInfo& info) {
     }
     info = difference(current.info, cursor_.info);
     cursor_ = current;
-    wait_state_->clear_pending();
+    parent_->clear_pending_if_current(type_, current.generation, *wait_state_);
     return Result<bool>::success(true);
 }
 
