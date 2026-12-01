@@ -111,7 +111,7 @@ void bind_timer(py::module_ &module) {
       .def_property_readonly(
           "period_ns",
           [](NativeTimer &self) {
-            return self.backing()->operation()->period().count();
+            return unwrap(self.backing()->operation()->period()).count();
           })
       .def(
           "exchange_period",

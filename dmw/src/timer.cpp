@@ -322,7 +322,7 @@ Timer::Impl::Impl(
 Timer::Timer(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 Timer::~Timer() noexcept = default;
 
-std::chrono::nanoseconds Timer::period() const noexcept { return impl_->period(); }
+Result<std::chrono::nanoseconds> Timer::period() const { return impl_->period(); }
 ClockType Timer::clock_type() const noexcept { return impl_->clock_type(); }
 Result<bool> Timer::is_canceled() const { return impl_->is_canceled(); }
 Result<bool> Timer::is_ready() const { return impl_->is_ready(); }

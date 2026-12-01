@@ -37,7 +37,7 @@ public:
     Timer(Timer&&) = delete;
     Timer& operator=(Timer&&) = delete;
 
-    std::chrono::nanoseconds period() const noexcept;
+    Result<std::chrono::nanoseconds> period() const;
     ClockType clock_type() const noexcept;
 
     Result<bool> is_canceled() const;

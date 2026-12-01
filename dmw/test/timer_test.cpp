@@ -42,7 +42,7 @@ void test_zero_period_is_always_ready() {
     auto timer = context.value()->create_timer(*steady.value(), dmw::TimerOptions{0ns, true});
     assert(timer);
     assert(timer.value()->clock_type() == dmw::ClockType::Steady);
-    assert(timer.value()->period() == 0ns);
+    assert(timer.value()->period().value() == 0ns);
 
     for (int index = 0; index < 3; ++index) {
         const auto ready = timer.value()->is_ready();
@@ -123,7 +123,7 @@ void test_exchange_period() {
     const auto previous = timer.value()->exchange_period(2ms);
     assert(previous);
     assert(previous.value() == 5ms);
-    assert(timer.value()->period() == 2ms);
+    assert(timer.value()->period().value() == 2ms);
 }
 
 void test_concurrent_consume_is_exactly_once() {
@@ -315,6 +315,8 @@ void test_context_shutdown() {
     auto timer = context.value()->create_timer(*steady.value(), dmw::TimerOptions{1ms, true});
     assert(timer);
     assert(context.value()->shutdown());
+    const auto period = timer.value()->period();
+    assert(!period && period.error().code() == dmw::ErrorCode::ContextShutdown);
     const auto ready = timer.value()->is_ready();
     assert(!ready);
     assert(ready.error().code() == dmw::ErrorCode::ContextShutdown);

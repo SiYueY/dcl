@@ -40,8 +40,16 @@ public:
     const std::shared_ptr<impl::Context>& context() const noexcept { return context_; }
     const std::shared_ptr<ClockState>& clock() const noexcept { return clock_; }
 
-    std::chrono::nanoseconds period() const noexcept {
-        return std::chrono::nanoseconds(period_ns_.load(std::memory_order_acquire));
+    Result<std::chrono::nanoseconds> period() const {
+        if (closing.load(std::memory_order_acquire))
+            return Result<std::chrono::nanoseconds>::failure(
+                Error(ErrorCode::ParentDestroyed, "Timer is closing"));
+        const auto operation = context_->try_acquire_operation();
+        if (!operation)
+            return Result<std::chrono::nanoseconds>::failure(
+                Error(ErrorCode::ContextShutdown, "Context is shut down"));
+        return Result<std::chrono::nanoseconds>::success(
+            std::chrono::nanoseconds(period_ns_.load(std::memory_order_acquire)));
     }
 
     ClockType clock_type() const noexcept { return clock_->type(); }
@@ -105,7 +113,7 @@ public:
     ~Impl() noexcept { state_->close(); }
     Result<void> initialize() { return state_->initialize_clock_wake_target(); }
 
-    std::chrono::nanoseconds period() const noexcept { return state_->period(); }
+    Result<std::chrono::nanoseconds> period() const { return state_->period(); }
     ClockType clock_type() const noexcept { return state_->clock_type(); }
     Result<bool> is_canceled() const { return state_->is_canceled(); }
     Result<bool> is_ready() const { return state_->is_ready(); }

@@ -19,6 +19,9 @@ def test_clock_ros_override_and_timer_consumption():
         node = Node("timer_node", context=context)
         fired = []
         timer = node.create_timer(0.001, fired.append)
+        assert timer.timer_period_ns == 1_000_000
+        assert timer.exchange_period(0.002) == 1_000_000
+        assert timer.timer_period_ns == 2_000_000
         executor = SingleThreadedExecutor(context)
         executor.add_node(node)
         deadline = time.monotonic() + 1.0
