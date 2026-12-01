@@ -2,6 +2,7 @@
 #define DMW_ACTION_SERVER_HPP_
 
 #include <chrono>
+#include <cstddef>
 #include <memory>
 #include <string_view>
 #include <utility>
@@ -12,6 +13,7 @@
 #include "dmw/qos.hpp"
 #include "dmw/request_id.hpp"
 #include "dmw/result.hpp"
+#include "dmw/server.hpp"
 #include "dmw/visibility_control.hpp"
 
 namespace dmw {
@@ -29,6 +31,8 @@ struct ActionServerOptions {
 
     /// How long a terminal goal stays visible for late GetResult requests.
     std::chrono::nanoseconds result_timeout{std::chrono::seconds(10)};
+    std::size_t max_goal_records{4096};
+    ServerOptions goal_requests{}, cancel_requests{}, result_requests{};
 };
 
 /// Aggregate Action server primitive and the sole Goal FSM authority.
@@ -57,21 +61,22 @@ public:
     Result<void> discard_cancel_request(const RequestId& request_id);
     Result<void> discard_result_request(const RequestId& request_id);
 
-    Result<void> publish_feedback(const void* feedback);
-    Result<void> publish_status(const void* status);
+    Result<void> write_feedback(const void* feedback);
+    Result<void> write_status(const void* status);
 
     /// Commit an accepted goal and its wire response as one transaction.
     Result<GoalTransition> accept_goal(
-        const RequestId& request_id, const GoalInfo& goal_info, const void* accepted_response,
-        GoalAcceptMode mode);
+        const RequestId& request_id, const GoalInfo& goal_info, GoalAcceptMode mode,
+        const void* accepted_response);
 
     Result<GoalState> goal_state(const GoalId& goal_id) const;
     Result<GoalTransition> update_goal_state(const GoalId& goal_id, GoalEvent event);
 
     Result<CancelSelection> select_cancel_goals(const CancelGoalCriteria& criteria) const;
+    Result<std::vector<GoalInfo>> commit_cancel_goals(const std::vector<GoalId>& goal_ids);
 
-    Result<ResultRequestDisposition> register_result_request(
-        const GoalId& goal_id, const RequestId& request_id);
+    Result<ResultRequestDisposition> associate_result_request(
+        const RequestId& request_id, const GoalId& goal_id);
     Result<std::vector<RequestId>> take_pending_result_requests(const GoalId& goal_id);
 
     Result<std::vector<GoalStatusInfo>> status_snapshot() const;

@@ -464,7 +464,7 @@ int main() {
             goal_info.goal_id.data[0] = static_cast<std::uint8_t>(goal);
             const int accepted = 1;
             const auto transition = action_server.value()->accept_goal(
-                request_id, goal_info, &accepted, dmw::GoalAcceptMode::Execute);
+                request_id, goal_info, dmw::GoalAcceptMode::Execute, &accepted);
             assert(transition);
             assert(action_server.value()->update_goal_state(
                 goal_info.goal_id, dmw::GoalEvent::Succeed));
@@ -479,7 +479,7 @@ int main() {
             dmw::GoalId goal_id;
             goal_id.data[0] = static_cast<std::uint8_t>(goal);
             const auto disposition =
-                action_server.value()->register_result_request(goal_id, request_id);
+                action_server.value()->associate_result_request(request_id, goal_id);
             assert(disposition);
             if (disposition.value() == dmw::ResultRequestDisposition::Terminal) {
                 const int result = goal_results.count(goal) != 0 ? goal_results[goal] : -1;

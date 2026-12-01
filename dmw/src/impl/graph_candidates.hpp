@@ -97,12 +97,19 @@ struct ActionClientEndpointQos {
 };
 
 /// True when any participant holds a complete Action server composition whose
-/// wire types match `types`. Endpoint direction prevents a local client from
-/// being mistaken for a server.
+/// wire types and client-specific QoS match `types` / `client_qos`.
+///
+/// In ROS 2 mode, follows §3.5.6 / §3.9.11:
+/// - Local participant or PresentValid metadata: requires one Node owning all 8
+///   compatible server endpoints; never falls back on incomplete/split metadata.
+/// - PresentEmpty or Conflict metadata: metadata-present fact; never falls back.
+/// - Absent metadata: allows availability-only structural fallback ONLY when
+///   every one of the 8 required server roles has strictly 1 active endpoint in
+///   the active participant (zero role ambiguity) and all 8 are QoS-compatible.
 bool has_action_server(
     const std::vector<EndpointCandidate>& candidates, const ActionEndpointNames& names,
     const ActionEndpointTypes& types, RuntimeMode mode,
-    const ActionClientEndpointQos* client_qos = nullptr);
+    const ActionClientEndpointQos* client_qos = nullptr, const GraphView* view = nullptr);
 
 }  // namespace dmw::impl
 

@@ -659,6 +659,17 @@ Result<std::unique_ptr<ActionServer>> Node::Impl::create_action_server(
         return Result<std::unique_ptr<ActionServer>>::failure(
             Error(ErrorCode::InvalidArgument, "result_timeout must not be negative"));
     }
+    if (options.max_goal_records == 0) {
+        return Result<std::unique_ptr<ActionServer>>::failure(
+            Error(ErrorCode::InvalidArgument, "max_goal_records must be greater than zero"));
+    }
+    if (options.goal_requests.max_pending_requests == 0 ||
+        options.cancel_requests.max_pending_requests == 0 ||
+        options.result_requests.max_pending_requests == 0) {
+        return Result<std::unique_ptr<ActionServer>>::failure(Error(
+            ErrorCode::InvalidArgument,
+            "ActionServer constituent max_pending_requests must be greater than zero"));
+    }
     auto logical_name = impl::resolve_remapped_name(
         impl_->name_, impl_->node_namespace_, impl_->remaps_, action_name);
     if (!logical_name)
@@ -674,14 +685,16 @@ Result<std::unique_ptr<ActionServer>> Node::Impl::create_action_server(
             Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
 
-    auto goal =
-        impl_->create_server(type.send_goal_type(), names->send_goal, options.goal_service_qos, {});
+    auto goal = impl_->create_server(
+        type.send_goal_type(), names->send_goal, options.goal_service_qos, options.goal_requests);
     if (!goal) return Result<std::unique_ptr<ActionServer>>::failure(std::move(goal.error()));
     auto cancel = impl_->create_server(
-        type.cancel_goal_type(), names->cancel_goal, options.cancel_service_qos, {});
+        type.cancel_goal_type(), names->cancel_goal, options.cancel_service_qos,
+        options.cancel_requests);
     if (!cancel) return Result<std::unique_ptr<ActionServer>>::failure(std::move(cancel.error()));
     auto result = impl_->create_server(
-        type.get_result_type(), names->get_result, options.result_service_qos, {});
+        type.get_result_type(), names->get_result, options.result_service_qos,
+        options.result_requests);
     if (!result) return Result<std::unique_ptr<ActionServer>>::failure(std::move(result.error()));
     auto feedback =
         impl_->create_publisher(type.feedback_type(), names->feedback, options.feedback_topic_qos);
@@ -694,7 +707,7 @@ Result<std::unique_ptr<ActionServer>> Node::Impl::create_action_server(
     auto server_impl = std::make_unique<ActionServer::Impl>(
         impl_->context_, std::move(logical_name.value()), std::move(goal.value()),
         std::move(cancel.value()), std::move(result.value()), std::move(feedback.value()),
-        std::move(status.value()), options.result_timeout);
+        std::move(status.value()), options.result_timeout, options.max_goal_records);
     if (impl_->context_->is_shutdown()) {
         return Result<std::unique_ptr<ActionServer>>::failure(
             Error(ErrorCode::ContextShutdown, "Context is shut down"));

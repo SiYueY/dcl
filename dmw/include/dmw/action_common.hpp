@@ -50,13 +50,13 @@ struct GoalInfo {
 };
 
 enum class GoalState {
-    Unknown,
-    Accepted,
-    Executing,
-    Canceling,
-    Succeeded,
-    Canceled,
-    Aborted
+    Unknown = 0,
+    Accepted = 1,
+    Executing = 2,
+    Canceling = 3,
+    Succeeded = 4,
+    Canceled = 5,
+    Aborted = 6
 };
 
 enum class GoalEvent { Execute, CancelGoal, Succeed, Abort, Canceled };
@@ -64,9 +64,9 @@ enum class GoalEvent { Execute, CancelGoal, Succeed, Abort, Canceled };
 enum class GoalAcceptMode { Defer, Execute };
 
 struct GoalTransition {
-    GoalState previous{GoalState::Unknown};
-    GoalState current{GoalState::Unknown};
-    bool became_terminal{false};
+    GoalInfo goal;
+    GoalState previous;
+    GoalState current;
 };
 
 /// Terminal states never transition again.
@@ -81,8 +81,8 @@ inline bool is_cancelable_goal_state(GoalState state) noexcept {
 }
 
 struct GoalStatusInfo {
-    GoalInfo goal_info;
-    GoalState state{GoalState::Unknown};
+    GoalInfo goal;
+    GoalState state;
 };
 
 struct CancelGoalCriteria {
@@ -92,12 +92,15 @@ struct CancelGoalCriteria {
     std::chrono::nanoseconds stamp{0};
 };
 
+enum class CancelSelectionCode { None = 0, Rejected = 1, UnknownGoal = 2, GoalTerminated = 3 };
+
 /// Goals selected by one CancelGoal request, mirroring the ROS 2 response.
 struct CancelSelection {
-    std::vector<GoalInfo> goals;
+    CancelSelectionCode code;
+    std::vector<GoalInfo> candidates;
 };
 
-enum class ResultRequestDisposition { UnknownGoal, Pending, Terminal };
+enum class ResultRequestDisposition { Pending, Terminal, UnknownGoal };
 
 /// Aggregate readiness snapshot of one ActionClient registration.
 struct ActionClientReadySet {

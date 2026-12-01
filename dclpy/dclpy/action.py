@@ -579,8 +579,8 @@ class ActionServer(Entity):
             work.respond_payload(self._unknown_result_payload())
             self._protocol[work.ticket] = ("result", None)
             return False
-        disposition = self._native.register_result_request(
-            self._native_goal_id(identifier), work.request_id)
+        disposition = self._native.associate_result_request(
+            work.request_id, self._native_goal_id(identifier))
         if disposition == _native._ResultRequestDisposition.PENDING:
             self._pending_results[work.request_id] = work
             self._finish_lane(executor)
@@ -708,9 +708,9 @@ class ActionServer(Entity):
         message = self.action_type.Impl.GoalStatusMessage()
         for item in self._native.status_snapshot():
             status = goal_status_type()
-            status.goal_info.goal_id.uuid = list(item.goal_info.goal_id.data)
-            status.goal_info.stamp.sec = item.goal_info.accepted_stamp_ns // 1_000_000_000
-            status.goal_info.stamp.nanosec = item.goal_info.accepted_stamp_ns % 1_000_000_000
+            status.goal_info.goal_id.uuid = list(item.goal.goal_id.data)
+            status.goal_info.stamp.sec = item.goal.accepted_stamp_ns // 1_000_000_000
+            status.goal_info.stamp.nanosec = item.goal.accepted_stamp_ns % 1_000_000_000
             status.status = int(item.state)
             message.status_list.append(status)
         self._status_inflight_revision = self._status_revision

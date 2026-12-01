@@ -105,7 +105,8 @@ public:
         std::shared_ptr<impl::Context> context, std::string action_name,
         std::unique_ptr<Server> goal_server, std::unique_ptr<Server> cancel_server,
         std::unique_ptr<Server> result_server, std::unique_ptr<Publisher> feedback_publisher,
-        std::unique_ptr<Publisher> status_publisher, std::chrono::nanoseconds result_timeout);
+        std::unique_ptr<Publisher> status_publisher, std::chrono::nanoseconds result_timeout,
+        std::size_t max_goal_records = 4096);
     ~Impl() noexcept;
 
     Result<bool> read_goal_request(void* request, RequestId& request_id);
@@ -117,18 +118,19 @@ public:
     Result<void> discard_goal_request(const RequestId& request_id);
     Result<void> discard_cancel_request(const RequestId& request_id);
     Result<void> discard_result_request(const RequestId& request_id);
-    Result<void> publish_feedback(const void* feedback);
-    Result<void> publish_status(const void* status);
+    Result<void> write_feedback(const void* feedback);
+    Result<void> write_status(const void* status);
 
     Result<GoalTransition> accept_goal(
-        const RequestId& request_id, const GoalInfo& goal_info, const void* accepted_response,
-        GoalAcceptMode mode);
+        const RequestId& request_id, const GoalInfo& goal_info, GoalAcceptMode mode,
+        const void* accepted_response);
 
     Result<GoalState> goal_state(const GoalId& goal_id) const;
     Result<GoalTransition> update_goal_state(const GoalId& goal_id, GoalEvent event);
     Result<CancelSelection> select_cancel_goals(const CancelGoalCriteria& criteria) const;
-    Result<ResultRequestDisposition> register_result_request(
-        const GoalId& goal_id, const RequestId& request_id);
+    Result<std::vector<GoalInfo>> commit_cancel_goals(const std::vector<GoalId>& goal_ids);
+    Result<ResultRequestDisposition> associate_result_request(
+        const RequestId& request_id, const GoalId& goal_id);
     Result<std::vector<RequestId>> take_pending_result_requests(const GoalId& goal_id);
     Result<std::vector<GoalStatusInfo>> status_snapshot() const;
     Result<std::vector<GoalId>> take_expired_goals();

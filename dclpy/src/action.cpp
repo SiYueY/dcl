@@ -171,11 +171,15 @@ void bind_actions(py::module_ &module) {
       .value("PENDING", dmw::ResultRequestDisposition::Pending)
       .value("TERMINAL", dmw::ResultRequestDisposition::Terminal);
   py::class_<dmw::GoalTransition>(module, "GoalTransition")
+      .def_readonly("goal", &dmw::GoalTransition::goal)
       .def_readonly("previous", &dmw::GoalTransition::previous)
       .def_readonly("current", &dmw::GoalTransition::current)
-      .def_readonly("became_terminal", &dmw::GoalTransition::became_terminal);
+      .def_property_readonly("became_terminal", [](const dmw::GoalTransition &t) {
+        return dmw::is_terminal_goal_state(t.current);
+      });
   py::class_<dmw::GoalStatusInfo>(module, "GoalStatusInfo")
-      .def_readonly("goal_info", &dmw::GoalStatusInfo::goal_info)
+      .def_readonly("goal", &dmw::GoalStatusInfo::goal)
+      .def_readonly("goal_info", &dmw::GoalStatusInfo::goal)
       .def_readonly("state", &dmw::GoalStatusInfo::state);
   auto client =
       py::class_<NativeActionClient, NativeWaitable,
@@ -354,11 +358,11 @@ void bind_actions(py::module_ &module) {
           },
           py::call_guard<py::gil_scoped_release>())
       .def(
-          "register_result_request",
-          [](NativeActionServer &self, const dmw::GoalId &goal_id,
-             const dmw::RequestId &request_id) {
-            return unwrap(self.backing()->operation()->register_result_request(
-                goal_id, request_id));
+          "associate_result_request",
+          [](NativeActionServer &self, const dmw::RequestId &request_id,
+             const dmw::GoalId &goal_id) {
+            return unwrap(self.backing()->operation()->associate_result_request(
+                request_id, goal_id));
           },
           py::call_guard<py::gil_scoped_release>())
       .def(
@@ -375,7 +379,13 @@ void bind_actions(py::module_ &module) {
             dmw::CancelGoalCriteria criteria;
             criteria.goal_id = goal_id;
             criteria.stamp = std::chrono::nanoseconds(stamp_ns);
-            return unwrap(self.backing()->operation()->select_cancel_goals(criteria)).goals;
+            return unwrap(self.backing()->operation()->select_cancel_goals(criteria)).candidates;
+          },
+          py::call_guard<py::gil_scoped_release>())
+      .def(
+          "commit_cancel_goals",
+          [](NativeActionServer &self, const std::vector<dmw::GoalId> &goal_ids) {
+            return unwrap(self.backing()->operation()->commit_cancel_goals(goal_ids));
           },
           py::call_guard<py::gil_scoped_release>())
       .def(

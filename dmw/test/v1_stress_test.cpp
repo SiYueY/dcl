@@ -311,7 +311,7 @@ void stress_action(std::uint32_t domain, const dmw::ActionType& action_type) {
         goal_info.goal_id.data[15] = seed;
         const int accepted_response = 1;
         const auto accepted = server.value()->accept_goal(
-            request_id, goal_info, &accepted_response, dmw::GoalAcceptMode::Execute);
+            request_id, goal_info, dmw::GoalAcceptMode::Execute, &accepted_response);
         assert(accepted);
         assert(server.value()->update_goal_state(goal_info.goal_id, dmw::GoalEvent::Succeed));
     }

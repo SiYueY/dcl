@@ -130,10 +130,10 @@ Result<bool> ActionClient::Impl::check_availability() const {
         return Result<bool>::failure(
             Error(ErrorCode::DDSError, "Discovery graph is unavailable"));
     }
-    const auto candidates =
-        impl::collect_endpoint_candidates(context_->runtime_mode(), graph->view());
-    return Result<bool>::success(
-        impl::has_action_server(candidates, names_, types_, context_->runtime_mode(), &client_qos));
+    const auto view = graph->view();
+    const auto candidates = impl::collect_endpoint_candidates(context_->runtime_mode(), view);
+    return Result<bool>::success(impl::has_action_server(
+        candidates, names_, types_, context_->runtime_mode(), &client_qos, &view));
 }
 
 Result<bool> ActionClient::Impl::server_is_available() const { return check_availability(); }
@@ -249,7 +249,8 @@ ActionServer::Impl::Impl(
     std::shared_ptr<impl::Context> context, std::string action_name,
     std::unique_ptr<Server> goal_server, std::unique_ptr<Server> cancel_server,
     std::unique_ptr<Server> result_server, std::unique_ptr<Publisher> feedback_publisher,
-    std::unique_ptr<Publisher> status_publisher, std::chrono::nanoseconds result_timeout)
+    std::unique_ptr<Publisher> status_publisher, std::chrono::nanoseconds result_timeout,
+    std::size_t max_goal_records)
 : context_(std::move(context)),
   action_name_(std::move(action_name)),
   goal_server_(std::move(goal_server)),
@@ -257,7 +258,7 @@ ActionServer::Impl::Impl(
   result_server_(std::move(result_server)),
   feedback_publisher_(std::move(feedback_publisher)),
   status_publisher_(std::move(status_publisher)),
-  goals_(std::make_shared<impl::ActionGoalRegistry>(result_timeout)) {}
+  goals_(std::make_shared<impl::ActionGoalRegistry>(result_timeout, max_goal_records)) {}
 
 ActionServer::Impl::~Impl() noexcept = default;
 
@@ -313,50 +314,94 @@ Result<void> ActionServer::Impl::discard_result_request(const RequestId& request
     return discarded;
 }
 
-Result<void> ActionServer::Impl::publish_feedback(const void* feedback) {
+Result<void> ActionServer::Impl::write_feedback(const void* feedback) {
     return feedback_publisher_->write(feedback);
 }
 
-Result<void> ActionServer::Impl::publish_status(const void* status) {
+Result<void> ActionServer::Impl::write_status(const void* status) {
     return status_publisher_->write(status);
 }
 
 Result<GoalTransition> ActionServer::Impl::accept_goal(
-    const RequestId& request_id, const GoalInfo& goal_info, const void* accepted_response,
-    GoalAcceptMode mode) {
+    const RequestId& request_id, const GoalInfo& goal_info, GoalAcceptMode mode,
+    const void* accepted_response) {
+    if (accepted_response == nullptr) {
+        return Result<GoalTransition>::failure(
+            Error(ErrorCode::InvalidArgument, "Accepted response must not be null"));
+    }
     const auto operation = context_->try_acquire_operation();
     if (!operation) {
         return Result<GoalTransition>::failure(
             Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
-    // Reserve local state first: the only allocation happens here, before the
-    // wire write, so a successful response can be committed without failure.
-    if (!goals_->reserve(goal_info.goal_id)) {
-        return Result<GoalTransition>::failure(
-            Error(ErrorCode::AlreadyExists, "Goal is already accepted"));
-    }
+    // Verify the SendGoal RequestId is pending before reserving a Goal slot.
+    auto pending = goal_server_->impl_->check_pending_request(request_id);
+    if (!pending) return Result<GoalTransition>::failure(std::move(pending.error()));
+
+    // Reserve local Goal slot and preallocate expiry notification storage
+    // before any wire write so accepted response commit is allocation-free.
+    auto reserved = goals_->reserve(goal_info.goal_id);
+    if (!reserved) return Result<GoalTransition>::failure(std::move(reserved.error()));
+
     struct ReservationRollback {
         impl::ActionGoalRegistry& registry;
         const GoalId& id;
-        bool committed{false};
+        bool active{true};
         ~ReservationRollback() noexcept {
-            if (!committed) registry.rollback_reservation(id);
+            if (active) registry.rollback_reservation(id);
         }
     } rollback{*goals_, goal_info.goal_id};
-    auto written = goal_server_->write_response(request_id, accepted_response);
-    if (!written) {
-        return Result<GoalTransition>::failure(std::move(written.error()));
+
+    // Claim the SendGoal request before releasing locks to perform the DDS write.
+    auto claimed = goal_server_->impl_->claim_response(request_id);
+    if (!claimed) return Result<GoalTransition>::failure(std::move(claimed.error()));
+
+    // Execute the RC-05 four-disposition write path outside all protocol locks.
+    auto outcome = goal_server_->impl_->write_claimed_response_detailed(
+        request_id, claimed.value(), accepted_response);
+
+    switch (outcome.disposition) {
+        case impl::ResponseDisposition::Accepted: {
+            if (!goals_->commit(goal_info, mode)) {
+                rollback.active = false;
+                goals_->mark_indeterminate_fault(goal_info.goal_id);
+                return Result<GoalTransition>::failure(Error(
+                    ErrorCode::ProtocolFault,
+                    "Goal reservation was lost after accepted response commit"));
+            }
+            rollback.active = false;
+            GoalTransition transition{};
+            transition.goal = goal_info;
+            transition.previous = GoalState::Unknown;
+            transition.current =
+                mode == GoalAcceptMode::Execute ? GoalState::Executing : GoalState::Accepted;
+            return Result<GoalTransition>::success(transition);
+        }
+        case impl::ResponseDisposition::SuppressedTargetGone:
+            // Client disappeared before native write: NO GoalRecord is created,
+            // reservation rolls back, and SendGoal request is already retired.
+            return Result<GoalTransition>::failure(Error(
+                ErrorCode::NotFound,
+                "SendGoal client response reader disappeared before acceptance"));
+        case impl::ResponseDisposition::ProvenPreCommitFailure:
+            // Failed strictly before native write: reservation rolls back and
+            // SendGoal request is restored to Pending for retry or rejection.
+            return Result<GoalTransition>::failure(
+                outcome.error ? std::move(*outcome.error)
+                              : Error(ErrorCode::DDSError, "Accept response pre-commit failed"));
+        case impl::ResponseDisposition::IndeterminateFailure:
+            // Indeterminate native write: lock GoalId against reuse, keep
+            // SendGoal request in FaultCleanup, and forbid retry/rejection.
+            rollback.active = false;
+            goals_->mark_indeterminate_fault(goal_info.goal_id);
+            return Result<GoalTransition>::failure(
+                outcome.error ? std::move(*outcome.error)
+                              : Error(
+                                    ErrorCode::ProtocolFault,
+                                    "Accept response commit outcome is indeterminate"));
     }
-    if (!goals_->commit(goal_info, mode)) {
-        return Result<GoalTransition>::failure(
-            Error(ErrorCode::ProtocolFault, "Goal reservation was lost after response commit"));
-    }
-    rollback.committed = true;
-    GoalTransition transition;
-    transition.previous = GoalState::Unknown;
-    transition.current =
-        mode == GoalAcceptMode::Execute ? GoalState::Executing : GoalState::Accepted;
-    return Result<GoalTransition>::success(transition);
+    return Result<GoalTransition>::failure(
+        Error(ErrorCode::ProtocolFault, "Unknown response write disposition"));
 }
 
 Result<GoalState> ActionServer::Impl::goal_state(const GoalId& goal_id) const {
@@ -392,8 +437,18 @@ Result<CancelSelection> ActionServer::Impl::select_cancel_goals(
     return goals_->select_cancel_goals(criteria);
 }
 
-Result<ResultRequestDisposition> ActionServer::Impl::register_result_request(
-    const GoalId& goal_id, const RequestId& request_id) {
+Result<std::vector<GoalInfo>> ActionServer::Impl::commit_cancel_goals(
+    const std::vector<GoalId>& goal_ids) {
+    const auto operation = context_->try_acquire_operation();
+    if (!operation) {
+        return Result<std::vector<GoalInfo>>::failure(
+            Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    }
+    return goals_->commit_cancel_goals(goal_ids);
+}
+
+Result<ResultRequestDisposition> ActionServer::Impl::associate_result_request(
+    const RequestId& request_id, const GoalId& goal_id) {
     const auto operation = context_->try_acquire_operation();
     if (!operation) {
         return Result<ResultRequestDisposition>::failure(
@@ -402,7 +457,7 @@ Result<ResultRequestDisposition> ActionServer::Impl::register_result_request(
     std::lock_guard lock(result_coordination_mutex_);
     auto pending = result_server_->impl_->check_pending_request(request_id);
     if (!pending) return Result<ResultRequestDisposition>::failure(std::move(pending.error()));
-    return goals_->register_result_request(goal_id, request_id);
+    return goals_->associate_result_request(request_id, goal_id);
 }
 
 Result<std::vector<RequestId>> ActionServer::Impl::take_pending_result_requests(
@@ -531,16 +586,16 @@ Result<void> ActionServer::discard_cancel_request(const RequestId& request_id) {
 Result<void> ActionServer::discard_result_request(const RequestId& request_id) {
     return impl_->discard_result_request(request_id);
 }
-Result<void> ActionServer::publish_feedback(const void* feedback) {
-    return impl_->publish_feedback(feedback);
+Result<void> ActionServer::write_feedback(const void* feedback) {
+    return impl_->write_feedback(feedback);
 }
-Result<void> ActionServer::publish_status(const void* status) {
-    return impl_->publish_status(status);
+Result<void> ActionServer::write_status(const void* status) {
+    return impl_->write_status(status);
 }
 Result<GoalTransition> ActionServer::accept_goal(
-    const RequestId& request_id, const GoalInfo& goal_info, const void* accepted_response,
-    GoalAcceptMode mode) {
-    return impl_->accept_goal(request_id, goal_info, accepted_response, mode);
+    const RequestId& request_id, const GoalInfo& goal_info, GoalAcceptMode mode,
+    const void* accepted_response) {
+    return impl_->accept_goal(request_id, goal_info, mode, accepted_response);
 }
 Result<GoalState> ActionServer::goal_state(const GoalId& goal_id) const {
     return impl_->goal_state(goal_id);
@@ -552,9 +607,13 @@ Result<CancelSelection> ActionServer::select_cancel_goals(
     const CancelGoalCriteria& criteria) const {
     return impl_->select_cancel_goals(criteria);
 }
-Result<ResultRequestDisposition> ActionServer::register_result_request(
-    const GoalId& goal_id, const RequestId& request_id) {
-    return impl_->register_result_request(goal_id, request_id);
+Result<std::vector<GoalInfo>> ActionServer::commit_cancel_goals(
+    const std::vector<GoalId>& goal_ids) {
+    return impl_->commit_cancel_goals(goal_ids);
+}
+Result<ResultRequestDisposition> ActionServer::associate_result_request(
+    const RequestId& request_id, const GoalId& goal_id) {
+    return impl_->associate_result_request(request_id, goal_id);
 }
 Result<std::vector<RequestId>> ActionServer::take_pending_result_requests(const GoalId& goal_id) {
     return impl_->take_pending_result_requests(goal_id);

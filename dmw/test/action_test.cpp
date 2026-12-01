@@ -106,6 +106,34 @@ int main() {
     auto client_node = client_context.value()->create_node(client_node_options);
     assert(client_node);
 
+    // ActionServerOptions validation rejects zero capacities or negative timeout.
+    {
+        dmw::ActionServerOptions bad_timeout;
+        bad_timeout.result_timeout = -1ns;
+        const auto r1 = server_node.value()->create_action_server(action_type, "/dmw/bad", bad_timeout);
+        assert(!r1 && r1.error().code() == dmw::ErrorCode::InvalidArgument);
+
+        dmw::ActionServerOptions bad_goals;
+        bad_goals.max_goal_records = 0;
+        const auto r2 = server_node.value()->create_action_server(action_type, "/dmw/bad", bad_goals);
+        assert(!r2 && r2.error().code() == dmw::ErrorCode::InvalidArgument);
+
+        dmw::ActionServerOptions bad_goal_req;
+        bad_goal_req.goal_requests.max_pending_requests = 0;
+        const auto r3 = server_node.value()->create_action_server(action_type, "/dmw/bad", bad_goal_req);
+        assert(!r3 && r3.error().code() == dmw::ErrorCode::InvalidArgument);
+
+        dmw::ActionServerOptions bad_cancel_req;
+        bad_cancel_req.cancel_requests.max_pending_requests = 0;
+        const auto r4 = server_node.value()->create_action_server(action_type, "/dmw/bad", bad_cancel_req);
+        assert(!r4 && r4.error().code() == dmw::ErrorCode::InvalidArgument);
+
+        dmw::ActionServerOptions bad_result_req;
+        bad_result_req.result_requests.max_pending_requests = 0;
+        const auto r5 = server_node.value()->create_action_server(action_type, "/dmw/bad", bad_result_req);
+        assert(!r5 && r5.error().code() == dmw::ErrorCode::InvalidArgument);
+    }
+
     dmw::ActionServerOptions server_options;
     server_options.result_timeout = 200ms;
     auto server = server_node.value()->create_action_server(action_type, "/dmw/move", server_options);
@@ -202,8 +230,9 @@ int main() {
         goal_info.accepted_stamp = 100ns;
         const auto accepted_payload = make_payload(2, 1);
         const auto accepted = server.value()->accept_goal(
-            request_id, goal_info, &accepted_payload, dmw::GoalAcceptMode::Execute);
+            request_id, goal_info, dmw::GoalAcceptMode::Execute, &accepted_payload);
         assert(accepted);
+        assert(accepted.value().goal.goal_id == goal_id);
         assert(accepted.value().current == dmw::GoalState::Executing);
         assert(server.value()->goal_state(goal_id).value() == dmw::GoalState::Executing);
 
@@ -227,7 +256,7 @@ int main() {
         goal_info.goal_id = goal_id_of(raw);
         const auto accepted_payload = make_payload(2, 1);
         const auto second = server.value()->accept_goal(
-            request_id, goal_info, &accepted_payload, dmw::GoalAcceptMode::Defer);
+            request_id, goal_info, dmw::GoalAcceptMode::Defer, &accepted_payload);
         assert(!second);
         assert(second.error().code() == dmw::ErrorCode::AlreadyExists);
         // The reservation is dropped, so the request itself stays answerable.
@@ -242,7 +271,7 @@ int main() {
     // Feedback and status flow through the two topic endpoints.
     {
         const auto feedback = make_payload(2, 42);
-        assert(server.value()->publish_feedback(&feedback));
+        assert(server.value()->write_feedback(&feedback));
         ActionPayload received{};
         dmw::MessageInfo info;
         bool got_feedback = false;
@@ -258,9 +287,10 @@ int main() {
         const auto snapshot = server.value()->status_snapshot();
         assert(snapshot);
         assert(snapshot.value().size() == 1);
+        assert(snapshot.value().front().goal.goal_id == goal_id);
         assert(snapshot.value().front().state == dmw::GoalState::Executing);
         const auto status = make_payload(2, 7);
-        assert(server.value()->publish_status(&status));
+        assert(server.value()->write_status(&status));
         ActionPayload received_status{};
         bool got_status = false;
         for (int attempt = 0; attempt < 100 && !got_status; ++attempt) {
@@ -282,13 +312,13 @@ int main() {
         ActionPayload raw{};
         dmw::RequestId request_id;
         assert(server.value()->read_result_request(&raw, request_id).value());
-        const auto parked = server.value()->register_result_request(
-            goal_id_of(raw), request_id);
+        const auto parked = server.value()->associate_result_request(
+            request_id, goal_id_of(raw));
         assert(parked && parked.value() == dmw::ResultRequestDisposition::Pending);
 
         const auto succeed = server.value()->update_goal_state(goal_id, dmw::GoalEvent::Succeed);
         assert(succeed);
-        assert(succeed.value().became_terminal);
+        assert(dmw::is_terminal_goal_state(succeed.value().current));
         assert(server.value()->goal_state(goal_id).value() == dmw::GoalState::Succeeded);
 
         const auto pending = server.value()->take_pending_result_requests(goal_id);
@@ -306,16 +336,42 @@ int main() {
         const auto late_request = make_payload(2, 0);
         assert(client.value()->write_result_request(&late_request));
         assert(server.value()->read_result_request(&raw, request_id).value());
-        const auto late = server.value()->register_result_request(goal_id_of(raw), request_id);
+        const auto late = server.value()->associate_result_request(request_id, goal_id_of(raw));
         assert(late && late.value() == dmw::ResultRequestDisposition::Terminal);
     }
 
-    // Cancel selection only offers cancelable goals.
+    // Cancel selection only offers cancelable goals; commit_cancel_goals commits
+    // a batch of cancelable goals atomically.
     {
         dmw::CancelGoalCriteria criteria;
         const auto selection = server.value()->select_cancel_goals(criteria);
         assert(selection);
-        assert(selection.value().goals.empty());
+        assert(selection.value().code == dmw::CancelSelectionCode::Rejected);
+        assert(selection.value().candidates.empty());
+
+        const auto g_cancel = make_payload(12, 12);
+        assert(client.value()->write_goal_request(&g_cancel));
+        ActionPayload raw{};
+        dmw::RequestId req_id;
+        assert(server.value()->read_goal_request(&raw, req_id).value());
+        dmw::GoalInfo info;
+        info.goal_id = goal_id_of(raw);
+        info.accepted_stamp = 200ns;
+        const auto acc = make_payload(12, 1);
+        assert(server.value()->accept_goal(req_id, info, dmw::GoalAcceptMode::Execute, &acc));
+        ActionPayload resp{};
+        dmw::RequestId resp_id;
+        assert(client.value()->read_goal_response(&resp, resp_id).value());
+
+        const auto sel2 = server.value()->select_cancel_goals(criteria);
+        assert(sel2 && sel2.value().code == dmw::CancelSelectionCode::None);
+        assert(sel2.value().candidates.size() == 1);
+        assert(sel2.value().candidates.front().goal_id == info.goal_id);
+        const auto committed = server.value()->commit_cancel_goals({info.goal_id});
+        assert(committed && committed.value().size() == 1);
+        assert(committed.value().front().goal_id == info.goal_id);
+        assert(server.value()->goal_state(info.goal_id).value() == dmw::GoalState::Canceling);
+        assert(server.value()->update_goal_state(info.goal_id, dmw::GoalEvent::Canceled));
     }
 
     // Mask only Result while Cancel remains attached. Unread Result data
@@ -346,7 +402,7 @@ int main() {
         assert(restored.value().ready().front().detail_mask == dmw::kActionResultRequestBit);
         assert(server.value()->read_result_request(&raw, id).value());
         assert(server.value()->discard_result_request(id));
-        auto association = server.value()->register_result_request(goal_id, id);
+        auto association = server.value()->associate_result_request(id, goal_id);
         assert(!association && association.error().code() == dmw::ErrorCode::NotFound);
         assert(wait_set.value()->remove(registration.value()));
         auto stale = wait_set.value()->set_interest(registration.value(), 0);
@@ -362,7 +418,7 @@ int main() {
         assert(registration.value().kind() == dmw::WaitableKind::ActionClient);
 
         const auto ping = make_payload(2, 77);
-        assert(server.value()->publish_feedback(&ping));
+        assert(server.value()->write_feedback(&ping));
         const auto signalled = wait_set.value()->wait(dmw::WaitTimeout::infinite());
         assert(signalled);
         assert(signalled.value().status() == dmw::WaitStatus::Ready);
@@ -410,7 +466,7 @@ int main() {
         const auto accepted_payload = make_payload(3, 1);
         assert(server.value()
                    ->accept_goal(
-                       request_id, goal_info, &accepted_payload, dmw::GoalAcceptMode::Execute)
+                       request_id, goal_info, dmw::GoalAcceptMode::Execute, &accepted_payload)
                    .value()
                    .current == dmw::GoalState::Executing);
         assert(wait_set.value()->set_interest(registration.value(), dmw::kActionGoalExpiredBit));
@@ -442,7 +498,7 @@ int main() {
     // Proven pre-commit failure (size provider throws before native write) must
     // roll back both the Goal reservation and response claim so retry succeeds;
     // post-attempt indeterminate failure (serializer throws inside native write)
-    // must return ProtocolFault, roll back the Goal reservation, and forbid retry.
+    // must return ProtocolFault, lock the GoalId against reuse, and forbid retry/discard.
     {
         const auto request = make_payload(90, 90);
         assert(client.value()->write_goal_request(&request));
@@ -455,13 +511,13 @@ int main() {
         ActionPayloadType::throw_on_size.store(true);
         bool threw = false;
         try {
-            (void)server.value()->accept_goal(request_id, info, &accepted, dmw::GoalAcceptMode::Execute);
+            (void)server.value()->accept_goal(request_id, info, dmw::GoalAcceptMode::Execute, &accepted);
         } catch (const std::runtime_error&) {
             threw = true;
         }
         assert(threw);
         assert(!server.value()->goal_state(info.goal_id));
-        assert(server.value()->accept_goal(request_id, info, &accepted, dmw::GoalAcceptMode::Execute));
+        assert(server.value()->accept_goal(request_id, info, dmw::GoalAcceptMode::Execute, &accepted));
         assert(server.value()->update_goal_state(info.goal_id, dmw::GoalEvent::Abort));
         ActionPayload response{};
         dmw::RequestId response_id;
@@ -477,13 +533,152 @@ int main() {
         info.goal_id = goal_id_of(raw);
         auto accepted = make_payload(91, 1);
         ActionPayloadType::throw_on_serialize.store(true);
-        auto failed = server.value()->accept_goal(request_id, info, &accepted, dmw::GoalAcceptMode::Execute);
+        auto failed = server.value()->accept_goal(request_id, info, dmw::GoalAcceptMode::Execute, &accepted);
         assert(!failed && failed.error().code() == dmw::ErrorCode::ProtocolFault);
         assert(!server.value()->goal_state(info.goal_id));
-        // Retrying after indeterminate failure is forbidden (ProtocolFault).
-        auto retry = server.value()->accept_goal(request_id, info, &accepted, dmw::GoalAcceptMode::Execute);
+        // Retrying or discarding after indeterminate failure is forbidden (ProtocolFault).
+        auto retry = server.value()->accept_goal(request_id, info, dmw::GoalAcceptMode::Execute, &accepted);
         assert(!retry && retry.error().code() == dmw::ErrorCode::ProtocolFault);
+        auto write_after = server.value()->write_goal_response(request_id, &accepted);
+        assert(!write_after && write_after.error().code() == dmw::ErrorCode::ProtocolFault);
+        auto discard_after = server.value()->discard_goal_request(request_id);
+        assert(!discard_after && discard_after.error().code() == dmw::ErrorCode::ProtocolFault);
         assert(!server.value()->goal_state(info.goal_id));
+        // The indeterminate GoalId is locked against reuse by a fresh request.
+        const auto reuse_req = make_payload(91, 92);
+        assert(client.value()->write_goal_request(&reuse_req));
+        dmw::RequestId reuse_id;
+        assert(server.value()->read_goal_request(&raw, reuse_id).value());
+        auto reuse_accept = server.value()->accept_goal(
+            reuse_id, info, dmw::GoalAcceptMode::Execute, &accepted);
+        assert(!reuse_accept && reuse_accept.error().code() == dmw::ErrorCode::AlreadyExists);
+        assert(server.value()->discard_goal_request(reuse_id));
+    }
+
+    // SuppressedTargetGone: if the requesting client disconnects before
+    // accept_goal, DMW suppresses the write, rolls back the GoalId reservation
+    // cleanly without creating a GoalRecord, and returns NotFound.
+    {
+        auto wait_server_sees_clients = [&](const std::string& action_name, std::size_t min_clients) {
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            while (std::chrono::steady_clock::now() < deadline) {
+                const auto snap = server_context.value()->graph_snapshot();
+                assert(snap);
+                std::size_t count = 0;
+                for (const auto& a : snap.value().actions) {
+                    if (a.action_name != action_name) continue;
+                    for (const auto& ep : a.endpoints) {
+                        if (ep.kind == dmw::ActionEndpointKind::Client) ++count;
+                    }
+                }
+                if (count >= min_clients) return;
+                std::this_thread::sleep_for(10ms);
+            }
+            assert(false && "timed out waiting for server to discover action client");
+        };
+
+        auto temp_context = dmw::Context::create({});
+        assert(temp_context);
+        dmw::NodeOptions temp_node_opts;
+        temp_node_opts.node_name = "temp_action_client";
+        auto temp_node = temp_context.value()->create_node(temp_node_opts);
+        assert(temp_node);
+        auto temp_client = temp_node.value()->create_action_client(action_type, "/dmw/move");
+        assert(temp_client);
+        assert(temp_client.value()->wait_for_server(dmw::WaitTimeout::finite(5s).value()).value());
+        wait_server_sees_clients("/dmw/move", 2);
+        std::this_thread::sleep_for(30ms);
+        const auto gone_req = make_payload(93, 93);
+        assert(temp_client.value()->write_goal_request(&gone_req));
+        ActionPayload raw{};
+        dmw::RequestId gone_req_id;
+        bool got_req = false;
+        for (int attempt = 0; attempt < 200 && !got_req; ++attempt) {
+            const auto r = server.value()->read_goal_request(&raw, gone_req_id);
+            assert(r);
+            got_req = r.value();
+            if (!got_req) std::this_thread::sleep_for(5ms);
+        }
+        assert(got_req);
+        // Destroy temporary client and shut down its Context so its response
+        // reader unmatches cleanly.
+        temp_client.value().reset();
+        temp_node.value().reset();
+        assert(temp_context.value()->shutdown());
+        temp_context.value().reset();
+        // Wait until server's graph no longer sees the second client.
+        {
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            while (std::chrono::steady_clock::now() < deadline) {
+                const auto snap = server_context.value()->graph_snapshot();
+                assert(snap);
+                std::size_t count = 0;
+                for (const auto& a : snap.value().actions) {
+                    if (a.action_name != "/dmw/move") continue;
+                    for (const auto& ep : a.endpoints) {
+                        if (ep.kind == dmw::ActionEndpointKind::Client) ++count;
+                    }
+                }
+                if (count < 2) break;
+                std::this_thread::sleep_for(10ms);
+            }
+            std::this_thread::sleep_for(50ms);
+        }
+        dmw::GoalInfo gone_info;
+        gone_info.goal_id = goal_id_of(raw);
+        auto accepted = make_payload(93, 1);
+        const auto suppressed = server.value()->accept_goal(
+            gone_req_id, gone_info, dmw::GoalAcceptMode::Execute, &accepted);
+        assert(!suppressed && suppressed.error().code() == dmw::ErrorCode::NotFound);
+        assert(!server.value()->goal_state(gone_info.goal_id));
+
+        // Constituent ServerOptions are independent: saturating result_requests does
+        // not block cancel_requests on the same ActionServer.
+        dmw::ActionServerOptions bounded_opts;
+        bounded_opts.result_requests.max_pending_requests = 1;
+        bounded_opts.cancel_requests.max_pending_requests = 2;
+        auto bounded_server = server_node.value()->create_action_server(
+            action_type, "/dmw/bounded_action", bounded_opts);
+        assert(bounded_server);
+        auto bounded_client = client_node.value()->create_action_client(
+            action_type, "/dmw/bounded_action");
+        assert(bounded_client);
+        assert(bounded_client.value()->wait_for_server(dmw::WaitTimeout::finite(5s).value()).value());
+        wait_server_sees_clients("/dmw/bounded_action", 1);
+        std::this_thread::sleep_for(30ms);
+
+        const auto res1 = make_payload(50, 1);
+        const auto res2 = make_payload(51, 2);
+        assert(bounded_client.value()->write_result_request(&res1));
+        assert(bounded_client.value()->write_result_request(&res2));
+        dmw::RequestId r1_id;
+        bool read_r1 = false;
+        for (int i = 0; i < 200 && !read_r1; ++i) {
+            const auto r = bounded_server.value()->read_result_request(&raw, r1_id);
+            assert(r);
+            read_r1 = r.value();
+            if (!read_r1) std::this_thread::sleep_for(5ms);
+        }
+        assert(read_r1);
+        // Second result_request hits max_pending_requests == 1 -> ResourceExhausted.
+        dmw::RequestId r2_id;
+        auto r2 = bounded_server.value()->read_result_request(&raw, r2_id);
+        assert(!r2 && r2.error().code() == dmw::ErrorCode::ResourceExhausted);
+
+        // Cancel requests remain completely unaffected.
+        const auto cancel_req = make_payload(52, 3);
+        assert(bounded_client.value()->write_cancel_request(&cancel_req));
+        dmw::RequestId c_id;
+        bool read_c = false;
+        for (int i = 0; i < 200 && !read_c; ++i) {
+            const auto c = bounded_server.value()->read_cancel_request(&raw, c_id);
+            assert(c);
+            read_c = c.value();
+            if (!read_c) std::this_thread::sleep_for(5ms);
+        }
+        assert(read_c);
+        assert(bounded_server.value()->discard_cancel_request(c_id));
+        assert(bounded_server.value()->discard_result_request(r1_id));
     }
 
     assert(server_context.value()->shutdown());

@@ -140,8 +140,8 @@ public:
       throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidState,
                                          "Action request has no response payload"));
     if (accepted_goal_) {
-      unwrap(lease_->accept_goal(request_id_, accepted_goal_->first, response_->get(),
-                                 accepted_goal_->second));
+      unwrap(lease_->accept_goal(request_id_, accepted_goal_->first,
+                                 accepted_goal_->second, response_->get()));
       return;
     }
     switch (kind_) {
@@ -296,8 +296,8 @@ public:
                                          "Foreign Action publication descriptor"));
   }
   void run(CompletionRecord &) override {
-    if (feedback_) unwrap(lease_->publish_feedback(sample_.get()));
-    else unwrap(lease_->publish_status(sample_.get()));
+    if (feedback_) unwrap(lease_->write_feedback(sample_.get()));
+    else unwrap(lease_->write_status(sample_.get()));
   }
   unsigned max_attempts() const noexcept override { return 3; }
   bool retryable(const CompletionRecord &record) const noexcept override {

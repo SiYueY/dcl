@@ -298,10 +298,106 @@ bool action_server_composition_complete(
            qos_compatible(status->qos, client_qos->status_reader);
 }
 
+bool action_server_structural_unique(
+    const std::vector<EndpointCandidate>& candidates, const std::string& participant,
+    const ActionEndpointNames& names, const ActionEndpointTypes& types,
+    const ActionClientEndpointQos* client_qos) {
+    auto unique_role = [&](const std::string& logical_name, GraphEndpointRole role,
+                           EndpointKind kind, const std::string& wire_type)
+        -> const EndpointCandidate* {
+        const EndpointCandidate* match = nullptr;
+        std::size_t count = 0;
+        for (const auto& candidate : candidates) {
+            if (candidate.participant_key != participant) continue;
+            if (candidate.native_kind != kind || candidate.role != role) continue;
+            if (candidate.logical_name != logical_name) continue;
+            if (candidate.wire_type != wire_type) continue;
+            match = &candidate;
+            ++count;
+            if (count > 1) return nullptr;  // role ambiguity forbids structural fallback
+        }
+        return count == 1 ? match : nullptr;
+    };
+
+    const auto* send_goal_request = unique_role(
+        names.send_goal, GraphEndpointRole::ServiceRequest, EndpointKind::Reader,
+        types.send_goal_request);
+    const auto* send_goal_response = unique_role(
+        names.send_goal, GraphEndpointRole::ServiceResponse, EndpointKind::Writer,
+        types.send_goal_response);
+    const auto* cancel_goal_request = unique_role(
+        names.cancel_goal, GraphEndpointRole::ServiceRequest, EndpointKind::Reader,
+        types.cancel_goal_request);
+    const auto* cancel_goal_response = unique_role(
+        names.cancel_goal, GraphEndpointRole::ServiceResponse, EndpointKind::Writer,
+        types.cancel_goal_response);
+    const auto* get_result_request = unique_role(
+        names.get_result, GraphEndpointRole::ServiceRequest, EndpointKind::Reader,
+        types.get_result_request);
+    const auto* get_result_response = unique_role(
+        names.get_result, GraphEndpointRole::ServiceResponse, EndpointKind::Writer,
+        types.get_result_response);
+    const auto* feedback =
+        unique_role(names.feedback, GraphEndpointRole::Topic, EndpointKind::Writer, types.feedback);
+    const auto* status =
+        unique_role(names.status, GraphEndpointRole::Topic, EndpointKind::Writer, types.status);
+
+    if (!(send_goal_request && send_goal_response && cancel_goal_request && cancel_goal_response &&
+          get_result_request && get_result_response && feedback && status)) {
+        return false;
+    }
+    if (!client_qos) return true;
+    return qos_compatible(client_qos->send_goal_request_writer, send_goal_request->qos) &&
+           qos_compatible(send_goal_response->qos, client_qos->send_goal_response_reader) &&
+           qos_compatible(client_qos->cancel_goal_request_writer, cancel_goal_request->qos) &&
+           qos_compatible(cancel_goal_response->qos, client_qos->cancel_goal_response_reader) &&
+           qos_compatible(client_qos->get_result_request_writer, get_result_request->qos) &&
+           qos_compatible(get_result_response->qos, client_qos->get_result_response_reader) &&
+           qos_compatible(feedback->qos, client_qos->feedback_reader) &&
+           qos_compatible(status->qos, client_qos->status_reader);
+}
+
 bool participant_has_action_server(
     const std::vector<EndpointCandidate>& candidates, const std::string& participant,
     const ActionEndpointNames& names, const ActionEndpointTypes& types, RuntimeMode mode,
-    const ActionClientEndpointQos* client_qos) {
+    const ActionClientEndpointQos* client_qos, const GraphView* view) {
+    if (mode == RuntimeMode::ROS2 && view != nullptr) {
+        // Check if this participant is our local participant.
+        bool is_local = false;
+        for (const auto& local : view->local_endpoints) {
+            if (participant_key(local.guid.guidPrefix) == participant) {
+                is_local = true;
+                break;
+            }
+        }
+        if (!is_local) {
+            std::uint64_t current_generation = 0;
+            for (const auto& p : view->participants) {
+                if (participant_key(p.prefix) == participant) {
+                    if (p.lifecycle == DiscoveryChange::Removed) return false;
+                    current_generation = p.generation;
+                    break;
+                }
+            }
+            RemoteMetadataStatus status = RemoteMetadataStatus::Absent;
+            for (const auto& rn : view->remote_nodes) {
+                if (participant_key(rn.prefix) == participant &&
+                    rn.generation == current_generation) {
+                    status = rn.status;
+                    break;
+                }
+            }
+            if (status == RemoteMetadataStatus::PresentEmpty ||
+                status == RemoteMetadataStatus::Conflict) {
+                return false;
+            }
+            if (status == RemoteMetadataStatus::Absent) {
+                return action_server_structural_unique(
+                    candidates, participant, names, types, client_qos);
+            }
+        }
+    }
+
     std::set<std::string> compositions;
     for (const auto& candidate : candidates) {
         if (candidate.participant_key == participant) {
@@ -318,11 +414,13 @@ bool participant_has_action_server(
 
 bool has_action_server(
     const std::vector<EndpointCandidate>& candidates, const ActionEndpointNames& names,
-    const ActionEndpointTypes& types, RuntimeMode mode, const ActionClientEndpointQos* client_qos) {
+    const ActionEndpointTypes& types, RuntimeMode mode, const ActionClientEndpointQos* client_qos,
+    const GraphView* view) {
     std::set<std::string> participants;
     for (const auto& candidate : candidates) participants.insert(candidate.participant_key);
     for (const auto& participant : participants) {
-        if (participant_has_action_server(candidates, participant, names, types, mode, client_qos))
+        if (participant_has_action_server(
+                candidates, participant, names, types, mode, client_qos, view))
             return true;
     }
     return false;

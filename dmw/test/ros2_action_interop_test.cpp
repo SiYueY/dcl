@@ -371,7 +371,7 @@ void publish_goal_status(
     entry.goal_info.goal_id = uuid;
     entry.status = status;
     array.status_list.push_back(entry);
-    const auto published = server.publish_status(&array);
+    const auto published = server.write_status(&array);
     assert(published);
 }
 
@@ -480,7 +480,7 @@ int main() {
                     Fibonacci::Impl::FeedbackMessage feedback{};
                     feedback.goal_id = dmw_state.active_goal;
                     feedback.feedback.sequence = {0, 1};
-                    assert(dmw_server.value()->publish_feedback(&feedback));
+                    assert(dmw_server.value()->write_feedback(&feedback));
                     dmw_state.feedback_sent.fetch_add(1);
                     ++dmw_state.feedback_rounds;
                 } else if (dmw_state.active &&
@@ -547,7 +547,7 @@ int main() {
                     goal_info.goal_id = to_goal_id(request.goal_id);
                     goal_info.accepted_stamp = 1ns;
                     const auto accepted = dmw_server.value()->accept_goal(
-                        request_id, goal_info, &response, dmw::GoalAcceptMode::Execute);
+                        request_id, goal_info, dmw::GoalAcceptMode::Execute, &response);
                     if (!accepted) {
                         response.accepted = false;
                         (void)dmw_server.value()->write_goal_response(request_id, &response);
@@ -574,9 +574,9 @@ int main() {
                     criteria.goal_id = to_goal_id(request.goal_info.goal_id);
                     const auto selection =
                         dmw_server.value()->select_cancel_goals(criteria);
-                    if (selection && !selection.value().goals.empty()) {
+                    if (selection && !selection.value().candidates.empty()) {
                         response.return_code = kCancelNone;
-                        for (const auto& goal : selection.value().goals) {
+                        for (const auto& goal : selection.value().candidates) {
                             action_msgs::msg::GoalInfo info{};
                             std::copy(
                                 goal.goal_id.data.begin(), goal.goal_id.data.end(),
@@ -590,7 +590,7 @@ int main() {
                     // only then can it consume a terminal status and result.
                     (void)dmw_server.value()->write_cancel_response(request_id, &response);
                     if (response.return_code == kCancelNone) {
-                        for (const auto& goal : selection.value().goals) {
+                        for (const auto& goal : selection.value().candidates) {
                             (void)dmw_server.value()->update_goal_state(
                                 goal.goal_id, dmw::GoalEvent::CancelGoal);
                             (void)dmw_server.value()->update_goal_state(
@@ -625,7 +625,7 @@ int main() {
                     if (!read || !read.value()) continue;
                     const auto goal_id = to_goal_id(request.goal_id);
                     const auto disposition =
-                        dmw_server.value()->register_result_request(goal_id, request_id);
+                        dmw_server.value()->associate_result_request(request_id, goal_id);
                     if (!disposition) continue;
                     if (disposition.value() == dmw::ResultRequestDisposition::Terminal) {
                         respond_result(goal_id, request_id);
