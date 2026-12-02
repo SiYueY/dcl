@@ -161,6 +161,10 @@ void test_shutdown_wins_factory_publication() {
     auto type =
         dmw::fastdds::MessageTypeAdapter::create(std::move(support), typeid(BlockingIntType));
     assert(type);
+    // Register the type once so the second create_publisher enters acquire_type()'s
+    // compatibility check (which invokes is_bounded() regardless of DataSharing policy).
+    auto seed_publisher = node.value()->create_publisher(type.value(), "seed_topic", dmw::Qos{});
+    assert(seed_publisher);
     barrier->block_creation.store(true, std::memory_order_release);
     auto factory = std::async(std::launch::async, [&] {
         return node.value()->create_publisher(type.value(), "close_wins", dmw::Qos{});
