@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dcl-cli"
+version = "1.0.0"
+description = "Official DCL command-line tool built strictly on the public DCLPY API"
+requires-python = ">=3.10"
+dependencies = ["PyYAML>=5.4"]
+
+[project.scripts]
+dcl = "dcl_cli.main:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["dcl_cli*"]

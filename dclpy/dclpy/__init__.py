@@ -6,7 +6,16 @@ from .node import Node
 from .asyncio_executor import AsyncIOExecutor
 from .executors import SingleThreadedExecutor, ExecutorState
 from .qos import QoSProfile
-from .parameter import Parameter, ParameterType, ParameterDescriptor, ParameterChangeSet
+from .parameter import (
+    AsyncParametersClient,
+    Parameter,
+    ParameterChangeSet,
+    ParameterDescriptor,
+    ParameterServices,
+    ParameterType,
+    format_parameter_file,
+    load_parameter_file,
+)
 from .clock import Clock, ClockType, Time
 from .timer import Timer
 from .graph import GraphEvent
@@ -25,10 +34,12 @@ from .extensions import (
     serialize_message,
 )
 from ._dclpy import (
+    ActionEndpointKind,
     DynamicKind,
     DynamicValue,
     DynamicValueBuilder,
     EffectiveDeployment,
+    EndpointKind,
     ExtensionDiagnostics,
     ExtensionResourcePolicy,
     GenericInstanceIdentity,
@@ -55,6 +66,7 @@ from ._dclpy import (
     SampleKind,
     SchemaFormat,
     SerializedSample,
+    ServiceEndpointKind,
     ShutdownInfo,
     ShutdownState,
     StatisticsSnapshot,
@@ -67,12 +79,15 @@ from ._dclpy import (
 )
 
 __all__ = ["build_info", "Context", "Node", "Future", "Parameter", "ParameterType", "ParameterDescriptor",
-           "ParameterChangeSet", "AsyncIOExecutor", "SingleThreadedExecutor", "ExecutorState", "QoSProfile",
+           "ParameterChangeSet", "AsyncParametersClient", "ParameterServices",
+           "load_parameter_file", "format_parameter_file",
+           "AsyncIOExecutor", "SingleThreadedExecutor", "ExecutorState", "QoSProfile",
            "Clock", "ClockType", "Time", "Timer", "GraphEvent"]
 __all__ += ["ActionClient", "ClientGoalHandle", "ActionServer", "ServerGoalHandle",
             "GoalResponse", "CancelResponse"]
 __all__ += ["InterfaceKind", "InterfaceInfo", "list_interfaces", "describe_interface", "resolve_interface"]
 __all__ += [
+    "ActionEndpointKind", "EndpointKind", "ServiceEndpointKind",
     "GenericPublisher", "GenericSubscription", "serialize_message", "deserialize_message",
     "DynamicKind", "DynamicValue", "DynamicValueBuilder", "EffectiveDeployment",
     "ExtensionDiagnostics", "ExtensionResourcePolicy", "GenericInstanceIdentity",

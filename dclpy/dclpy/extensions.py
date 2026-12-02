@@ -20,7 +20,7 @@ from .exceptions import (
     UnsupportedError,
 )
 from .future import Future
-from .qos import _profile
+from .qos import QoSProfile, _profile
 
 
 class _TypeLookupLane:
@@ -145,9 +145,9 @@ class GenericPublisher(Entity):
     def _retire_bindings(self) -> None:
         return None
 
-    def actual_qos(self) -> Any:
+    def actual_qos(self) -> QoSProfile:
         self._check_open()
-        return self._native.actual_qos()
+        return QoSProfile._from_native(self._native.actual_qos())
 
     def matched_subscriber_count(self) -> int:
         self._check_open()
@@ -189,9 +189,9 @@ class GenericSubscription(Entity):
     def _retire_bindings(self) -> None:
         return None
 
-    def actual_qos(self) -> Any:
+    def actual_qos(self) -> QoSProfile:
         self._check_open()
-        return self._native.actual_qos()
+        return QoSProfile._from_native(self._native.actual_qos())
 
     def matched_publisher_count(self) -> int:
         self._check_open()

@@ -116,3 +116,347 @@ class ParameterChangeSet:
         return cls(*(tuple(Parameter._from_native(value) for value in group)
                      for group in (change.new_parameters, change.changed_parameters,
                                    change.deleted_parameters)))
+
+
+def _normalize_node_fqn(node_name: str) -> str:
+    if not isinstance(node_name, str) or not node_name.strip():
+        raise InvalidArgumentError("Node name must be a non-empty string")
+    s = node_name.strip()
+    if not s.startswith("/"):
+        s = "/" + s
+    while "//" in s:
+        s = s.replace("//", "/")
+    if len(s) > 1 and s.endswith("/"):
+        s = s[:-1]
+    return s
+
+
+def _param_to_ros_msg(param: Parameter, msg_mod: Any) -> Any:
+    pv = msg_mod.ParameterValue()
+    pv.type = int(param.type_)
+    val = param.value
+    if param.type_ == ParameterType.BOOL:
+        pv.bool_value = bool(val)
+    elif param.type_ == ParameterType.INTEGER:
+        pv.integer_value = int(val)
+    elif param.type_ == ParameterType.DOUBLE:
+        pv.double_value = float(val)
+    elif param.type_ == ParameterType.STRING:
+        pv.string_value = str(val)
+    elif param.type_ == ParameterType.BYTE_ARRAY:
+        pv.byte_array_value = list(val)
+    elif param.type_ == ParameterType.BOOL_ARRAY:
+        pv.bool_array_value = list(val)
+    elif param.type_ == ParameterType.INTEGER_ARRAY:
+        pv.integer_array_value = list(val)
+    elif param.type_ == ParameterType.DOUBLE_ARRAY:
+        pv.double_array_value = list(val)
+    elif param.type_ == ParameterType.STRING_ARRAY:
+        pv.string_array_value = list(val)
+    p = msg_mod.Parameter()
+    p.name = param.name
+    p.value = pv
+    return p
+
+
+def _ros_value_to_param(name: str, pv: Any) -> Parameter:
+    t = int(pv.type)
+    if t == int(ParameterType.NOT_SET):
+        return Parameter(name, None, type_=ParameterType.NOT_SET)
+    if t == int(ParameterType.BOOL):
+        return Parameter(name, bool(pv.bool_value), type_=ParameterType.BOOL)
+    if t == int(ParameterType.INTEGER):
+        return Parameter(name, int(pv.integer_value), type_=ParameterType.INTEGER)
+    if t == int(ParameterType.DOUBLE):
+        return Parameter(name, float(pv.double_value), type_=ParameterType.DOUBLE)
+    if t == int(ParameterType.STRING):
+        return Parameter(name, str(pv.string_value), type_=ParameterType.STRING)
+    if t == int(ParameterType.BYTE_ARRAY):
+        return Parameter(name, bytes(pv.byte_array_value), type_=ParameterType.BYTE_ARRAY)
+    if t == int(ParameterType.BOOL_ARRAY):
+        return Parameter(name, [bool(x) for x in pv.bool_array_value], type_=ParameterType.BOOL_ARRAY)
+    if t == int(ParameterType.INTEGER_ARRAY):
+        return Parameter(name, [int(x) for x in pv.integer_array_value], type_=ParameterType.INTEGER_ARRAY)
+    if t == int(ParameterType.DOUBLE_ARRAY):
+        return Parameter(name, [float(x) for x in pv.double_array_value], type_=ParameterType.DOUBLE_ARRAY)
+    if t == int(ParameterType.STRING_ARRAY):
+        return Parameter(name, [str(x) for x in pv.string_array_value], type_=ParameterType.STRING_ARRAY)
+    raise InvalidArgumentError(f"Unsupported ROS ParameterValue type id: {t}")
+
+
+def _flatten_ros_parameters(mapping: dict[str, Any], prefix: str = "") -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in mapping.items():
+        if not isinstance(key, str) or not key:
+            raise InvalidArgumentError("Parameter key must be a non-empty string")
+        full = f"{prefix}.{key}" if prefix else key
+        if isinstance(value, dict):
+            if not value:
+                raise InvalidArgumentError(f"Empty parameter mapping at '{full}' is unsupported")
+            out.update(_flatten_ros_parameters(value, full))
+        else:
+            out[full] = value
+    return out
+
+
+def load_parameter_file(path: str, node_fqn: str) -> list[Parameter]:
+    """Load ROS 2 parameter YAML for normalized node_fqn (/** merged then exact fqn)."""
+    import pathlib
+    import yaml
+    from .exceptions import UnsupportedError
+
+    fqn = _normalize_node_fqn(node_fqn)
+    raw = yaml.safe_load(pathlib.Path(path).read_text(encoding="utf-8"))
+    if raw is None:
+        return []
+    if not isinstance(raw, dict):
+        raise InvalidArgumentError("Parameter YAML root must be a mapping")
+
+    merged: dict[str, Any] = {}
+    candidates = ["/**", fqn, fqn.lstrip("/")]
+    for key in candidates:
+        section = raw.get(key)
+        if section is None:
+            continue
+        if not isinstance(section, dict) or "ros__parameters" not in section:
+            raise InvalidArgumentError(f"Section '{key}' must contain 'ros__parameters'")
+        rp = section["ros__parameters"]
+        if rp is None:
+            continue
+        if not isinstance(rp, dict):
+            raise InvalidArgumentError(f"'{key}.ros__parameters' must be a mapping")
+        merged.update(_flatten_ros_parameters(rp))
+
+    params: list[Parameter] = []
+    for name in sorted(merged.keys()):
+        val = merged[name]
+        if val is None:
+            raise UnsupportedError(f"Unsupported null parameter value for '{name}'")
+        params.append(Parameter(name, val))
+    return params
+
+
+def format_parameter_file(node_fqn: str, parameters: list[Parameter]) -> str:
+    """Format parameters deterministically as ROS 2 YAML for normalized node_fqn."""
+    import yaml
+    from .exceptions import UnsupportedError
+
+    fqn = _normalize_node_fqn(node_fqn)
+    ros_params: dict[str, Any] = {}
+    for p in sorted(parameters, key=lambda item: item.name):
+        if p.type_ == ParameterType.NOT_SET:
+            raise UnsupportedError(f"Cannot dump NOT_SET parameter '{p.name}'")
+        val = p.value
+        if p.type_ == ParameterType.BYTE_ARRAY:
+            val = list(bytes(val))
+        ros_params[p.name] = val
+    doc = {fqn: {"ros__parameters": ros_params}}
+    return yaml.safe_dump(doc, sort_keys=True, allow_unicode=True)
+
+
+class AsyncParametersClient:
+    """Public remote ROS 2 Parameter Client over the six rcl_interfaces services."""
+
+    def __init__(self, node: Any, remote_node_name: str) -> None:
+        from rcl_interfaces_dclpy import msg as rcl_msg, srv as rcl_srv
+
+        self._node = node
+        self._remote = _normalize_node_fqn(remote_node_name)
+        self._rcl_msg = rcl_msg
+        self._rcl_srv = rcl_srv
+        self._list_client = node.create_client(
+            rcl_srv.ListParameters, f"{self._remote}/list_parameters"
+        )
+        self._get_client = node.create_client(
+            rcl_srv.GetParameters, f"{self._remote}/get_parameters"
+        )
+        self._get_types_client = node.create_client(
+            rcl_srv.GetParameterTypes, f"{self._remote}/get_parameter_types"
+        )
+        self._set_client = node.create_client(
+            rcl_srv.SetParameters, f"{self._remote}/set_parameters"
+        )
+        self._set_atomic_client = node.create_client(
+            rcl_srv.SetParametersAtomically, f"{self._remote}/set_parameters_atomically"
+        )
+        self._describe_client = node.create_client(
+            rcl_srv.DescribeParameters, f"{self._remote}/describe_parameters"
+        )
+
+    @property
+    def remote_node_name(self) -> str:
+        return self._remote
+
+    def wait_for_services(self, timeout_sec: float | None = None) -> bool:
+        import time
+
+        deadline = None if timeout_sec is None else time.monotonic() + float(timeout_sec)
+        for client in (
+            self._list_client,
+            self._get_client,
+            self._get_types_client,
+            self._set_client,
+            self._set_atomic_client,
+            self._describe_client,
+        ):
+            rem = None if deadline is None else max(0.0, deadline - time.monotonic())
+            if not client.wait_for_service(timeout_sec=rem):
+                return False
+        return True
+
+    def list_parameters(
+        self, prefixes: list[str] | None = None, depth: int = 0
+    ) -> Any:
+        req = self._rcl_srv.ListParameters.Request()
+        req.prefixes = list(prefixes or [])
+        req.depth = int(depth)
+        return self._list_client.call_async(req)
+
+    def get_parameters(self, names: list[str]) -> Any:
+        req = self._rcl_srv.GetParameters.Request()
+        req.names = list(names)
+        return self._get_client.call_async(req)
+
+    def get_parameter_types(self, names: list[str]) -> Any:
+        req = self._rcl_srv.GetParameterTypes.Request()
+        req.names = list(names)
+        return self._get_types_client.call_async(req)
+
+    def set_parameters(self, parameters: list[Parameter]) -> Any:
+        req = self._rcl_srv.SetParameters.Request()
+        req.parameters = [_param_to_ros_msg(p, self._rcl_msg) for p in parameters]
+        return self._set_client.call_async(req)
+
+    def set_parameters_atomically(self, parameters: list[Parameter]) -> Any:
+        req = self._rcl_srv.SetParametersAtomically.Request()
+        req.parameters = [_param_to_ros_msg(p, self._rcl_msg) for p in parameters]
+        return self._set_atomic_client.call_async(req)
+
+    def describe_parameters(self, names: list[str]) -> Any:
+        req = self._rcl_srv.DescribeParameters.Request()
+        req.names = list(names)
+        return self._describe_client.call_async(req)
+
+    def close(self) -> None:
+        for client in (
+            self._list_client,
+            self._get_client,
+            self._get_types_client,
+            self._set_client,
+            self._set_atomic_client,
+            self._describe_client,
+        ):
+            client.close()
+
+
+class ParameterServices:
+    """Expose a DCLPY Node's ParameterStore over the six standard ROS 2 parameter services."""
+
+    def __init__(self, node: Any) -> None:
+        from rcl_interfaces_dclpy import msg as rcl_msg, srv as rcl_srv
+
+        self._node = node
+        self._rcl_msg = rcl_msg
+        fqn = _normalize_node_fqn(node.get_fully_qualified_name())
+        self._services = [
+            node.create_service(
+                rcl_srv.ListParameters, f"{fqn}/list_parameters", self._on_list
+            ),
+            node.create_service(
+                rcl_srv.GetParameters, f"{fqn}/get_parameters", self._on_get
+            ),
+            node.create_service(
+                rcl_srv.GetParameterTypes, f"{fqn}/get_parameter_types", self._on_get_types
+            ),
+            node.create_service(
+                rcl_srv.SetParameters, f"{fqn}/set_parameters", self._on_set
+            ),
+            node.create_service(
+                rcl_srv.SetParametersAtomically,
+                f"{fqn}/set_parameters_atomically",
+                self._on_set_atomic,
+            ),
+            node.create_service(
+                rcl_srv.DescribeParameters, f"{fqn}/describe_parameters", self._on_describe
+            ),
+        ]
+
+    def _on_list(self, req: Any, resp: Any) -> Any:
+        res = self._node.list_parameters(prefixes=list(req.prefixes), depth=int(req.depth))
+        resp.result.names = list(res.names)
+        resp.result.prefixes = list(res.prefixes)
+        return resp
+
+    def _on_get(self, req: Any, resp: Any) -> Any:
+        vals = []
+        for name in req.names:
+            try:
+                p = self._node.get_parameter(name)
+                vals.append(_param_to_ros_msg(p, self._rcl_msg).value)
+            except Exception:
+                pv = self._rcl_msg.ParameterValue()
+                pv.type = int(ParameterType.NOT_SET)
+                vals.append(pv)
+        resp.values = vals
+        return resp
+
+    def _on_get_types(self, req: Any, resp: Any) -> Any:
+        types = []
+        for name in req.names:
+            try:
+                p = self._node.get_parameter(name)
+                types.append(int(p.type_))
+            except Exception:
+                types.append(int(ParameterType.NOT_SET))
+        resp.types = types
+        return resp
+
+    def _on_set(self, req: Any, resp: Any) -> Any:
+        results = []
+        for item in req.parameters:
+            sr = self._rcl_msg.SetParametersResult()
+            try:
+                param = _ros_value_to_param(item.name, item.value)
+                self._node.set_parameters_atomically([param])
+                sr.successful = True
+                sr.reason = ""
+            except Exception as exc:
+                sr.successful = False
+                sr.reason = str(exc)
+            results.append(sr)
+        resp.results = results
+        return resp
+
+    def _on_set_atomic(self, req: Any, resp: Any) -> Any:
+        try:
+            params = [_ros_value_to_param(item.name, item.value) for item in req.parameters]
+            self._node.set_parameters_atomically(params)
+            resp.result.successful = True
+            resp.result.reason = ""
+        except Exception as exc:
+            resp.result.successful = False
+            resp.result.reason = str(exc)
+        return resp
+
+    def _on_describe(self, req: Any, resp: Any) -> Any:
+        descs = []
+        for name in req.names:
+            d = self._rcl_msg.ParameterDescriptor()
+            d.name = name
+            try:
+                p = self._node.get_parameter(name)
+                d.type = int(p.type_)
+                nd = self._node.describe_parameter(name)
+                d.description = nd.description
+                d.additional_constraints = nd.additional_constraints
+                d.read_only = bool(nd.read_only)
+                d.dynamic_typing = bool(nd.dynamic_typing)
+            except Exception:
+                d.type = int(ParameterType.NOT_SET)
+            descs.append(d)
+        resp.descriptors = descs
+        return resp
+
+    def close(self) -> None:
+        for srv in self._services:
+            srv.close()
