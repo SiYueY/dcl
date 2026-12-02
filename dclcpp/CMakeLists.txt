@@ -125,6 +125,23 @@ if(BUILD_TESTING)
             ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
             LABELS "integration;s3-03" TIMEOUT 45)
 
+        find_package(OpenSSL REQUIRED)
+        add_executable(dclcpp_extensions_test tests/extensions_test.cpp)
+        target_link_libraries(dclcpp_extensions_test PRIVATE
+            dclcpp::dclcpp
+            dmw::fastdds_binding
+            OpenSSL::Crypto
+            std_msgs::std_msgs__rosidl_generator_cpp
+            example_interfaces::example_interfaces__rosidl_generator_cpp
+            action_msgs::action_msgs__rosidl_generator_cpp
+        )
+        set_target_properties(dclcpp_extensions_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+        target_compile_options(dclcpp_extensions_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        add_test(NAME dclcpp.extensions COMMAND dclcpp_extensions_test)
+        set_tests_properties(dclcpp.extensions PROPERTIES
+            ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
+            LABELS "integration;s3-04" TIMEOUT 45)
+
         find_package(rclcpp CONFIG QUIET)
         if(rclcpp_FOUND)
             add_executable(dclcpp_ros2_peer_smoke_test tests/ros2_peer_smoke_test.cpp)
