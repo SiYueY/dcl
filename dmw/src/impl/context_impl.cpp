@@ -1404,6 +1404,15 @@ Result<void> Context::Impl::interrupt_type_resolutions() {
     return Result<void>::success();
 }
 
+Result<RuntimeType> Context::Impl::import_type_archive(const TypeArchive& archive) {
+    const auto operation = context_->try_acquire_operation();
+    if (!operation) {
+        return Result<RuntimeType>::failure(
+            Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    }
+    return context_->type_registry()->import_type_archive(archive);
+}
+
 Result<SerializedSample> Context::Impl::serialize_message(
     const MessageType& type, const TopicIdentity& topic, const void* message) {
     if (message == nullptr) {

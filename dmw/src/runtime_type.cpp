@@ -4,6 +4,7 @@
 
 #include "dmw/error.hpp"
 #include "impl/runtime_type_access.hpp"
+#include "impl/type_archive_codec.hpp"
 
 namespace dmw {
 
@@ -127,8 +128,7 @@ Result<TypeArchive> RuntimeType::export_archive() const {
         return Result<TypeArchive>::failure(
             Error(ErrorCode::InvalidState, "RuntimeType is moved-from or invalid"));
     }
-    return Result<TypeArchive>::failure(
-        Error(ErrorCode::Unsupported, "TypeArchive export is pending S2-12"));
+    return impl::export_runtime_type_archive(*this);
 }
 
 TypeResolutionToken::TypeResolutionToken(std::unique_ptr<Impl> impl) noexcept

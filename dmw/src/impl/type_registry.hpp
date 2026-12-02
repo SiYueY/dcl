@@ -18,6 +18,7 @@
 #include "dmw/message_type.hpp"
 #include "dmw/result.hpp"
 #include "dmw/runtime_type.hpp"
+#include "dmw/type_archive.hpp"
 #include "dmw/type_identity.hpp"
 #include "dmw/wait_timeout.hpp"
 #include "impl/discovery_graph.hpp"
@@ -60,6 +61,8 @@ public:
         std::string_view logical_topic_name,
         WaitTimeout timeout,
         const TypeResolutionToken* token);
+
+    Result<RuntimeType> import_type_archive(const TypeArchive& archive);
 
 private:
     enum class EntryState { NameOnly, Identified, Resolving, Resolved, Conflict };

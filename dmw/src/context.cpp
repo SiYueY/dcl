@@ -84,6 +84,10 @@ Result<void> Context::interrupt_type_resolutions() {
     return impl_->interrupt_type_resolutions();
 }
 
+Result<RuntimeType> Context::import_type_archive(const TypeArchive& archive) {
+    return impl_->import_type_archive(archive);
+}
+
 Result<SerializedSample> Context::serialize_message(
     const MessageType& type, const TopicIdentity& topic, const void* message) {
     return impl_->serialize_message(type, topic, message);

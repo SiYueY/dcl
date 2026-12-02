@@ -13,6 +13,7 @@
 #include "impl/message_type_access.hpp"
 #include "impl/native_type_identity.hpp"
 #include "impl/native_type_registry_coordinator.hpp"
+#include "impl/type_archive_codec.hpp"
 #include "impl/type_identity.hpp"
 #include "impl/type_model.hpp"
 
@@ -38,10 +39,10 @@ bool decode_hash_identifier(const TypeIdentifierValue& val, xt::TypeIdentifier& 
     if (!val.valid() || val.bytes().size() != 15) return false;
     const auto* d = val.bytes().data();
     if (d[0] != xt::EK_COMPLETE && d[0] != xt::EK_MINIMAL) return false;
-    out._d(d[0]);
     xt::EquivalenceHash h{};
     std::memcpy(h, d + 1, sizeof(h));
     out.equivalence_hash(h);
+    out._d(d[0]);
     return true;
 }
 
@@ -680,6 +681,200 @@ Result<RuntimeType> TypeRegistry::resolve_topic_type(
     }
 
     return resolve_runtime_type(participant, chosen, timeout, token);
+}
+
+Result<RuntimeType> TypeRegistry::import_type_archive(const TypeArchive& archive) {
+    // Stage A (Zero-Mutation Validation): validate archive against this Context's policy,
+    // verify hashes & closure, and build the immutable TypeModel purely from archive bytes.
+    auto reject = [&](Error err) -> Result<RuntimeType> {
+        runtime_->note_archive_reject();
+        return Result<RuntimeType>::failure(std::move(err));
+    };
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (shutdown_) {
+            return Result<RuntimeType>::failure(
+                Error(ErrorCode::ContextShutdown, "Context is shut down"));
+        }
+    }
+
+    auto decoded_res = validate_and_decode_archive(archive, runtime_->policy());
+    if (!decoded_res) return reject(decoded_res.error());
+    const DecodedTypeArchive& dec = decoded_res.value();
+
+    const auto root_key_res = encode_type_identifier_compat(
+        dec.complete_id, runtime_->policy().max_type_identifier_bytes);
+    if (!root_key_res) return reject(root_key_res.error());
+    const auto& root_complete_obj = dec.objects.at(root_key_res.value());
+
+    // Build TypeModel strictly from the validated archive map (zero global mutation yet).
+    const auto& pol = runtime_->policy();
+    auto model_res = build_type_model(
+        root_complete_obj, std::string(dec.root_identity.wire_type_name()),
+        [&](const xt::TypeIdentifier& dep_id) -> const xt::TypeObject* {
+            auto dk = encode_type_identifier_compat(dep_id, pol.max_type_identifier_bytes);
+            if (!dk) return nullptr;
+            auto it = dec.objects.find(dk.value());
+            return (it != dec.objects.end()) ? &it->second : nullptr;
+        },
+        pol.max_dynamic_value_depth, pol.max_type_identifier_bytes,
+        pol.max_type_dependencies_per_root);
+    if (!model_res) {
+        return reject(model_res.error());
+    }
+
+    // Check Context-local TypeRegistry state before touching process-global native registry.
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (shutdown_) {
+            return Result<RuntimeType>::failure(
+                Error(ErrorCode::ContextShutdown, "Context is shut down"));
+        }
+        Entry* existing = find_matching_entry_locked(dec.root_identity);
+        if (existing) {
+            if (existing->state == EntryState::Conflict) {
+                return reject(
+                    Error(ErrorCode::TypeMismatch, "Target TypeIdentity is in Conflict state"));
+            }
+            if (existing->facts && !relations_->consistent(dec.root_identity)) {
+                return reject(
+                    Error(ErrorCode::TypeMismatch, "Archive TypeIdentity conflicts with registry"));
+            }
+            if (existing->state == EntryState::Resolved && existing->resolved.has_value()) {
+                // Idempotent match: verify root Complete TypeObject is byte-identical.
+                if (existing->complete_object.has_value()) {
+                    auto existing_bytes = encode_type_object_compat(
+                        *existing->complete_object, pol.max_type_object_bytes);
+                    const auto& incoming_bytes = dec.raw_objects.at(root_key_res.value());
+                    if (!existing_bytes || existing_bytes.value() != incoming_bytes) {
+                        return reject(Error(
+                            ErrorCode::TypeMismatch,
+                            "Imported TypeArchive disagrees with existing resolved RuntimeType"));
+                    }
+                }
+                return Result<RuntimeType>::success(*existing->resolved);
+            }
+        } else if (entries_.size() >= pol.max_type_registry_entries) {
+            return reject(Error(
+                ErrorCode::ResourceExhausted, "TypeRegistry exceeds max_type_registry_entries"));
+        }
+    }
+
+    // Fail-closed G-NR preventive admission gate before any process-global TypeObjectFactory mutation.
+    auto& coord = NativeTypeRegistryCoordinator::instance();
+    if (!coord.preventive_admission_available()) {
+        return reject(Error(
+            ErrorCode::Unsupported,
+            "TypeArchive import requires controlled preventive admission (G-NR)"));
+    }
+
+    // Pre-check existing process-global objects for conflicts before mutating anything!
+    auto* tof = xt::TypeObjectFactory::get_instance();
+    for (const auto& key : dec.topological_order) {
+        const auto& tid = dec.identifiers.at(key);
+        const auto& raw_obj = dec.raw_objects.at(key);
+        if (const auto* existing = tof->get_type_object(&tid)) {
+            auto existing_bytes = encode_type_object_compat(*existing, pol.max_type_object_bytes);
+            if (!existing_bytes || existing_bytes.value() != raw_obj) {
+                return reject(Error(
+                    ErrorCode::TypeMismatch,
+                    "Process-global TypeObjectFactory has a conflicting object for archive entry"));
+            }
+        }
+    }
+
+    // Reserve descriptor budget before Stage B native registration.
+    const std::size_t approx_bytes = 256U + model_res.value()->fields.size() * 128U;
+    auto desc_lease = BudgetPool::reserve(runtime_->descriptor_pool(), approx_bytes);
+    if (!desc_lease) return reject(desc_lease.error());
+
+    // Stage B (Native Monotonic Registration + Context Commit):
+    // Register bottom-up in topological order using private valid IDL names.
+    std::map<std::vector<std::uint8_t>, std::string> private_names;
+    for (const auto& key : dec.topological_order) {
+        const auto& tid = dec.identifiers.at(key);
+        const auto& obj = dec.objects.at(key);
+        const auto& raw_obj = dec.raw_objects.at(key);
+
+        if (const auto* existing = tof->get_type_object(&tid)) {
+            auto existing_bytes = encode_type_object_compat(*existing, pol.max_type_object_bytes);
+            if (!existing_bytes || existing_bytes.value() != raw_obj) {
+                return reject(Error(
+                    ErrorCode::TypeMismatch,
+                    "Process-global TypeObjectFactory conflict detected during Stage B"));
+            }
+            continue;
+        }
+
+        const std::uint64_t seq = next_alias_gen_.fetch_add(1, std::memory_order_acq_rel);
+        const std::string priv_name =
+            "DclArchive_" + std::to_string(context_id_) + "_" + std::to_string(seq);
+        auto admitted = coord.admit_object(priv_name, tid, obj);
+        if (!admitted) {
+            return reject(admitted.error());
+        }
+        private_names.emplace(key, priv_name);
+    }
+
+    // Pair Minimal/Complete counterpart identifiers on the same private name slot when present.
+    for (const auto& kv : dec.complete_to_minimal) {
+        auto it = private_names.find(kv.first);
+        if (it == private_names.end()) continue;
+        if (kv.second._d() != xt::EK_MINIMAL) continue;
+        auto admitted_id = coord.admit_identifier(it->second, kv.second);
+        if (!admitted_id && admitted_id.error().code() != ErrorCode::TypeMismatch) {
+            return reject(admitted_id.error());
+        }
+    }
+
+    // Commit into Context-local TypeRegistry.
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (shutdown_) {
+        return Result<RuntimeType>::failure(
+            Error(ErrorCode::ContextShutdown, "Context shut down during TypeArchive import"));
+    }
+    Entry* entry = find_matching_entry_locked(dec.root_identity);
+    if (!entry) {
+        if (entries_.size() >= pol.max_type_registry_entries) {
+            return reject(Error(
+                ErrorCode::ResourceExhausted, "TypeRegistry exceeds max_type_registry_entries"));
+        }
+        const std::string entry_key = make_entry_key(dec.root_identity);
+        auto [it, inserted] = entries_.emplace(entry_key, Entry{});
+        (void)inserted;
+        entry = &it->second;
+        entry->identity = dec.root_identity;
+        entry->facts = relations_->retain(dec.root_identity);
+        runtime_->note_registry_entries(entries_.size());
+    } else if (entry->facts) {
+        if (!relations_->learn(*entry->facts, dec.root_identity)) {
+            entry->state = EntryState::Conflict;
+            runtime_->note_type_conflict();
+            return reject(
+                Error(ErrorCode::TypeMismatch, "Imported TypeIdentity conflicts with existing entry"));
+        }
+        if (static_cast<int>(dec.root_identity.level()) > static_cast<int>(entry->identity.level())) {
+            entry->identity = dec.root_identity;
+        }
+    }
+
+    if (entry->state == EntryState::Resolved && entry->resolved.has_value()) {
+        return Result<RuntimeType>::success(*entry->resolved);
+    }
+
+    RuntimeType rt = detail::RuntimeTypeAccess::create(
+        entry->identity, std::move(model_res.value()), runtime_, relations_, entry->facts,
+        root_complete_obj, std::move(desc_lease.value()));
+    entry->complete_object = root_complete_obj;
+    entry->resolved = rt;
+    entry->state = EntryState::Resolved;
+    entry->last_error.reset();
+
+    runtime_->note_archive_import_bytes(estimate_archive_encoded_bytes(archive));
+    runtime_->note_resolution_success();
+    cv_.notify_all();
+    return Result<RuntimeType>::success(std::move(rt));
 }
 
 }  // namespace dmw::impl

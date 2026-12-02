@@ -289,10 +289,10 @@ public:
         const auto cid = type.identity().complete_identifier();
         if (cid.valid() && cid.bytes().size() == 15) {
             eprosima::fastrtps::types::TypeIdentifier tid;
-            tid._d(cid.bytes().data()[0]);
             eprosima::fastrtps::types::EquivalenceHash hash{};
             std::memcpy(hash, cid.bytes().data() + 1, sizeof(hash));
             tid.equivalence_hash(hash);
+            tid._d(cid.bytes().data()[0]);
             type_identifier(eprosima::fastdds::dds::TypeIdV1(tid));
 
             eprosima::fastrtps::types::TypeInformation info;
@@ -300,10 +300,10 @@ public:
             const auto mid = type.identity().minimal_identifier();
             if (mid.valid() && mid.bytes().size() == 15) {
                 eprosima::fastrtps::types::TypeIdentifier mtid;
-                mtid._d(mid.bytes().data()[0]);
                 eprosima::fastrtps::types::EquivalenceHash mhash{};
                 std::memcpy(mhash, mid.bytes().data() + 1, sizeof(mhash));
                 mtid.equivalence_hash(mhash);
+                mtid._d(mid.bytes().data()[0]);
                 info.minimal().typeid_with_size().type_id(mtid);
             }
             type_information(eprosima::fastdds::dds::xtypes::TypeInformation(info));

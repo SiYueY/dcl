@@ -110,6 +110,7 @@ add_library(dmw SHARED
     src/impl/native_profile.cpp
     src/impl/native_type_registry_coordinator.cpp
     src/impl/extension_runtime.cpp
+    src/impl/type_archive_codec.cpp
     src/impl/type_model.cpp
     src/impl/type_registry.cpp
     src/owned_payload.cpp
@@ -314,6 +315,14 @@ if(BUILD_TESTING)
     set_tests_properties(dmw.generic_runtime PROPERTIES
         ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
         LABELS "unit;integration;generic" TIMEOUT 60)
+
+    add_executable(dmw_type_archive_test test/type_archive_test.cpp)
+    target_include_directories(dmw_type_archive_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(dmw_type_archive_test PRIVATE dmw::fastdds_binding fastcdr OpenSSL::Crypto)
+    add_test(NAME dmw.type_archive COMMAND dmw_type_archive_test)
+    set_tests_properties(dmw.type_archive PROPERTIES
+        ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
+        LABELS "unit;integration;generic;archive" TIMEOUT 60)
     if(DMW_USE_CONTROLLED_NATIVE_PROFILE)
         add_executable(dmw_native_key_recovery_test test/native_key_recovery_test.cpp)
         target_include_directories(dmw_native_key_recovery_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

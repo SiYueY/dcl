@@ -52,6 +52,7 @@ public:
         const TypeResolutionToken& token);
     Result<void> interrupt_type_resolution(const TypeResolutionToken& token);
     Result<void> interrupt_type_resolutions();
+    Result<RuntimeType> import_type_archive(const TypeArchive& archive);
     Result<SerializedSample> serialize_message(
         const MessageType& type, const TopicIdentity& topic, const void* message);
     Result<void> deserialize_message(

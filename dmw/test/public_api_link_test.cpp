@@ -91,6 +91,10 @@ int main() {
             &dmw::Context::resolve_topic_type);
     [[maybe_unused]] auto ctx_int_one = &dmw::Context::interrupt_type_resolution;
     [[maybe_unused]] auto ctx_int_all = &dmw::Context::interrupt_type_resolutions;
+    [[maybe_unused]] auto ctx_import_archive = &dmw::Context::import_type_archive;
+    [[maybe_unused]] auto rt_export_archive = &dmw::RuntimeType::export_archive;
+    [[maybe_unused]] auto fn_enc_archive = &dmw::encode_type_archive;
+    [[maybe_unused]] auto fn_dec_archive = &dmw::decode_type_archive;
     [[maybe_unused]] auto ctx_ser = &dmw::Context::serialize_message;
     [[maybe_unused]] auto ctx_deser_1 =
         static_cast<dmw::Result<void> (dmw::Context::*)(

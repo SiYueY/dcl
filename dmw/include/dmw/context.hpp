@@ -121,6 +121,8 @@ public:
 
     Result<void> interrupt_type_resolutions();
 
+    Result<RuntimeType> import_type_archive(const TypeArchive& archive);
+
     // Provider-only sample ABI: input/output point to exact native binding type.
     Result<SerializedSample> serialize_message(
         const MessageType& type, const TopicIdentity& topic, const void* message);
