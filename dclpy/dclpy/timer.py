@@ -1,12 +1,33 @@
 """Executor-dispatched, Clock-bound timers."""
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
 from . import _dclpy as _native
 from ._entity import Entity
 from .clock import Clock
 from .exceptions import InvalidArgumentError
+
+
+def _normalize_timer_callback(callback: Any) -> Any:
+    """Allow both ROS-style zero-arg () and DMW-style one-arg (TimerInfo) callbacks."""
+    try:
+        sig = inspect.signature(callback)
+        positional = [
+            p for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        has_varargs = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+        if not positional and not has_varargs:
+            if inspect.iscoroutinefunction(callback):
+                async def _async_zero(_info: Any) -> Any:
+                    return await callback()
+                return _async_zero
+            return lambda _info: callback()
+    except (TypeError, ValueError):
+        pass
+    return callback
 
 
 class Timer(Entity):
@@ -27,7 +48,7 @@ class Timer(Entity):
         if period_ns <= 0:
             raise InvalidArgumentError("Timer period must be positive")
         node._check_open()
-        self.callback = callback
+        self.callback = _normalize_timer_callback(callback)
         self.clock = clock
         native = _native._Timer(clock._native, period_ns, autostart)
         super().__init__(node, native)

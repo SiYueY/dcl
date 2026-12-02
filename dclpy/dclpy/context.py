@@ -87,6 +87,9 @@ class Context:
         self._check_open()
         return self._native.graph_snapshot()
 
+    def graph_snapshot(self) -> Any:
+        return self.get_graph_snapshot()
+
     def ok(self) -> bool:
         with self._lock:
             return self._state is _State.OPEN
@@ -230,7 +233,7 @@ class Context:
                 return await asyncio.shield(waiter)
             remaining = max(0.0, deadline - time.monotonic())
             return await asyncio.wait_for(asyncio.shield(waiter), remaining)
-        except TimeoutError as error:
+        except (TimeoutError, asyncio.TimeoutError) as error:
             raise DclpyTimeoutError("Context shutdown has not completed") from error
         finally:
             if not waiter.done():

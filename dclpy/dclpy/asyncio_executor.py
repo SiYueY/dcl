@@ -382,7 +382,7 @@ class AsyncIOExecutor(SingleThreadedExecutor):
             if deadline is None:
                 return await asyncio.shield(waiter)
             return await asyncio.wait_for(asyncio.shield(waiter), max(0.0, deadline - time.monotonic()))
-        except TimeoutError as error:
+        except (TimeoutError, asyncio.TimeoutError) as error:
             raise DclpyTimeoutError("Async executor shutdown has not completed") from error
         finally:
             if not waiter.done():
