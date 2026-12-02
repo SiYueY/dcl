@@ -109,6 +109,15 @@ struct FutureAccess {
     static std::shared_ptr<FutureStateBase> base_of(const Future<T>& f) noexcept {
         return f.state_;
     }
+
+    DCLCPP_PUBLIC static std::pair<Future<void>, std::shared_ptr<FutureStateBase>> create_void();
+    DCLCPP_PUBLIC static bool commit_void(
+        const std::shared_ptr<FutureStateBase>& base, Result<void> result);
+    DCLCPP_PUBLIC static std::shared_ptr<FutureStateBase> base_of_void(
+        const Future<void>& f) noexcept;
+    static std::shared_ptr<FutureStateBase> base_of(const Future<void>& f) noexcept {
+        return base_of_void(f);
+    }
 };
 }  // namespace api_private
 

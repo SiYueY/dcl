@@ -233,7 +233,7 @@ struct Context::Backing : std::enable_shared_from_this<ContextBacking> {
     dmw::ShutdownInfo shutdown_info() const;
 };
 
-struct NodeBacking {
+struct NodeBacking : std::enable_shared_from_this<NodeBacking> {
     std::shared_ptr<ContextBacking> context;
     std::unique_ptr<dmw::Node> dmw_node;
     std::shared_ptr<Clock> default_clock;
@@ -273,6 +273,7 @@ struct ExecutorBacking : std::enable_shared_from_this<ExecutorBacking> {
     };
 
     struct RegisteredWaitable {
+        std::weak_ptr<NodeBacking> node;
         std::shared_ptr<WaitableBinding> binding;
         dmw::WaitableRegistration registration;
         std::uint64_t generation{0};
@@ -297,6 +298,7 @@ struct ExecutorBacking : std::enable_shared_from_this<ExecutorBacking> {
 
     std::deque<std::function<void()>> control_queue;
     std::deque<std::function<void()>> user_queue;
+    std::vector<std::function<void()>> on_stop_hooks;
     std::uint64_t next_deadline_seq{1};
     std::vector<DeadlineTask> deadlines;
 
@@ -324,6 +326,8 @@ struct ExecutorBacking : std::enable_shared_from_this<ExecutorBacking> {
     Result<void> wake() noexcept;
     Result<void> post(std::function<void()> work);
     void post_control(std::function<void()> work) noexcept;
+    Result<void> post_control_checked(std::function<void()> work);
+    void register_stop_hook(std::function<void()> hook);
     void schedule_deadline(std::chrono::steady_clock::time_point due, std::function<void()> fn);
     Result<void> request_shutdown();
     Result<void> shutdown(WaitTimeout timeout);
@@ -357,6 +361,11 @@ struct NodeAccess {
         EntityAccess::set(*n, std::move(eb));
         return n;
     }
+};
+
+struct ClockPayload {
+    std::shared_ptr<ContextBacking> context;
+    std::unique_ptr<dmw::Clock> dmw_clock;
 };
 
 struct ClockAccess {

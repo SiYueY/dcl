@@ -96,6 +96,15 @@ if(BUILD_TESTING)
         ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
         LABELS "unit;s3-01" TIMEOUT 30)
 
+    add_executable(dclcpp_future_executor_test tests/future_executor_test.cpp)
+    target_link_libraries(dclcpp_future_executor_test PRIVATE dclcpp::dclcpp)
+    set_target_properties(dclcpp_future_executor_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+    target_compile_options(dclcpp_future_executor_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME dclcpp.future_executor COMMAND dclcpp_future_executor_test)
+    set_tests_properties(dclcpp.future_executor PROPERTIES
+        ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
+        LABELS "unit;s3-02" TIMEOUT 30)
+
     # Unsupported trait compile-negative check (must fail to compile!)
     add_test(NAME dclcpp.unsupported_trait_negative
         COMMAND ${CMAKE_COMMAND}

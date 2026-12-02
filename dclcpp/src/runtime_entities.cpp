@@ -28,11 +28,6 @@ namespace {
 
 std::atomic<std::uint64_t> g_next_binding_id{1};
 
-struct ClockPayload {
-    std::shared_ptr<ContextBacking> context;
-    std::unique_ptr<dmw::Clock> dmw_clock;
-};
-
 struct TimerPayload {
     std::shared_ptr<NodeBacking> node;
     std::shared_ptr<Clock> clock;
@@ -1035,7 +1030,7 @@ Result<void> client_send_async_raw(
                 return Result<void>::failure(
                     Error(ErrorCode::InvalidState, "Executor no longer exists"));
             }
-            return e->post(std::move(cb));
+            return e->post_control_checked(std::move(cb));
         },
         [weak_p = std::weak_ptr<ClientPayload>(p), op_id]() {
             if (auto cp = weak_p.lock()) {
@@ -1049,6 +1044,27 @@ Result<void> client_send_async_raw(
                 }
             }
         });
+    exec->register_stop_hook([weak_p = std::weak_ptr<ClientPayload>(p), op_id]() {
+        if (auto cp = weak_p.lock()) {
+            std::shared_ptr<FutureStateBase> fs;
+            RawResponseCommitFn cf;
+            {
+                std::lock_guard<std::mutex> lock(cp->mutex);
+                auto it = cp->pending_by_op.find(op_id);
+                if (it == cp->pending_by_op.end()) return;
+                fs = std::move(it->second.future);
+                cf = std::move(it->second.commit_fn);
+                if (it->second.has_request_id) {
+                    cp->op_by_request_id.erase(it->second.request_id);
+                }
+                cp->pending_by_op.erase(it);
+            }
+            if (fs && cf) {
+                cf(fs, Result<std::shared_ptr<const void>>::failure(
+                    Error(ErrorCode::Interrupted, "Executor stopped before response arrived")));
+            }
+        }
+    });
 
     auto sent = p->dmw_client->write_request(request_ptr);
 
@@ -1250,7 +1266,7 @@ Result<void> entity_prepare_async_future(
             if (!e) {
                 return Result<void>::failure(Error(ErrorCode::InvalidState, "Executor gone"));
             }
-            return e->post(std::move(cb));
+            return e->post_control_checked(std::move(cb));
         },
         std::move(on_cancel));
     return Result<void>::success();

@@ -59,6 +59,43 @@ void ExecutorBacking::post_control(std::function<void()> work) noexcept {
     }
 }
 
+Result<void> ExecutorBacking::post_control_checked(std::function<void()> work) {
+    if (!work) {
+        return Result<void>::failure(
+            Error(ErrorCode::InvalidArgument, "Control work must not be empty"));
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (state == State::Stopping || state == State::Stopped ||
+            (context && context->is_shutdown())) {
+            return Result<void>::failure(
+                Error(ErrorCode::InvalidState, "Executor is stopping or stopped"));
+        }
+        control_queue.push_back(std::move(work));
+    }
+    (void)wake();
+    return Result<void>::success();
+}
+
+void ExecutorBacking::register_stop_hook(std::function<void()> hook) {
+    if (!hook) return;
+    bool invoke_now = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (state == State::Stopping || state == State::Stopped) {
+            invoke_now = true;
+        } else {
+            on_stop_hooks.push_back(std::move(hook));
+        }
+    }
+    if (invoke_now) {
+        try {
+            hook();
+        } catch (...) {
+        }
+    }
+}
+
 void ExecutorBacking::schedule_deadline(
     std::chrono::steady_clock::time_point due, std::function<void()> fn) {
     if (!fn) return;
@@ -162,7 +199,7 @@ void ExecutorBacking::attach_waitable_from_node(
             return;
         }
         registered_waitables[binding->binding_id] =
-            RegisteredWaitable{binding, reg.value(), gen};
+            RegisteredWaitable{node, binding, reg.value(), gen};
     }
     (void)wake();
 }
@@ -284,7 +321,14 @@ bool ExecutorBacking::run_one_spin_iteration(
                 }
                 for (const auto& [bid, rw] : registered_waitables) {
                     if (rw.registration == entry.registration) {
-                        if (rw.binding && rw.binding->dispatch_fn) {
+                        bool gen_ok = true;
+                        if (auto nb = rw.node.lock()) {
+                            std::lock_guard<std::mutex> nlock(nb->mutex);
+                            gen_ok = (nb->attachment_generation == rw.generation);
+                        } else {
+                            gen_ok = false;
+                        }
+                        if (gen_ok && rw.binding && rw.binding->dispatch_fn) {
                             eligible.emplace_back(bid, rw.binding->dispatch_fn);
                         }
                         break;
@@ -320,6 +364,20 @@ bool ExecutorBacking::run_one_spin_iteration(
 void ExecutorBacking::drain_stopping_locked(
     std::unique_lock<std::mutex>& lock,
     std::optional<std::chrono::steady_clock::time_point> deadline) {
+    // First fail any registered pending operations (with cancelled()==false) so their
+    // control callbacks can drain cleanly before STOPPED.
+    if (!on_stop_hooks.empty()) {
+        std::vector<std::function<void()>> hooks;
+        hooks.swap(on_stop_hooks);
+        lock.unlock();
+        for (auto& h : hooks) {
+            try {
+                if (h) h();
+            } catch (...) {
+            }
+        }
+        lock.lock();
+    }
     while (true) {
         if (deadline && std::chrono::steady_clock::now() >= *deadline) break;
         bool has_control = !control_queue.empty();
@@ -732,6 +790,38 @@ Result<bool> spin_until_future_complete_erased(
         return Result<bool>::failure(Error(ErrorCode::InvalidState, "Executor has no backing"));
     }
     return executor.backing_->impl->spin_until_future_complete(state, timeout);
+}
+
+Result<void> bind_future_to_executor(
+    SingleThreadedExecutor& executor,
+    const std::shared_ptr<FutureStateBase>& state,
+    std::function<void()> on_cancel,
+    std::function<void()> on_executor_stop) {
+    if (!executor.backing_ || !executor.backing_->impl) {
+        return Result<void>::failure(Error(ErrorCode::InvalidState, "Executor has no backing"));
+    }
+    if (!state) {
+        return Result<void>::failure(Error(ErrorCode::InvalidArgument, "Future state is null"));
+    }
+    auto exec = executor.backing_->impl;
+    state->set_owner(
+        exec->context, exec,
+        [weak_exec = std::weak_ptr<ExecutorBacking>(exec)]() {
+            if (auto e = weak_exec.lock()) (void)e->wake();
+        },
+        [weak_exec = std::weak_ptr<ExecutorBacking>(exec)](std::function<void()> cb) {
+            auto e = weak_exec.lock();
+            if (!e) {
+                return Result<void>::failure(
+                    Error(ErrorCode::InvalidState, "Executor no longer exists"));
+            }
+            return e->post_control_checked(std::move(cb));
+        },
+        std::move(on_cancel));
+    if (on_executor_stop) {
+        exec->register_stop_hook(std::move(on_executor_stop));
+    }
+    return Result<void>::success();
 }
 
 }  // namespace api_private

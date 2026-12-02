@@ -61,6 +61,12 @@ DCLCPP_PUBLIC Result<bool> spin_until_future_complete_erased(
     const std::shared_ptr<FutureStateBase>& state,
     WaitTimeout timeout);
 
+DCLCPP_PUBLIC Result<void> bind_future_to_executor(
+    SingleThreadedExecutor& executor,
+    const std::shared_ptr<FutureStateBase>& state,
+    std::function<void()> on_cancel = {},
+    std::function<void()> on_executor_stop = {});
+
 DCLCPP_PUBLIC Result<bool> app_spin_until_future_complete_erased(
     const std::shared_ptr<Node>& node,
     const std::shared_ptr<FutureStateBase>& state,

@@ -41,8 +41,7 @@ void NodeBacking::register_waitable(const std::shared_ptr<WaitableBinding>& bind
         exec = attached_executor.lock();
     }
     if (exec) {
-        exec->attach_waitable_from_node(
-            std::shared_ptr<NodeBacking>(this, [](NodeBacking*) {}), binding);
+        exec->attach_waitable_from_node(shared_from_this(), binding);
     }
 }
 
@@ -68,14 +67,9 @@ void NodeBacking::register_child(const std::shared_ptr<EntityBacking>& child) {
     child_entities.push_back(child);
 }
 
-struct ClockBacking {
-    std::shared_ptr<ContextBacking> context;
-    std::unique_ptr<dmw::Clock> dmw_clock;
-};
-
 static std::shared_ptr<Clock> wrap_dmw_clock(
     const std::shared_ptr<ContextBacking>& ctx, std::unique_ptr<dmw::Clock> dmw_clock) {
-    auto cb = std::make_shared<ClockBacking>();
+    auto cb = std::make_shared<ClockPayload>();
     cb->context = ctx;
     cb->dmw_clock = std::move(dmw_clock);
     auto eb = std::make_shared<EntityBacking>();

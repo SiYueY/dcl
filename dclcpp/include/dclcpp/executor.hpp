@@ -31,8 +31,12 @@ public:
     ~SingleThreadedExecutor() noexcept;
 private:
     SingleThreadedExecutor() = default;
+    friend class Context;
     friend Result<bool> api_private::spin_until_future_complete_erased(
         SingleThreadedExecutor&, const std::shared_ptr<api_private::FutureStateBase>&, WaitTimeout);
+    friend Result<void> api_private::bind_future_to_executor(
+        SingleThreadedExecutor&, const std::shared_ptr<api_private::FutureStateBase>&,
+        std::function<void()>, std::function<void()>);
     struct Backing;
     std::shared_ptr<Backing> backing_;
 };

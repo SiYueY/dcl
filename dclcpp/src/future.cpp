@@ -235,4 +235,24 @@ Result<void> Future<void>::add_done_callback(std::function<void(const Future<voi
     });
 }
 
+namespace api_private {
+
+std::pair<Future<void>, std::shared_ptr<FutureStateBase>> FutureAccess::create_void() {
+    Future<void> f;
+    f.state_ = std::make_shared<Future<void>::State>();
+    return {f, f.state_};
+}
+
+bool FutureAccess::commit_void(
+    const std::shared_ptr<FutureStateBase>& base, Result<void> result) {
+    auto s = std::static_pointer_cast<Future<void>::State>(base);
+    return s->commit_terminal(false, [&]() { s->outcome = std::move(result); });
+}
+
+std::shared_ptr<FutureStateBase> FutureAccess::base_of_void(const Future<void>& f) noexcept {
+    return f.state_;
+}
+
+}  // namespace api_private
+
 }  // namespace dclcpp
