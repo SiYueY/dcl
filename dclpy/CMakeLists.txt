@@ -25,7 +25,7 @@ set(DCLPY_ROS_INTERFACE_PREFIX "/opt/ros/${DCLPY_ROS_PROFILE}" CACHE PATH
 
 pybind11_add_module(_dclpy NO_EXTRAS src/module.cpp src/error.cpp src/parameter.cpp src/type_support.cpp
     src/context.cpp src/qos.cpp src/entity.cpp src/build_info.cpp
-    src/publisher.cpp src/subscription.cpp src/wait_set.cpp src/wait_set_bind.cpp src/native_io.cpp src/native_io_bind.cpp src/service_bind.cpp src/timer.cpp src/graph.cpp src/action.cpp)
+    src/publisher.cpp src/subscription.cpp src/wait_set.cpp src/wait_set_bind.cpp src/native_io.cpp src/native_io_bind.cpp src/service_bind.cpp src/timer.cpp src/graph.cpp src/action.cpp src/extensions.cpp)
 target_link_libraries(_dclpy PRIVATE dmw::dmw dmw::fastdds_binding)
 target_include_directories(_dclpy PRIVATE include src)
 target_compile_features(_dclpy PRIVATE cxx_std_17)

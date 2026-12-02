@@ -17,7 +17,9 @@ void bind_context(py::module_& module) {
         .def(py::init<>()).def_readwrite("domain_id", &dmw::ContextOptions::domain_id)
         .def_readwrite("participant_name", &dmw::ContextOptions::participant_name)
         .def_readwrite("runtime_mode", &dmw::ContextOptions::runtime_mode)
-        .def_readwrite("arguments", &dmw::ContextOptions::arguments);
+        .def_readwrite("arguments", &dmw::ContextOptions::arguments)
+        .def_readwrite("extension_resources", &dmw::ContextOptions::extension_resources)
+        .def_readwrite("observability", &dmw::ContextOptions::observability);
     py::class_<NativeContext, std::shared_ptr<NativeContext>>(module, "_Context")
         .def(py::init<const dmw::ContextOptions&>(), py::call_guard<py::gil_scoped_release>())
         .def("stop_admission", &NativeContext::stop_admission,

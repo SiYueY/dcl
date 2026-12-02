@@ -16,4 +16,5 @@ PYBIND11_MODULE(_dclpy, module) {
     bind_timer(module);
     bind_graph(module);
     bind_actions(module);
+    bind_extensions(module);
 }

@@ -22,6 +22,7 @@ void bind_wait_set(pybind11::module_&);
 void bind_timer(pybind11::module_&);
 void bind_graph(pybind11::module_&);
 void bind_actions(pybind11::module_&);
+void bind_extensions(pybind11::module_&);
 
 template <typename Wrapper, typename... Options>
 void bind_lifecycle(pybind11::class_<Wrapper, Options...>& cls) {

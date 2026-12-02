@@ -35,7 +35,8 @@ def _timeout(value: float | None) -> float | None:
 
 class Context:
     def __init__(self, *, domain_id: int | None = None, participant_name: str = "dclpy",
-                 args: list[str] | None = None, runtime_mode: Any = _native.RuntimeMode.ROS2) -> None:
+                 args: list[str] | None = None, runtime_mode: Any = _native.RuntimeMode.ROS2,
+                 observability: Any = None, extension_resources: Any = None) -> None:
         options = _native._ContextOptions()
         if domain_id is None:
             try:
@@ -48,6 +49,10 @@ class Context:
         options.participant_name = participant_name
         options.runtime_mode = runtime_mode
         options.arguments = _native._parse_arguments(args or [])
+        if observability is not None:
+            options.observability = observability
+        if extension_resources is not None:
+            options.extension_resources = extension_resources
         self._native = _native._Context(options)
         self._bindings = _native._BindingRegistry()
         self._lock = threading.RLock()
@@ -59,6 +64,7 @@ class Context:
         self._shutdown_result: Future[bool] | None = None
         self._coordinator_thread: threading.Thread | None = None
         self._dispatcher = None
+        self._lookup_lane = None
         self._shutdown_owners: tuple[Any, ...] = ()
         self._shutdown_start_error: BaseException | None = None
 
@@ -89,6 +95,76 @@ class Context:
 
     def graph_snapshot(self) -> Any:
         return self.get_graph_snapshot()
+
+    def build_info(self) -> Any:
+        return _native.build_info()
+
+    def effective_deployment(self) -> Any:
+        self._check_open()
+        return _native._ctx_effective_deployment(self._native)
+
+    def shutdown_info(self) -> Any:
+        return _native._ctx_shutdown_info(self._native)
+
+    def _get_lookup_lane(self) -> Any:
+        with self._lock:
+            self._check_open()
+            if self._lookup_lane is None:
+                from .extensions import _TypeLookupLane
+                self._lookup_lane = _TypeLookupLane(self)
+            return self._lookup_lane
+
+    def resolve_runtime_type(self, identity: Any, timeout_sec: float | None = None) -> Any:
+        self._check_open()
+        return _native._ctx_resolve_runtime_type(self._native, identity, _timeout(timeout_sec))
+
+    def resolve_topic_type(self, topic_name: str, timeout_sec: float | None = None) -> Any:
+        self._check_open()
+        return _native._ctx_resolve_topic_type(self._native, topic_name, _timeout(timeout_sec))
+
+    def resolve_runtime_type_async(
+        self, identity: Any, timeout_sec: float | None = 5.0, *, executor: Any = None
+    ) -> Future[Any]:
+        self._check_open()
+        if executor is None or getattr(executor, "context", None) is not self:
+            raise InvalidStateError("resolve_runtime_type_async requires an executor of this Context")
+        lane = self._get_lookup_lane()
+        return lane.submit(
+            lambda tok, rem: _native._ctx_resolve_runtime_type_token(self._native, identity, rem, tok),
+            executor,
+            _timeout(timeout_sec),
+        )
+
+    def resolve_topic_type_async(
+        self, topic_name: str, timeout_sec: float | None = 5.0, *, executor: Any = None
+    ) -> Future[Any]:
+        self._check_open()
+        if executor is None or getattr(executor, "context", None) is not self:
+            raise InvalidStateError("resolve_topic_type_async requires an executor of this Context")
+        lane = self._get_lookup_lane()
+        return lane.submit(
+            lambda tok, rem: _native._ctx_resolve_topic_type_token(self._native, topic_name, rem, tok),
+            executor,
+            _timeout(timeout_sec),
+        )
+
+    def import_type_archive(self, archive: Any) -> Any:
+        self._check_open()
+        return _native._ctx_import_type_archive(self._native, archive)
+
+    def make_owned_payload(self, data: bytes | bytearray | memoryview) -> Any:
+        self._check_open()
+        return _native._ctx_make_owned_payload(self._native, data)
+
+    def metric_targets(self, metric_kind: Any) -> list[Any]:
+        self._check_open()
+        return _native._ctx_metric_targets(self._native, metric_kind)
+
+    def query_statistics(self, query: Any) -> Any:
+        return _native._ctx_query_statistics(self._native, query)
+
+    def extension_diagnostics(self) -> Any:
+        return _native._ctx_extension_diagnostics(self._native)
 
     def ok(self) -> bool:
         with self._lock:
@@ -192,7 +268,10 @@ class Context:
         for owner in owners:
             await owner._shutdown_join()
         with self._lock:
+            lookup_lane = self._lookup_lane
             dispatcher = self._dispatcher
+        if lookup_lane is not None:
+            await asyncio.to_thread(lookup_lane.shutdown)
         if dispatcher is not None:
             await asyncio.to_thread(dispatcher.shutdown)
         await asyncio.to_thread(self._native.finish_shutdown)

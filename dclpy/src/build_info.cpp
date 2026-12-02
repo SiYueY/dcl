@@ -8,8 +8,8 @@ void bind_build_info(py::module_& module) {
         py::dict info;
         info["dclpy_version"] = DCLPY_VERSION;
         info["dclpy_interface_abi"] = 1;
-        info["dmw_version"] = "0.1.0";
-        info["dmw_soversion"] = "0";
+        info["dmw_version"] = "1.0.0";
+        info["dmw_soversion"] = "1";
         info["python_version"] = PY_VERSION;
         info["python_abi"] = "cp" + std::to_string(PY_MAJOR_VERSION) + std::to_string(PY_MINOR_VERSION);
         info["compiler"] = __VERSION__;
