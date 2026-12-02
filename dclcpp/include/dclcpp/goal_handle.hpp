@@ -49,6 +49,7 @@ public:
 private:
     template<class> friend class ActionClient;
     template<class> friend class ActionServer;
+    friend class Node;
     ClientGoalHandle() = default;
     struct State {
         dmw::GoalId goal_id{};

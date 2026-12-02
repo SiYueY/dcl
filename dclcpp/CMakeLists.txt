@@ -105,6 +105,48 @@ if(BUILD_TESTING)
         ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
         LABELS "unit;s3-02" TIMEOUT 30)
 
+    # S3-03 typed Topic/Service/Action/Clock/Graph tests (provider linked in test target only)
+    find_package(std_msgs CONFIG QUIET)
+    find_package(example_interfaces CONFIG QUIET)
+    find_package(action_msgs CONFIG QUIET)
+    if(std_msgs_FOUND AND example_interfaces_FOUND AND action_msgs_FOUND)
+        add_executable(dclcpp_typed_comm_test tests/typed_comm_test.cpp)
+        target_link_libraries(dclcpp_typed_comm_test PRIVATE
+            dclcpp::dclcpp
+            dmw::fastdds_binding
+            std_msgs::std_msgs__rosidl_generator_cpp
+            example_interfaces::example_interfaces__rosidl_generator_cpp
+            action_msgs::action_msgs__rosidl_generator_cpp
+        )
+        set_target_properties(dclcpp_typed_comm_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+        target_compile_options(dclcpp_typed_comm_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        add_test(NAME dclcpp.typed_comm COMMAND dclcpp_typed_comm_test)
+        set_tests_properties(dclcpp.typed_comm PROPERTIES
+            ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
+            LABELS "integration;s3-03" TIMEOUT 45)
+
+        find_package(rclcpp CONFIG QUIET)
+        if(rclcpp_FOUND)
+            add_executable(dclcpp_ros2_peer_smoke_test tests/ros2_peer_smoke_test.cpp)
+            target_link_libraries(dclcpp_ros2_peer_smoke_test PRIVATE
+                dclcpp::dclcpp
+                dmw::fastdds_binding
+                rclcpp::rclcpp
+                std_msgs::std_msgs__rosidl_generator_cpp
+                std_msgs::std_msgs__rosidl_typesupport_cpp
+                example_interfaces::example_interfaces__rosidl_generator_cpp
+                example_interfaces::example_interfaces__rosidl_typesupport_cpp
+                action_msgs::action_msgs__rosidl_generator_cpp
+            )
+            set_target_properties(dclcpp_ros2_peer_smoke_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+            target_compile_options(dclcpp_ros2_peer_smoke_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+            add_test(NAME dclcpp.ros2_peer_smoke COMMAND dclcpp_ros2_peer_smoke_test)
+            set_tests_properties(dclcpp.ros2_peer_smoke PROPERTIES
+                ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4;RMW_IMPLEMENTATION=rmw_fastrtps_cpp;ROS_LOG_DIR=/tmp/dcl_ros_log"
+                LABELS "interop;s3-03" TIMEOUT 45)
+        endif()
+    endif()
+
     # Unsupported trait compile-negative check (must fail to compile!)
     add_test(NAME dclcpp.unsupported_trait_negative
         COMMAND ${CMAKE_COMMAND}

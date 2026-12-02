@@ -245,7 +245,7 @@ public:
                         }
                     }
                     if (!found) continue;
-                    auto handle = std::make_shared<Handle>();
+                    auto handle = std::shared_ptr<Handle>(new Handle());
                     handle->state_ = std::make_shared<typename Handle::State>();
                     handle->state_->goal_id = pg.goal_id;
                     handle->state_->accepted = Traits::goal_response_accepted(resp);
