@@ -14,6 +14,8 @@ namespace dmw::impl {
 class Context;
 bool native_profile_enabled() noexcept;
 bool native_profile_available() noexcept;
+bool native_key_recovery_available() noexcept;
+void report_native_key_failure(bool permanent) noexcept;
 Result<std::uint32_t> preflight_payload(
     const Context& context, const MessageType& type, const void* data);
 

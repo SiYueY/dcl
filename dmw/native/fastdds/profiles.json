@@ -20,7 +20,9 @@
         "payload pool capacity isolation",
         "relocatable native tools installation",
         "upstream participant discovery callback drain",
-        "endpoint listener pointer and status mask synchronization"
+        "endpoint listener pointer and status mask synchronization",
+        "process-global TypeObjectFactory preventive admission",
+        "ABI-safe keyed receive recovery"
       ],
       "abi_configuration": {
         "SECURITY": "ON",
@@ -35,6 +37,14 @@
         {
           "path": "endpoint-listener-2.6.12.patch",
           "sha256": "c930d5b561ab1870a6b4d3444d60176359c961db318acd45db1b1e25789e19b2"
+        },
+        {
+          "path": "type-registry-admission-2.6.12.patch",
+          "sha256": "48caedce82476af8576342aa9383caef2ba2ce624875e04f81592180fa320208"
+        },
+        {
+          "path": "keyed-receive-recovery-2.6.12.patch",
+          "sha256": "6718742462bd66012f73391801cf1cd330414efcbcf530346ba2e8197f8f540a"
         }
       ]
     },
@@ -50,7 +60,9 @@
         "payload pool capacity isolation",
         "relocatable native tools installation",
         "native participant discovery callback drain",
-        "endpoint listener pointer and status mask synchronization"
+        "endpoint listener pointer and status mask synchronization",
+        "process-global TypeObjectFactory preventive admission",
+        "ABI-safe keyed receive recovery"
       ],
       "abi_configuration": {
         "SECURITY": "ON",
@@ -61,6 +73,14 @@
         {
           "path": "endpoint-listener-2.14.7.patch",
           "sha256": "69385ea6ed45a51e480c55d306bc3d4d858418c836a65e93876dd62717f4d593"
+        },
+        {
+          "path": "type-registry-admission-2.14.7.patch",
+          "sha256": "6719c7632fee7a763b02160c222a12762fb08a1908d11d7ff8e7f76949945724"
+        },
+        {
+          "path": "keyed-receive-recovery-2.14.7.patch",
+          "sha256": "f9bfb503c0c421359bc70481894d5b92bd294889923d36ed672d7b0f1afa5989"
         }
       ]
     }

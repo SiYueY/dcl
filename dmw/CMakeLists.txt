@@ -108,6 +108,7 @@ add_library(dmw SHARED
     src/impl/native_sample.cpp
     src/impl/bounded_payload_pool.cpp
     src/impl/native_profile.cpp
+    src/impl/native_type_registry_coordinator.cpp
     src/client.cpp
     src/impl/client_impl.cpp
     src/event.cpp
@@ -160,7 +161,7 @@ target_include_directories(dmw
 target_link_libraries(dmw PUBLIC fastrtps)
 target_compile_definitions(dmw PRIVATE
     DMW_USE_CONTROLLED_NATIVE_PROFILE=$<BOOL:${DMW_USE_CONTROLLED_NATIVE_PROFILE}>)
-target_link_libraries(dmw PRIVATE PkgConfig::DMW_TINYXML2 OpenSSL::Crypto)
+target_link_libraries(dmw PRIVATE PkgConfig::DMW_TINYXML2 OpenSSL::Crypto ${CMAKE_DL_LIBS})
 if(DMW_ENABLE_SANITIZERS)
     # Static DMW archives contain instrumented objects. Export the runtime
     # requirement so an installed consumer links them correctly as well.
@@ -286,7 +287,21 @@ if(BUILD_TESTING)
     target_link_libraries(dmw_graph_metadata_codec_test PRIVATE dmw::dmw fastcdr)
     add_test(NAME dmw.graph_metadata_codec COMMAND dmw_graph_metadata_codec_test)
     set_tests_properties(dmw.graph_metadata_codec PROPERTIES LABELS "unit" TIMEOUT 30)
+    add_executable(dmw_native_type_registry_test test/native_type_registry_test.cpp)
+    target_include_directories(dmw_native_type_registry_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(dmw_native_type_registry_test PRIVATE
+        DMW_USE_CONTROLLED_NATIVE_PROFILE=$<BOOL:${DMW_USE_CONTROLLED_NATIVE_PROFILE}>)
+    target_link_libraries(dmw_native_type_registry_test PRIVATE dmw::fastdds_binding)
+    add_test(NAME dmw.native_type_registry COMMAND dmw_native_type_registry_test)
+    set_tests_properties(dmw.native_type_registry PROPERTIES LABELS "unit;integration;native" TIMEOUT 30)
     if(DMW_USE_CONTROLLED_NATIVE_PROFILE)
+        add_executable(dmw_native_key_recovery_test test/native_key_recovery_test.cpp)
+        target_include_directories(dmw_native_key_recovery_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(dmw_native_key_recovery_test PRIVATE dmw::fastdds_binding)
+        add_test(NAME dmw.native_key_recovery COMMAND dmw_native_key_recovery_test)
+        set_tests_properties(dmw.native_key_recovery PROPERTIES
+            ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
+            LABELS "integration;native" TIMEOUT 60)
         add_executable(dmw_native_endpoint_listener_test test/native_endpoint_listener_test.cpp)
         target_link_libraries(dmw_native_endpoint_listener_test PRIVATE fastrtps)
         foreach(endpoint reader writer)

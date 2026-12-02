@@ -1,0 +1,155 @@
+--- a/src/cpp/fastdds/subscriber/history/DataReaderHistory.cpp
++++ b/src/cpp/fastdds/subscriber/history/DataReaderHistory.cpp
+@@ -36,6 +36,37 @@
+ 
+ using namespace eprosima::fastrtps::rtps;
+ 
++
++namespace {
++thread_local int g_dcl_key_failure_override = 0; // 0=default(permanent), 1=permanent, 2=temporary
++thread_local bool g_dcl_last_key_failure_permanent = false;
++} // anonymous namespace
++
++extern "C" RTPS_DllAPI void dcl_fastdds_report_key_failure_v1(bool permanent) noexcept
++{
++    g_dcl_key_failure_override = permanent ? 1 : 2;
++}
++
++extern "C" void dcl_fastdds_key_failure_begin_v1() noexcept
++{
++    g_dcl_key_failure_override = 0;
++    g_dcl_last_key_failure_permanent = false;
++}
++
++extern "C" void dcl_fastdds_key_failure_record_v1() noexcept
++{
++    g_dcl_last_key_failure_permanent = (g_dcl_key_failure_override != 2);
++    g_dcl_key_failure_override = 0;
++}
++
++extern "C" bool dcl_fastdds_key_failure_was_permanent_v1() noexcept
++{
++    const bool result = g_dcl_last_key_failure_permanent;
++    g_dcl_last_key_failure_permanent = false;
++    g_dcl_key_failure_override = 0;
++    return result;
++}
++
+ namespace eprosima {
+ namespace fastdds {
+ namespace dds {
+@@ -152,12 +183,21 @@
+                     if (type_ != nullptr)
+                     {
+                         EPROSIMA_LOG_INFO(SUBSCRIBER, "Getting Key of change with no Key transmitted");
+-                        type_->deserialize(&a_change->serializedPayload, get_key_object_);
++                        if (!type_->deserialize(&a_change->serializedPayload, get_key_object_))
++                        {
++                            return false;
++                        }
+                         bool is_key_protected = false;
+ #if HAVE_SECURITY
+                         is_key_protected = mp_reader->getAttributes().security_attributes().is_key_protected;
+ #endif // if HAVE_SECURITY
+-                        return type_->getKey(get_key_object_, &a_change->instanceHandle, is_key_protected);
++                        InstanceHandle_t candidate;
++                        if (!type_->getKey(get_key_object_, &candidate, is_key_protected) || !candidate.isDefined())
++                        {
++                            return false;
++                        }
++                        a_change->instanceHandle = candidate;
++                        return true;
+                     }
+ 
+                     EPROSIMA_LOG_WARNING(SUBSCRIBER, "NO KEY in topic: " << topic_name_
+@@ -228,6 +268,12 @@
+ {
+     if (!compute_key_for_change_fn_(a_change))
+     {
++        if (a_change->is_fully_assembled())
++        {
++            dcl_fastdds_key_failure_record_v1();
++            rejection_reason = NOT_REJECTED;
++            return false;
++        }
+         // Store the sample temporally only in ReaderHistory. When completed it will be stored in DataReaderHistory too.
+         return add_to_reader_history_if_not_full(a_change, rejection_reason);
+     }
+@@ -264,6 +310,12 @@
+ {
+     if (!compute_key_for_change_fn_(a_change))
+     {
++        if (a_change->is_fully_assembled())
++        {
++            dcl_fastdds_key_failure_record_v1();
++            rejection_reason = NOT_REJECTED;
++            return false;
++        }
+         // Store the sample temporally only in ReaderHistory. When completed it will be stored in SubscriberHistory too.
+         return add_to_reader_history_if_not_full(a_change, rejection_reason);
+     }
+@@ -768,6 +820,11 @@
+                     complete_fn_(change, *vit->second, unknown_missing_changes_up_to, rejection_reason);
+         }
+     }
++    else
++    {
++        dcl_fastdds_key_failure_record_v1();
++        rejection_reason = NOT_REJECTED;
++    }
+ 
+     if (ret_value)
+     {
+--- a/src/cpp/rtps/reader/StatefulReader.cpp
++++ b/src/cpp/rtps/reader/StatefulReader.cpp
+@@ -43,6 +43,9 @@
+ 
+ #define IDSTRING "(ID:" << std::this_thread::get_id() << ") " <<
+ 
++extern "C" void dcl_fastdds_key_failure_begin_v1() noexcept;
++extern "C" bool dcl_fastdds_key_failure_was_permanent_v1() noexcept;
++
+ using namespace eprosima::fastrtps::rtps;
+ 
+ static void send_datasharing_ack(
+@@ -795,6 +798,7 @@
+             if (work_change != nullptr && work_change->is_fully_assembled())
+             {
+                 fastdds::dds::SampleRejectedStatusKind rejection_reason;
++                dcl_fastdds_key_failure_begin_v1();
+                 if (mp_history->completed_change(work_change, changes_up_to, rejection_reason))
+                 {
+                     pWP->received_change_set(work_change->sequenceNumber);
+@@ -830,6 +834,11 @@
+                             has_to_notify = true;
+                         }
+                     }
++                    else if (dcl_fastdds_key_failure_was_permanent_v1())
++                    {
++                        pWP->irrelevant_change_set(work_change->sequenceNumber);
++                        has_to_notify = true;
++                    }
+ 
+                     History::const_iterator chit = mp_history->find_change_nts(work_change);
+                     if (chit != mp_history->changesEnd())
+@@ -1144,6 +1153,7 @@
+     // inside the call to mp_history->received_change
+     will_never_be_accepted = false;
+     fastdds::dds::SampleRejectedStatusKind rejection_reason;
++    dcl_fastdds_key_failure_begin_v1();
+     if (mp_history->received_change(a_change, unknown_missing_changes_up_to, rejection_reason))
+     {
+         auto payload_length = a_change->serializedPayload.length;
+@@ -1195,6 +1205,12 @@
+                 will_never_be_accepted = true;
+             }
+         }
++        else if (dcl_fastdds_key_failure_was_permanent_v1())
++        {
++            prox->irrelevant_change_set(a_change->sequenceNumber);
++            NotifyChanges(prox);
++            will_never_be_accepted = true;
++        }
+     }
+ 
+     return false;

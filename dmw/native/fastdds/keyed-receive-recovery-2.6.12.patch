@@ -1,0 +1,169 @@
+--- a/src/cpp/fastdds/subscriber/history/DataReaderHistory.cpp
++++ b/src/cpp/fastdds/subscriber/history/DataReaderHistory.cpp
+@@ -34,6 +34,37 @@
+ #include <rtps/reader/WriterProxy.h>
+ #include <utils/collections/sorted_vector_insert.hpp>
+ 
++
++namespace {
++thread_local int g_dcl_key_failure_override = 0; // 0=default(permanent), 1=permanent, 2=temporary
++thread_local bool g_dcl_last_key_failure_permanent = false;
++} // anonymous namespace
++
++extern "C" RTPS_DllAPI void dcl_fastdds_report_key_failure_v1(bool permanent) noexcept
++{
++    g_dcl_key_failure_override = permanent ? 1 : 2;
++}
++
++extern "C" void dcl_fastdds_key_failure_begin_v1() noexcept
++{
++    g_dcl_key_failure_override = 0;
++    g_dcl_last_key_failure_permanent = false;
++}
++
++extern "C" void dcl_fastdds_key_failure_record_v1() noexcept
++{
++    g_dcl_last_key_failure_permanent = (g_dcl_key_failure_override != 2);
++    g_dcl_key_failure_override = 0;
++}
++
++extern "C" bool dcl_fastdds_key_failure_was_permanent_v1() noexcept
++{
++    const bool result = g_dcl_last_key_failure_permanent;
++    g_dcl_last_key_failure_permanent = false;
++    g_dcl_key_failure_override = 0;
++    return result;
++}
++
+ namespace eprosima {
+ namespace fastdds {
+ namespace dds {
+@@ -154,12 +185,21 @@
+                     if (type_ != nullptr)
+                     {
+                         logInfo(SUBSCRIBER, "Getting Key of change with no Key transmitted");
+-                        type_->deserialize(&a_change->serializedPayload, get_key_object_);
++                        if (!type_->deserialize(&a_change->serializedPayload, get_key_object_))
++                        {
++                            return false;
++                        }
+                         bool is_key_protected = false;
+ #if HAVE_SECURITY
+                         is_key_protected = mp_reader->getAttributes().security_attributes().is_key_protected;
+ #endif // if HAVE_SECURITY
+-                        return type_->getKey(get_key_object_, &a_change->instanceHandle, is_key_protected);
++                        InstanceHandle_t candidate;
++                        if (!type_->getKey(get_key_object_, &candidate, is_key_protected) || !candidate.isDefined())
++                        {
++                            return false;
++                        }
++                        a_change->instanceHandle = candidate;
++                        return true;
+                     }
+ 
+                     logWarning(SUBSCRIBER, "NO KEY in topic: " << topic_name_
+@@ -214,6 +254,11 @@
+ {
+     if (!compute_key_for_change_fn_(a_change))
+     {
++        if (a_change->is_fully_assembled())
++        {
++            dcl_fastdds_key_failure_record_v1();
++            return false;
++        }
+         // Store the sample temporally only in ReaderHistory. When completed it will be stored in SubscriberHistory too.
+         return add_to_reader_history_if_not_full(a_change);
+     }
+@@ -240,6 +285,11 @@
+ {
+     if (!compute_key_for_change_fn_(a_change))
+     {
++        if (a_change->is_fully_assembled())
++        {
++            dcl_fastdds_key_failure_record_v1();
++            return false;
++        }
+         // Store the sample temporally only in ReaderHistory. When completed it will be stored in SubscriberHistory too.
+         return add_to_reader_history_if_not_full(a_change);
+     }
+@@ -663,7 +713,9 @@
+             if (chit != changesEnd())
+             {
+                 m_isHistoryFull = false;
+-                remove_change_nts(chit);
++                CacheChange_t* unadmitted = *chit;
++                m_changes.erase(chit);
++                mp_reader->releaseCache(unadmitted);
+             }
+             else
+             {
+@@ -673,6 +725,15 @@
+     }
+     else
+     {
++        dcl_fastdds_key_failure_record_v1();
++        const_iterator chit = find_change_nts(change);
++        if (chit != changesEnd())
++        {
++            m_isHistoryFull = false;
++            CacheChange_t* unadmitted = *chit;
++            m_changes.erase(chit);
++            mp_reader->releaseCache(unadmitted);
++        }
+         logError(SUBSCRIBER, "Could not compute key from change");
+     }
+ 
+--- a/src/cpp/rtps/reader/StatefulReader.cpp
++++ b/src/cpp/rtps/reader/StatefulReader.cpp
+@@ -44,6 +44,9 @@
+ 
+ #define IDSTRING "(ID:" << std::this_thread::get_id() << ") " <<
+ 
++extern "C" void dcl_fastdds_key_failure_begin_v1() noexcept;
++extern "C" bool dcl_fastdds_key_failure_was_permanent_v1() noexcept;
++
+ using namespace eprosima::fastrtps::rtps;
+ 
+ static void send_datasharing_ack(
+@@ -725,8 +728,18 @@
+             // If change has been fully reassembled, mark as received and add notify user
+             if (work_change != nullptr && work_change->is_fully_assembled())
+             {
+-                mp_history->completed_change(work_change);
+-                pWP->received_change_set(work_change->sequenceNumber);
++                const auto completed_sequence = work_change->sequenceNumber;
++                dcl_fastdds_key_failure_begin_v1();
++                if (!mp_history->completed_change(work_change))
++                {
++                    if (dcl_fastdds_key_failure_was_permanent_v1())
++                    {
++                        pWP->irrelevant_change_set(completed_sequence);
++                        NotifyChanges(pWP);
++                    }
++                    return true;
++                }
++                pWP->received_change_set(completed_sequence);
+ 
+                 // Temporarilly assign the inline qos while evaluating the data filter
+                 work_change->inline_qos = incomingChange->inline_qos;
+@@ -1015,6 +1028,7 @@
+ 
+     // NOTE: Depending on QoS settings, one change can be removed from history
+     // inside the call to mp_history->received_change
++    dcl_fastdds_key_failure_begin_v1();
+     if (mp_history->received_change(a_change, unknown_missing_changes_up_to))
+     {
+         auto payload_length = a_change->serializedPayload.length;
+@@ -1047,6 +1061,12 @@
+         return ret;
+     }
+ 
++    if (dcl_fastdds_key_failure_was_permanent_v1())
++    {
++        prox->irrelevant_change_set(a_change->sequenceNumber);
++        NotifyChanges(prox);
++    }
++
+     return false;
+ }
+ 

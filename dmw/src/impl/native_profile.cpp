@@ -1,8 +1,10 @@
 #include "impl/native_profile.hpp"
 #include "impl/message_type_access.hpp"
 
-#include <cstdint>
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <dlfcn.h>
 
 #include "impl/bounded_payload_pool.hpp"
 #include "impl/context.hpp"
@@ -22,6 +24,34 @@ bool native_profile_available() noexcept {
 #else
     return false;
 #endif
+}
+
+namespace {
+
+using ReportKeyFailureFn = void (*)(bool) noexcept;
+
+ReportKeyFailureFn resolve_report_key_failure() noexcept {
+    static const ReportKeyFailureFn fn = []() noexcept {
+        ReportKeyFailureFn resolved = nullptr;
+        void* raw = dlsym(RTLD_DEFAULT, "dcl_fastdds_report_key_failure_v1");
+        if (raw != nullptr) {
+            std::memcpy(&resolved, &raw, sizeof(resolved));
+        }
+        return resolved;
+    }();
+    return fn;
+}
+
+}  // namespace
+
+bool native_key_recovery_available() noexcept {
+    return native_profile_available() && resolve_report_key_failure() != nullptr;
+}
+
+void report_native_key_failure(bool permanent) noexcept {
+    if (const auto fn = resolve_report_key_failure()) {
+        fn(permanent);
+    }
 }
 
 Result<std::uint32_t> preflight_payload(
