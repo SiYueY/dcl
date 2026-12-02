@@ -110,6 +110,11 @@ public:
     void note_archive_reject() noexcept;
     void note_generic_sample_taken() noexcept;
     void note_generic_sample_written() noexcept;
+    void note_metric_series_count(std::uint64_t current) noexcept;
+    void note_statistics_sample_received() noexcept;
+    void note_statistics_sample_dropped() noexcept;
+    void note_statistics_unmapped_sample() noexcept;
+    void note_statistics_unsupported_query() noexcept;
 
     ExtensionDiagnostics snapshot() const noexcept;
 

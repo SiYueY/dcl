@@ -2,6 +2,7 @@
 #include "impl/native_profile.hpp"
 #include "impl/native_payload_operation.hpp"
 #include "impl/graph_metadata_codec.hpp"
+#include "impl/graph_names.hpp"
 
 #include "impl/retained_listener.hpp"
 #include "impl/native_endpoint_cleanup.hpp"
@@ -245,7 +246,10 @@ RmwParticipantEntitiesInfo build_local_snapshot(
         record.node_name = node.name;
         for (const auto& endpoint : view.local_endpoints) {
             if (endpoint.node_id != node.id) continue;
-            if (endpoint.topic == kGraphMetadataTopicName) continue;
+            if (endpoint.topic == kGraphMetadataTopicName ||
+                is_internal_statistics_topic(endpoint.topic)) {
+                continue;
+            }
             const auto gid = to_gid(endpoint.guid);
             RmwGid wire_gid;
             for (std::size_t index = 0; index < kDdsGuidSize && index < gid.data.size(); ++index) {

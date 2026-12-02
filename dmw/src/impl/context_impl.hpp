@@ -61,6 +61,8 @@ public:
         const MessageType& type, const TopicIdentity& topic, ByteView cdr,
         std::string_view recorded_schema_digest, void* destination);
     Result<OwnedPayload> make_owned_payload(ByteView serialized_payload);
+    Result<std::vector<MetricTarget>> metric_targets(MetricKind kind) const;
+    Result<StatisticsSnapshot> query_statistics(const MetricQuery& query) const;
     ExtensionDiagnostics extension_diagnostics() const noexcept;
 
 private:

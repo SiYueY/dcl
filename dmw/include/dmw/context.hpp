@@ -21,6 +21,7 @@
 #include "dmw/graph_event.hpp"
 #include "dmw/guard_condition.hpp"
 #include "dmw/node.hpp"
+#include "dmw/observability.hpp"
 #include "dmw/owned_payload.hpp"
 #include "dmw/result.hpp"
 #include "dmw/runtime_type.hpp"
@@ -51,6 +52,7 @@ struct ContextOptions {
     DeploymentOptions deployment;
     NativeResourceLimits native_limits;
     ExtensionResourcePolicy extension_resources;
+    ObservabilityOptions observability;
 };
 
 /// Root of one DMW runtime and exactly one DDS domain participant.
@@ -135,6 +137,10 @@ public:
         std::string_view recorded_schema_digest, void* destination);
 
     Result<OwnedPayload> make_owned_payload(ByteView serialized_payload);
+
+    Result<std::vector<MetricTarget>> metric_targets(MetricKind kind) const;
+
+    Result<StatisticsSnapshot> query_statistics(const MetricQuery& query) const;
 
     ExtensionDiagnostics extension_diagnostics() const noexcept;
 

@@ -21,6 +21,7 @@
 #include "impl/extension_runtime.hpp"
 #include "impl/generic_sample_access.hpp"
 #include "impl/history_limits.hpp"
+#include "impl/identity.hpp"
 #include "impl/process_lifetime.hpp"
 #include "impl/return_code.hpp"
 #include "impl/clock_impl.hpp"
@@ -148,7 +149,8 @@ Context::Context(
     std::shared_ptr<DiscoveryGraph> discovery_graph, std::shared_ptr<ContextOutcome> outcome,
     EffectiveDeployment deployment, std::shared_ptr<ExtensionRuntime> extension_runtime,
     std::shared_ptr<TypeRegistry> type_registry,
-    std::shared_ptr<TypeIdentityRelations> identity_relations)
+    std::shared_ptr<TypeIdentityRelations> identity_relations,
+    std::shared_ptr<ObservabilityRuntime> observability_runtime)
 : factory_(factory),
   participant_(participant),
   publisher_(publisher),
@@ -165,6 +167,7 @@ Context::Context(
       extension_runtime ? std::move(extension_runtime)
                         : std::make_shared<ExtensionRuntime>(ExtensionResourcePolicy{})),
   type_registry_(std::move(type_registry)),
+  observability_runtime_(std::move(observability_runtime)),
   discovery_graph_(std::move(discovery_graph)),
   outcome_(outcome ? std::move(outcome) : std::make_shared<ContextOutcome>()) {
     if (!type_registry_) {
@@ -172,6 +175,10 @@ Context::Context(
         type_registry_ = std::make_shared<TypeRegistry>(
             next_fallback_context_id.fetch_add(1, std::memory_order_acq_rel), extension_runtime_,
             std::make_shared<TypeIdentityRelations>());
+    }
+    if (!observability_runtime_) {
+        observability_runtime_ = std::make_shared<ObservabilityRuntime>(
+            0, ObservabilityOptions{}, runtime_mode_, extension_runtime_, discovery_graph_);
     }
     if (native_profile_enabled())
         history_payload_budget_ = std::make_shared<HistoryPayloadBudget>(
@@ -192,6 +199,7 @@ void Context::destroy(Context* context) noexcept {
 
 void Context::finalize_native() noexcept {
     std::lock_guard teardown_lock(teardown_mutex_);
+    if (observability_runtime_) observability_runtime_->stop_and_drain();
     // Metadata cleanup can itself report a native fault. Its root transfer
     // uses native_root_mutex_, independently of this finalization owner.
     close_graph_metadata_transport();
@@ -588,6 +596,7 @@ void Context::request_shutdown() noexcept {
         outcome_->begin_shutdown();
     }
     if (type_registry_) type_registry_->shutdown();
+    if (observability_runtime_) observability_runtime_->stop_and_drain();
 
     decltype(shutdown_children_) children;
     {
@@ -1081,6 +1090,10 @@ Result<std::unique_ptr<Context>> Context::Impl::create(const ContextOptions& opt
     if (!ext_policy_valid) {
         return Result<std::unique_ptr<Context>>::failure(std::move(ext_policy_valid.error()));
     }
+    auto obs_valid = impl::validate_observability_options(options.observability);
+    if (!obs_valid) {
+        return Result<std::unique_ptr<Context>>::failure(std::move(obs_valid.error()));
+    }
     auto reservation = impl::ProcessLifetime::instance().reserve_root();
     if (!reservation) {
         return Result<std::unique_ptr<Context>>::failure(
@@ -1100,6 +1113,7 @@ Result<std::unique_ptr<Context>> Context::Impl::create(const ContextOptions& opt
     }
     qos.wire_protocol().builtin.typelookup_config.use_client = true;
     qos.wire_protocol().builtin.typelookup_config.use_server = true;
+    impl::apply_local_statistics_qos(qos, options.observability);
 
     static std::atomic<std::uint64_t> next_context_id{1};
     const std::uint64_t context_id = next_context_id.fetch_add(1, std::memory_order_acq_rel);
@@ -1110,12 +1124,36 @@ Result<std::unique_ptr<Context>> Context::Impl::create(const ContextOptions& opt
     const std::weak_ptr<impl::TypeRegistry> weak_type_registry = type_registry;
 
     auto discovery_graph = std::make_shared<impl::DiscoveryGraph>();
+    auto observability_runtime = std::make_shared<impl::ObservabilityRuntime>(
+        context_id, options.observability, options.runtime_mode, extension_runtime,
+        discovery_graph);
+    const std::weak_ptr<impl::ObservabilityRuntime> weak_observability = observability_runtime;
     auto participant_listener = std::make_unique<impl::DiscoveryListener>(
         discovery_graph,
         [weak_type_registry](
             const TypeIdentity& id, const eprosima::fastrtps::types::TypeInformation* info) {
             if (auto reg = weak_type_registry.lock()) {
                 reg->observe_discovered_type(id, info);
+            }
+        },
+        [weak_observability](
+            const eprosima::fastrtps::rtps::GUID_t& guid,
+            const eprosima::fastrtps::ResourceLimitedVector<eprosima::fastrtps::rtps::Locator_t>&
+                default_unicast,
+            const eprosima::fastrtps::ResourceLimitedVector<eprosima::fastrtps::rtps::Locator_t>&
+                meta_unicast,
+            bool removed) {
+            if (auto obs = weak_observability.lock()) {
+                std::vector<LocatorKey> locs;
+                if (!removed) {
+                    for (const auto& l : default_unicast) {
+                        if (auto k = impl::locator_key_from_rtps(l)) locs.push_back(k.value());
+                    }
+                    for (const auto& l : meta_unicast) {
+                        if (auto k = impl::locator_key_from_rtps(l)) locs.push_back(k.value());
+                    }
+                }
+                obs->observe_participant_locators(impl::to_gid(guid), locs, removed);
             }
         });
     participant_listener->activate();
@@ -1171,7 +1209,7 @@ Result<std::unique_ptr<Context>> Context::Impl::create(const ContextOptions& opt
             std::move(writer_qos_baseline), std::move(reader_qos_baseline),
             std::move(discovery_graph), reservation.outcome(),
             std::move(deployment.value().effective), std::move(extension_runtime),
-            std::move(type_registry), std::move(identity_relations)),
+            std::move(type_registry), std::move(identity_relations), observability_runtime),
         &impl::Context::destroy);
     // The listener was installed atomically with participant creation.  Only
     // after Context allocation succeeds do we transfer callback ownership.
@@ -1182,6 +1220,17 @@ Result<std::unique_ptr<Context>> Context::Impl::create(const ContextOptions& opt
     auto metadata = context->install_graph_metadata_transport();
     if (!metadata) {
         return Result<std::unique_ptr<Context>>::failure(std::move(metadata.error()));
+    }
+    {
+        std::vector<LocatorKey> local_locs;
+        for (const auto& l : qos.wire_protocol().default_unicast_locator_list) {
+            if (auto k = impl::locator_key_from_rtps(l)) local_locs.push_back(k.value());
+        }
+        for (const auto& l : qos.wire_protocol().builtin.metatrafficUnicastLocatorList) {
+            if (auto k = impl::locator_key_from_rtps(l)) local_locs.push_back(k.value());
+        }
+        observability_runtime->start_collector(
+            factory, options.domain_id, qos, impl::to_gid(participant->guid()), local_locs);
     }
     auto impl = std::make_unique<Impl>(context, options.arguments);
     auto facade = std::unique_ptr<Context>(new Context(std::move(impl)));
@@ -1627,6 +1676,14 @@ Result<OwnedPayload> Context::Impl::make_owned_payload(ByteView serialized_paylo
     }
     return detail::OwnedPayloadAccess::create(
         serialized_payload, context_->extension_runtime()->payload_pool());
+}
+
+Result<std::vector<MetricTarget>> Context::Impl::metric_targets(MetricKind kind) const {
+    return context_->observability_runtime()->metric_targets(kind);
+}
+
+Result<StatisticsSnapshot> Context::Impl::query_statistics(const MetricQuery& query) const {
+    return context_->observability_runtime()->query_statistics(query);
 }
 
 ExtensionDiagnostics Context::Impl::extension_diagnostics() const noexcept {

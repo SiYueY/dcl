@@ -51,6 +51,13 @@ inline bool name_ends_with(std::string_view value, std::string_view suffix) noex
            value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
+/// Fast DDS statistics and monitor service topics are internal transport
+/// channels and must never appear in user-visible Graph topic lists.
+inline bool is_internal_statistics_topic(std::string_view dds_name) noexcept {
+    return name_starts_with(dds_name, "_fastdds_statistics_") ||
+           dds_name == "_fastdds_monitor_service_status";
+}
+
 /// Map a resolved DDS transport name back to its normalized logical name.
 ///
 /// Returns nullopt when the DDS name does not match the current RuntimeMode

@@ -35,6 +35,7 @@
 #include "impl/process_lifetime.hpp"
 #include "impl/native_sample.hpp"
 #include "impl/bounded_payload_pool.hpp"
+#include "impl/observability_runtime.hpp"
 #include "impl/type_registry.hpp"
 
 namespace dmw {
@@ -90,7 +91,8 @@ public:
         std::shared_ptr<ContextOutcome> outcome = {}, EffectiveDeployment deployment = {},
         std::shared_ptr<ExtensionRuntime> extension_runtime = {},
         std::shared_ptr<TypeRegistry> type_registry = {},
-        std::shared_ptr<TypeIdentityRelations> identity_relations = {});
+        std::shared_ptr<TypeIdentityRelations> identity_relations = {},
+        std::shared_ptr<ObservabilityRuntime> observability_runtime = {});
     ~Context() noexcept;
     Result<std::shared_ptr<RealtimeMonitor>> realtime_monitor();
     /// Shared-root deleter: native teardown precedes C++ backing destruction.
@@ -127,6 +129,9 @@ public:
     const std::shared_ptr<TypeRegistry>& type_registry() const noexcept { return type_registry_; }
     const std::shared_ptr<TypeIdentityRelations>& identity_relations() const noexcept {
         return identity_relations_;
+    }
+    const std::shared_ptr<ObservabilityRuntime>& observability_runtime() const noexcept {
+        return observability_runtime_;
     }
     /// Internal admission/interrupt state, including the draining interval.
     bool is_shutdown() const noexcept;
@@ -292,6 +297,7 @@ private:
         std::make_shared<TypeIdentityRelations>()};
     std::shared_ptr<ExtensionRuntime> extension_runtime_;
     std::shared_ptr<TypeRegistry> type_registry_;
+    std::shared_ptr<ObservabilityRuntime> observability_runtime_;
     std::unordered_map<std::string, RegisteredTopic> topics_;
     std::shared_ptr<DiscoveryGraph> discovery_graph_{std::make_shared<DiscoveryGraph>()};
     std::mutex realtime_monitor_mutex_;

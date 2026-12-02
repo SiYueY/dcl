@@ -164,6 +164,32 @@ void ExtensionRuntime::note_generic_sample_written() noexcept {
     ++diag_.generic_samples_written;
 }
 
+void ExtensionRuntime::note_metric_series_count(std::uint64_t current) noexcept {
+    std::lock_guard<std::mutex> lock(diag_mutex_);
+    diag_.metric_series_count = current;
+    diag_.metric_series_high_watermark = std::max(diag_.metric_series_high_watermark, current);
+}
+
+void ExtensionRuntime::note_statistics_sample_received() noexcept {
+    std::lock_guard<std::mutex> lock(diag_mutex_);
+    ++diag_.statistics_samples_received;
+}
+
+void ExtensionRuntime::note_statistics_sample_dropped() noexcept {
+    std::lock_guard<std::mutex> lock(diag_mutex_);
+    ++diag_.statistics_samples_dropped;
+}
+
+void ExtensionRuntime::note_statistics_unmapped_sample() noexcept {
+    std::lock_guard<std::mutex> lock(diag_mutex_);
+    ++diag_.statistics_unmapped_samples;
+}
+
+void ExtensionRuntime::note_statistics_unsupported_query() noexcept {
+    std::lock_guard<std::mutex> lock(diag_mutex_);
+    ++diag_.statistics_unsupported_queries;
+}
+
 ExtensionDiagnostics ExtensionRuntime::snapshot() const noexcept {
     ExtensionDiagnostics out;
     {

@@ -110,9 +110,11 @@ add_library(dmw SHARED
     src/impl/native_profile.cpp
     src/impl/native_type_registry_coordinator.cpp
     src/impl/extension_runtime.cpp
+    src/impl/observability_runtime.cpp
     src/impl/type_archive_codec.cpp
     src/impl/type_model.cpp
     src/impl/type_registry.cpp
+    src/observability.cpp
     src/owned_payload.cpp
     src/generic_instance_key.cpp
     src/serialized_sample.cpp
@@ -323,6 +325,18 @@ if(BUILD_TESTING)
     set_tests_properties(dmw.type_archive PROPERTIES
         ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
         LABELS "unit;integration;generic;archive" TIMEOUT 60)
+
+    add_executable(dmw_observability_test
+        test/observability_test.cpp
+        src/impl/observability_runtime.cpp
+        src/impl/extension_runtime.cpp
+    )
+    target_include_directories(dmw_observability_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(dmw_observability_test PRIVATE dmw::fastdds_binding fastcdr)
+    add_test(NAME dmw.observability COMMAND dmw_observability_test)
+    set_tests_properties(dmw.observability PROPERTIES
+        ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
+        LABELS "unit;integration;observability" TIMEOUT 60)
     if(DMW_USE_CONTROLLED_NATIVE_PROFILE)
         add_executable(dmw_native_key_recovery_test test/native_key_recovery_test.cpp)
         target_include_directories(dmw_native_key_recovery_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

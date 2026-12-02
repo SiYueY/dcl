@@ -105,7 +105,20 @@ int main() {
             const dmw::MessageType&, const dmw::TopicIdentity&, dmw::ByteView, std::string_view,
             void*)>(&dmw::Context::deserialize_message);
     [[maybe_unused]] auto ctx_payload = &dmw::Context::make_owned_payload;
+    [[maybe_unused]] auto ctx_metric_targets = &dmw::Context::metric_targets;
+    [[maybe_unused]] auto ctx_query_stats = &dmw::Context::query_statistics;
     [[maybe_unused]] auto ctx_ext_diag = &dmw::Context::extension_diagnostics;
+
+    // S2-13 observability value symbols
+    [[maybe_unused]] auto loc_create = &dmw::LocatorKey::create;
+    [[maybe_unused]] auto tgt_part = &dmw::MetricTarget::participant;
+    [[maybe_unused]] auto tgt_w = &dmw::MetricTarget::writer;
+    [[maybe_unused]] auto tgt_r = &dmw::MetricTarget::reader;
+    [[maybe_unused]] auto tgt_ep = &dmw::MetricTarget::endpoint_pair;
+    [[maybe_unused]] auto tgt_pl = &dmw::MetricTarget::participant_locator;
+    [[maybe_unused]] auto tgt_dp = &dmw::MetricTarget::discovery_pair;
+    [[maybe_unused]] auto mv_f64 = &dmw::MetricValue::as_float64;
+    [[maybe_unused]] auto mv_u64 = &dmw::MetricValue::as_uint64;
 
     [[maybe_unused]] auto node_gpub = &dmw::Node::create_generic_publisher;
     [[maybe_unused]] auto node_gsub = &dmw::Node::create_generic_subscriber;

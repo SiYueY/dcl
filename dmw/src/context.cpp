@@ -108,6 +108,14 @@ Result<OwnedPayload> Context::make_owned_payload(ByteView serialized_payload) {
     return impl_->make_owned_payload(serialized_payload);
 }
 
+Result<std::vector<MetricTarget>> Context::metric_targets(MetricKind kind) const {
+    return impl_->metric_targets(kind);
+}
+
+Result<StatisticsSnapshot> Context::query_statistics(const MetricQuery& query) const {
+    return impl_->query_statistics(query);
+}
+
 ExtensionDiagnostics Context::extension_diagnostics() const noexcept {
     return impl_->extension_diagnostics();
 }

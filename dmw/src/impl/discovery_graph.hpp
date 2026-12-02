@@ -843,10 +843,18 @@ class DiscoveryListener final : public eprosima::fastdds::dds::DomainParticipant
 public:
     using TypeObserver = std::function<void(
         const TypeIdentity&, const eprosima::fastrtps::types::TypeInformation*)>;
+    using ParticipantLocatorObserver = std::function<void(
+        const eprosima::fastrtps::rtps::GUID_t&,
+        const eprosima::fastrtps::ResourceLimitedVector<eprosima::fastrtps::rtps::Locator_t>&,
+        const eprosima::fastrtps::ResourceLimitedVector<eprosima::fastrtps::rtps::Locator_t>&,
+        bool)>;
 
     explicit DiscoveryListener(
-        std::weak_ptr<DiscoveryGraph> graph, TypeObserver type_observer = {}) noexcept
-    : graph_(std::move(graph)), type_observer_(std::move(type_observer)) {}
+        std::weak_ptr<DiscoveryGraph> graph, TypeObserver type_observer = {},
+        ParticipantLocatorObserver locator_observer = {}) noexcept
+    : graph_(std::move(graph)),
+      type_observer_(std::move(type_observer)),
+      locator_observer_(std::move(locator_observer)) {}
     // Publish construction before giving this pointer to Fast DDS, whose
     // listener callback thread is outside DMW's mutex/condition-variable
     // synchronization domain.
@@ -860,15 +868,20 @@ public:
     void on_participant_discovery(
         eprosima::fastdds::dds::DomainParticipant*,
         eprosima::fastrtps::rtps::ParticipantDiscoveryInfo&& info) override {
+        const bool removed =
+            (info.status ==
+                 eprosima::fastrtps::rtps::ParticipantDiscoveryInfo::REMOVED_PARTICIPANT ||
+             info.status ==
+                 eprosima::fastrtps::rtps::ParticipantDiscoveryInfo::DROPPED_PARTICIPANT);
         guard([&](DiscoveryGraph& graph) {
+            if (locator_observer_) {
+                locator_observer_(
+                    info.info.m_guid, info.info.default_locators.unicast,
+                    info.info.metatraffic_locators.unicast, removed);
+            }
             graph.apply_participant(
                 info.info.m_guid.guidPrefix,
-                (info.status ==
-                     eprosima::fastrtps::rtps::ParticipantDiscoveryInfo::REMOVED_PARTICIPANT ||
-                 info.status ==
-                     eprosima::fastrtps::rtps::ParticipantDiscoveryInfo::DROPPED_PARTICIPANT)
-                    ? DiscoveryChange::Removed
-                    : DiscoveryChange::Added);
+                removed ? DiscoveryChange::Removed : DiscoveryChange::Added);
         });
     }
     void on_subscriber_discovery(
@@ -942,6 +955,7 @@ private:
     }
     std::weak_ptr<DiscoveryGraph> graph_;
     TypeObserver type_observer_;
+    ParticipantLocatorObserver locator_observer_;
     std::atomic<bool> active_{false};
     RankedMutex<LockRank::ListenerState> mutex_;
     std::condition_variable_any cv_;

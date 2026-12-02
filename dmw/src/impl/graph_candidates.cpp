@@ -88,7 +88,9 @@ std::vector<EndpointCandidate> collect_endpoint_candidates(
     std::unordered_set<Gid, GidHash> local_gids;
 
     for (const auto& local : view.local_endpoints) {
-        if (local.topic == kGraphMetadataTopicName) continue;  // internal transport
+        if (local.topic == kGraphMetadataTopicName || is_internal_statistics_topic(local.topic)) {
+            continue;  // internal transport
+        }
         const auto normalized = normalize_endpoint_name(mode, local.topic);
         if (!normalized) continue;
         EndpointCandidate candidate;
@@ -116,9 +118,12 @@ std::vector<EndpointCandidate> collect_endpoint_candidates(
         if (remote.participant && remote.participant->lifecycle == DiscoveryChange::Removed) {
             continue;
         }
-        // The graph metadata transport is an internal DMW/ROS 2 channel and is
-        // never part of the user-visible graph.
-        if (remote.topic == kGraphMetadataTopicName) continue;
+        // The graph metadata and Fast DDS statistics transports are internal
+        // channels and are never part of the user-visible graph.
+        if (remote.topic == kGraphMetadataTopicName ||
+            is_internal_statistics_topic(remote.topic)) {
+            continue;
+        }
         const auto gid = to_gid(remote.guid);
         if (local_gids.count(gid) != 0) continue;  // local metadata wins
         const auto normalized = normalize_endpoint_name(mode, remote.topic);
