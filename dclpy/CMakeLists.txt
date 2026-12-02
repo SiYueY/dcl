@@ -40,7 +40,7 @@ set_target_properties(_dclpy PROPERTIES
     INSTALL_RPATH "$<TARGET_FILE_DIR:dmw::dmw>"
     INSTALL_RPATH_USE_LINK_PATH TRUE)
 install(TARGETS _dclpy LIBRARY DESTINATION dclpy)
-install(DIRECTORY dclpy/ DESTINATION dclpy FILES_MATCHING PATTERN "*.py")
+install(DIRECTORY dclpy/ DESTINATION dclpy FILES_MATCHING PATTERN "*.py" PATTERN "*.pyi" PATTERN "py.typed")
 install(DIRECTORY include/ DESTINATION include)
 
 if(DCLPY_BUILD_MFR3DUO_INTERFACES)
