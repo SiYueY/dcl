@@ -221,11 +221,12 @@ class ToolSession:
 
 def qos_to_dict(qos: dclpy.QoSProfile) -> dict[str, Any]:
     def _dur(d: Any) -> dict[str, Any]:
-        if d.is_infinite():
+        kind_name = d.kind.name.lower()
+        if kind_name == "finite":
+            return {"kind": "finite", "nanoseconds": int(d.nanoseconds)}
+        if kind_name == "infinite":
             return {"kind": "infinite"}
-        if d.is_system_default():
-            return {"kind": "system_default"}
-        return {"kind": "finite", "nanoseconds": int(d.nanoseconds)}
+        return {"kind": "system_default"}
 
     return {
         "history": {"kind": qos.history.name.lower(), "depth": int(qos.depth)},

@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 import dclpy
 
-from . import commands_core, commands_ext
+from . import commands_core, commands_ext, mcap_commands
 from .exit_codes import EXIT_OK, EXIT_USAGE, ToolFailure, classify_exception, emit_error
 from .runtime import SessionConfig
 
@@ -232,6 +232,34 @@ def build_parser() -> argparse.ArgumentParser:
     # --- doctor ---
     p_doc = sub.add_parser("doctor", help="Inspect runtime build, deployment, and diagnostics")
     p_doc.set_defaults(handler=commands_core.cmd_doctor, op="doctor", target_attr=None)
+
+    # --- record ---
+    p_rec = sub.add_parser("record", help="Record topics to MCAP (raw CDR or typed_reencoded)")
+    p_rec.add_argument("topics", nargs="+", help="Logical topic name(s) to record")
+    p_rec.add_argument("--output", dest="output_path", required=True, help="Output MCAP file path")
+    p_rec.add_argument("--duration", type=float, default=None, help="Recording duration in seconds")
+    p_rec.add_argument("--count", type=int, default=None, help="Stop after N admitted records")
+    p_rec.add_argument("--max-file-bytes", type=int, default=None, help="Rotate segment after bytes")
+    p_rec.add_argument("--max-file-duration", type=float, default=None, help="Rotate segment after seconds")
+    p_rec.add_argument("--raw-only", action="store_true", help="Require qualified RuntimeType raw CDR; do not downgrade")
+    p_rec.add_argument("--type", dest="type_override", action="append", default=None, help="Explicit TOPIC=INTERFACE override")
+    p_rec.add_argument("--archive", dest="archive_override", action="append", default=None, help="Explicit TOPIC=ARCHIVE_PATH override")
+    p_rec.add_argument("--keyed-topic", action="append", default=None, help="Mark topic as keyed for G-MCAP companion capture")
+    p_rec.add_argument("--key-profile-ref", default=None, help="Verified effective key profile reference")
+    p_rec.add_argument("--queue-records", type=int, default=1024, help="Bounded queue record limit (default: 1024)")
+    p_rec.add_argument("--queue-bytes", type=int, default=128 * 1024 * 1024, help="Bounded queue byte limit (default: 128 MiB)")
+    p_rec.add_argument("--transient-local", action="store_true", help="Subscribe with TRANSIENT_LOCAL durability")
+    p_rec.set_defaults(handler=mcap_commands.cmd_record, op="record", target_attr="output_path")
+
+    # --- replay ---
+    p_rep = sub.add_parser("replay", help="Replay verified MCAP recording(s)")
+    p_rep.add_argument("files", nargs="+", help="Input MCAP file(s)")
+    p_rep.add_argument("--rate", type=float, default=1.0, help="Playback speed multiplier (default: 1.0)")
+    p_rep.add_argument("--start-offset", type=float, default=0.0, help="Skip leading seconds (default: 0.0)")
+    p_rep.add_argument("--duration", type=float, default=None, help="Maximum playback duration in seconds")
+    p_rep.add_argument("--topic", action="append", default=None, help="Filter topic(s) to replay")
+    p_rep.add_argument("--allow-keyed-profile", action="append", default=None, help="Approved effective key profile ref(s)")
+    p_rep.set_defaults(handler=mcap_commands.cmd_replay, op="replay", target_attr=None)
 
     return parser
 
