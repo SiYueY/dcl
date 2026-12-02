@@ -12,6 +12,7 @@ public:
     std::shared_ptr<const ActionBindingHandle> action_handle(pybind11::handle type);
     const DclpyServiceBindingV1* service(pybind11::handle type);
     const DclpyActionBindingV1* action(pybind11::handle type);
+    const DclpyRosidlConversionV1* rosidl_conversion(pybind11::handle type);
     // Called on the owner with GIL, after the complete native cleanup barrier.
     void clear();
 

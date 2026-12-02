@@ -60,8 +60,9 @@ public:
     ~OwnedSample() noexcept { reset(); }
     void* get() const noexcept { return sample_; }
     const std::shared_ptr<const MessageBindingHandle>& binding() const noexcept { return binding_; }
+    std::size_t measure() const;
     OwnedSample clone() const;
-    // Both entry points require the GIL; clone() and destruction do not.
+    // Both entry points require the GIL; clone(), measure(), and destruction do not.
     static OwnedSample freeze(std::shared_ptr<const MessageBindingHandle>, pybind11::handle);
     pybind11::object materialize() const;
 

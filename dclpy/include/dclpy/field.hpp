@@ -89,10 +89,13 @@ T decode(py::handle value, FieldRules rules = {}) {
 
 template <typename Message, typename Field>
 void assign(Message& message, Field Message::* member, py::handle value, FieldRules rules = {}) {
-    static_assert(std::is_nothrow_swappable_v<Field>, "Generated field requires a noexcept commit");
     auto staged = decode<Field>(value, rules);
-    using std::swap;
-    swap(message.*member, staged);
+    if constexpr (std::is_nothrow_swappable_v<Field>) {
+        using std::swap;
+        swap(message.*member, staged);
+    } else {
+        message.*member = std::move(staged);
+    }
 }
 
 template <typename Message, typename Field>

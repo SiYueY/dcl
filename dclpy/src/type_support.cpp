@@ -35,13 +35,27 @@ const T* capsule(py::handle type, const char* attribute, const char* name) {
     return binding;
 }
 
+bool is_valid_hex_digest(const char* digest) noexcept {
+    if (!digest) return true;  // nullable when unavailable
+    const std::size_t len = std::strlen(digest);
+    if (len != 64) return false;
+    for (std::size_t i = 0; i < 64; ++i) {
+        const char c = digest[i];
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!ok) return false;
+    }
+    return true;
+}
+
 void check_binding(const DclpyMessageBindingV1* binding) {
     if (!binding) throw py::import_error("Missing constituent message descriptor");
     check_header(binding->header, sizeof(*binding));
     if (!binding->message_type || !binding->is_instance || !binding->sample_ptr ||
         !binding->create_instance || !binding->clone_sample || !binding->destroy_sample ||
-        !binding->message_type())
-        throw py::import_error("Incomplete message descriptor");
+        !binding->measure_sample || !binding->message_type())
+        throw py::import_error("Incomplete message descriptor (missing required V1 ABI callbacks)");
+    if (!is_valid_hex_digest(binding->schema_digest))
+        throw py::import_error("Invalid schema_digest format (expected 64 lowercase hex ASCII)");
     if (!dmw::fastdds::MessageTypeAdapter::receive_commit(*binding->message_type()))
         throw py::import_error("Message descriptor requires a transactional receive adapter");
 }
@@ -76,6 +90,17 @@ void check_service(const DclpyServiceBindingV1* binding) {
         !same_message_type(binding->service_type()->response_type(), *binding->response->message_type()))
         throw py::import_error("Service constituent wire types disagree");
 }
+}
+
+std::size_t OwnedSample::measure() const {
+    if (!sample_) throw std::logic_error("Cannot measure a moved OwnedSample");
+    std::size_t bytes = 0;
+    DclpyBindingErrorV1 error{};
+    if (!binding_->binding->measure_sample(sample_, &bytes, &error) ||
+        error.code != DclpyBindingErrorCodeV1::None) {
+        adapter_failure(error);
+    }
+    return bytes;
 }
 
 OwnedSample OwnedSample::clone() const {
@@ -219,6 +244,26 @@ const DclpyActionBindingV1* BindingRegistry::action(py::handle type) {
     return binding;
 }
 
+const DclpyRosidlConversionV1* BindingRegistry::rosidl_conversion(py::handle type) {
+    check_gil();
+    if (!py::hasattr(type, "__dclpy_rosidl_conversion__"))
+        throw py::import_error("Interface type does not carry a DCLPY ROSIDL conversion capsule");
+    auto object = type.attr("__dclpy_rosidl_conversion__");
+    if (!PyCapsule_IsValid(object.ptr(), "dclpy.RosidlConversionV1"))
+        throw py::import_error("Invalid DCLPY ROSIDL conversion capsule name");
+    auto* conv = static_cast<const DclpyRosidlConversionV1*>(
+        PyCapsule_GetPointer(object.ptr(), "dclpy.RosidlConversionV1"));
+    if (!conv) throw py::error_already_set();
+    check_header(conv->header, sizeof(DclpyRosidlConversionV1));
+    if (!conv->canonical_name || !*conv->canonical_name || !conv->original_class ||
+        !conv->native_class || !conv->measure_rosidl || !conv->from_rosidl || !conv->to_rosidl)
+        throw py::import_error("Incomplete DclpyRosidlConversionV1 descriptor");
+    if (!is_valid_hex_digest(conv->schema_digest))
+        throw py::import_error("Invalid schema_digest in DclpyRosidlConversionV1");
+    retain_provider(type);
+    return conv;
+}
+
 void BindingRegistry::clear() {
     check_gil();
     // Handles retained outside the registry prove that the teardown barrier has
@@ -232,9 +277,26 @@ void BindingRegistry::clear() {
 }
 
 void bind_type_support(py::module_& module) {
-    py::class_<MessageBindingHandle, std::shared_ptr<MessageBindingHandle>>(module, "_MessageBinding");
-    py::class_<ServiceBindingHandle, std::shared_ptr<ServiceBindingHandle>>(module, "_ServiceBinding");
+    py::class_<MessageBindingHandle, std::shared_ptr<MessageBindingHandle>>(module, "_MessageBinding")
+        .def_property_readonly("qualified_name",
+            [](const MessageBindingHandle& self) { return std::string(self.binding->python_qualified_name); })
+        .def_property_readonly("wire_type_name",
+            [](const MessageBindingHandle& self) { return std::string(self.type.type_name()); })
+        .def_property_readonly("schema_digest",
+            [](const MessageBindingHandle& self) -> py::object {
+                if (!self.binding->schema_digest) return py::none();
+                return py::str(self.binding->schema_digest);
+            });
+    py::class_<ServiceBindingHandle, std::shared_ptr<ServiceBindingHandle>>(module, "_ServiceBinding")
+        .def_property_readonly("qualified_name",
+            [](const ServiceBindingHandle& self) { return std::string(self.binding->python_qualified_name); })
+        .def_property_readonly("schema_digest",
+            [](const ServiceBindingHandle& self) -> py::object {
+                if (!self.binding->schema_digest) return py::none();
+                return py::str(self.binding->schema_digest);
+            });
     py::class_<OwnedSample>(module, "_OwnedSample")
+        .def("measure", &OwnedSample::measure, py::call_guard<py::gil_scoped_release>())
         .def("clone", &OwnedSample::clone, py::call_guard<py::gil_scoped_release>())
         .def("materialize", &OwnedSample::materialize);
     py::class_<BindingRegistry>(module, "_BindingRegistry")
@@ -242,10 +304,18 @@ void bind_type_support(py::module_& module) {
         .def("service", &BindingRegistry::service_handle)
         .def("validate_service", [](BindingRegistry& self, py::handle type) { (void)self.service(type); })
         .def("validate_action", [](BindingRegistry& self, py::handle type) { (void)self.action(type); })
+        .def("validate_rosidl_conversion",
+            [](BindingRegistry& self, py::handle type) { (void)self.rosidl_conversion(type); })
+        .def("action_schema_digest", [](BindingRegistry& self, py::handle type) -> py::object {
+            const auto* b = self.action(type);
+            if (!b->schema_digest) return py::none();
+            return py::str(b->schema_digest);
+        })
         .def("snapshot", [](BindingRegistry& self, py::handle type, py::handle value) {
             return OwnedSample::freeze(self.message(type), value);
         }).def("clear", &BindingRegistry::clear);
     module.def("_interface_compatibility_id", &interface_compatibility_id);
+    module.def("_message_binding_struct_size", []() { return sizeof(DclpyMessageBindingV1); });
 }
 
 }  // namespace dclpy

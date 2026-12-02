@@ -2,15 +2,18 @@
 """Generate the unique DCLPY binding provider for each ROSIDL package.
 
 Run with the ROS installation's build-tools Python after sourcing its setup.
-The emitted extensions use the independently selected CMake Python ABI.
+The emitted extensions use the independently selected CMake Python ABI and
+include canonical DCLSCHEMA1 SHA-256 digests and provider manifests.
 """
 from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
+import hashlib
 import json
 from pathlib import Path
 import re
+import struct
 from typing import Any
 
 from rosidl_parser.definition import (
@@ -38,6 +41,27 @@ def qualified(namespaced: NamespacedType) -> str:
     return f"{package}_dclpy.{group}.{namespaced.name}"
 
 
+def canonical_name(namespaced: NamespacedType) -> str:
+    package, group = namespaced.namespaces
+    return f"{package}/{group}/{namespaced.name}"
+
+
+def compute_dclschema1_digest(sources: dict[str, bytes]) -> str:
+    """Compute canonical DCLSCHEMA1 SHA-256 hex digest over sorted relative paths."""
+    hasher = hashlib.sha256()
+    hasher.update(b"DCLSCHEMA1")
+    for rel_path in sorted(sources.keys()):
+        if ".." in Path(rel_path).parts or rel_path.startswith("/"):
+            raise ValueError(f"Path traversal forbidden in schema closure: {rel_path}")
+        raw = sources[rel_path].replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        path_bytes = rel_path.encode("utf-8")
+        hasher.update(struct.pack("<I", len(path_bytes)))
+        hasher.update(path_bytes)
+        hasher.update(struct.pack("<Q", len(raw)))
+        hasher.update(raw)
+    return hasher.hexdigest()
+
+
 @dataclass
 class Package:
     name: str
@@ -47,6 +71,9 @@ class Package:
     actions: list[Action] = field(default_factory=list)
     includes: set[str] = field(default_factory=set)
     dependencies: set[str] = field(default_factory=set)
+    idl_files: dict[str, Path] = field(default_factory=dict)  # canonical_name -> idl path
+    top_level_messages: set[str] = field(default_factory=set)
+    top_level_services: set[str] = field(default_factory=set)
 
     def message(self, value: Message) -> None:
         self.messages[key(value.structure.namespaced_type)] = value
@@ -80,20 +107,85 @@ def read_package(directory: Path) -> Package:
         for element in content.elements:
             if isinstance(element, Message):
                 package.message(element)
+                cname = canonical_name(element.structure.namespaced_type)
+                package.idl_files[cname] = path
+                package.top_level_messages.add(key(element.structure.namespaced_type))
             elif isinstance(element, Service):
                 package.service(element)
+                cname = canonical_name(element.namespaced_type)
+                package.idl_files[cname] = path
+                package.top_level_services.add(key(element.namespaced_type))
+                for sub in (element.request_message, element.response_message):
+                    package.idl_files[canonical_name(sub.structure.namespaced_type)] = path
             elif isinstance(element, Action):
                 package.actions.append(element)
+                cname = canonical_name(element.namespaced_type)
+                package.idl_files[cname] = path
                 for message in (element.goal, element.result, element.feedback, element.feedback_message):
                     package.message(message)
-                package.service(element.send_goal_service)
-                package.service(element.get_result_service)
+                    package.idl_files[canonical_name(message.structure.namespaced_type)] = path
+                for svc in (element.send_goal_service, element.get_result_service):
+                    package.service(svc)
+                    package.idl_files[canonical_name(svc.namespaced_type)] = path
+                    for sub in (svc.request_message, svc.response_message):
+                        package.idl_files[canonical_name(sub.structure.namespaced_type)] = path
                 # Standard Cancel/Status are owned by action_msgs, never bound
                 # a second time inside an action provider.
                 package.dependencies.add("action_msgs")
             elif not isinstance(element, Include):
                 raise ValueError(f"Unsupported top-level ROSIDL element {type(element).__name__} in {path}")
     return package
+
+
+def collect_closure_for_message(
+    msg: Message, loaded: dict[str, Package], sources: dict[str, bytes], visited: set[str]
+) -> None:
+    nt = msg.structure.namespaced_type
+    cname = canonical_name(nt)
+    if cname in visited:
+        return
+    visited.add(cname)
+    pkg_name = nt.namespaces[0]
+    pkg = loaded.get(pkg_name)
+    if pkg and cname in pkg.idl_files:
+        idl_path = pkg.idl_files[cname]
+        rel = f"{pkg.name}/{idl_path.relative_to(pkg.directory).as_posix()}"
+        if rel not in sources:
+            sources[rel] = idl_path.read_bytes()
+    for member in msg.structure.members:
+        element = member.type
+        while isinstance(element, AbstractNestedType):
+            element = element.value_type
+        if isinstance(element, NamespacedType):
+            dep_pkg = loaded.get(element.namespaces[0])
+            if dep_pkg:
+                dep_msg = dep_pkg.messages.get(key(element))
+                if dep_msg is not None:
+                    collect_closure_for_message(dep_msg, loaded, sources, visited)
+
+
+def digest_for_message(msg: Message, loaded: dict[str, Package]) -> tuple[str, list[str]]:
+    sources: dict[str, bytes] = {}
+    collect_closure_for_message(msg, loaded, sources, set())
+    return compute_dclschema1_digest(sources), sorted(sources.keys())
+
+
+def digest_for_service(svc: Service, loaded: dict[str, Package]) -> tuple[str, list[str]]:
+    sources: dict[str, bytes] = {}
+    visited: set[str] = set()
+    collect_closure_for_message(svc.request_message, loaded, sources, visited)
+    collect_closure_for_message(svc.response_message, loaded, sources, visited)
+    return compute_dclschema1_digest(sources), sorted(sources.keys())
+
+
+def digest_for_action(act: Action, loaded: dict[str, Package]) -> tuple[str, list[str]]:
+    sources: dict[str, bytes] = {}
+    visited: set[str] = set()
+    for m in (act.goal, act.result, act.feedback, act.feedback_message,
+              act.send_goal_service.request_message, act.send_goal_service.response_message,
+              act.get_result_service.request_message, act.get_result_service.response_message):
+        collect_closure_for_message(m, loaded, sources, visited)
+    return compute_dclschema1_digest(sources), sorted(sources.keys())
 
 
 def field_rules(kind: Any) -> str:
@@ -110,13 +202,13 @@ def foreign_binding(namespaced: NamespacedType, capsule_kind: str) -> str:
     package, group = namespaced.namespaces
     capsule_name = f"dclpy.{capsule_kind}BindingV1"
     attribute = f"__dclpy_{capsule_kind.lower()}_binding__"
-    cpp_type = f"Dclpy{capsule_kind}BindingV1"
-    return (f'dependency_binding<{cpp_type}>('
+    cpp_type = f"dclpy::Dclpy{capsule_kind}BindingV1"
+    return (f'dclpy::dependency_binding<{cpp_type}>('
             f'dep_{package}.attr("{group}").attr("{namespaced.name}").attr("{attribute}"), '
             f'"{capsule_name}")')
 
 
-def emit_package(package: Package, destination: Path) -> None:
+def emit_package(package: Package, loaded: dict[str, Package], destination: Path) -> None:
     output = destination / f"{package.name}_dclpy"
     output.mkdir(parents=True, exist_ok=True)
     cpp = ["// Generated from installed ROSIDL. Do not hand edit.",
@@ -143,12 +235,16 @@ def emit_package(package: Package, destination: Path) -> None:
                 f"dependencies.append(dep_{dependency});"]
     cpp += ['module.attr("__dclpy_dependencies__") = dependencies;']
     groups: dict[str, list[str]] = {"msg": [], "srv": [], "action": []}
-    for message in package.messages.values():
+    manifest_interfaces: list[dict[str, Any]] = []
+
+    for msg_key, message in package.messages.items():
         typename = message.structure.namespaced_type
         typ = key(typename)
         var = variable(typename)
         cls = var + "_class"
-        groups[typename.namespaces[1]].append(typename.name)
+        group = typename.namespaces[1]
+        groups[group].append(typename.name)
+        digest, closure = digest_for_message(message, loaded)
         cpp += [f'auto {cls} = py::class_<{typ}>(module, "{typename.name}");',
                 f"{cls}.def(py::init([](py::kwargs kwargs) {{",
                 f"auto sample = std::make_unique<{typ}>();"]
@@ -163,20 +259,43 @@ def emit_package(package: Package, destination: Path) -> None:
             cpp += [f'dclpy::field({cls}, "{member.name}", &{typ}::{member.name}, {field_rules(member.type)});']
         for constant in message.constants:
             cpp += [f'{cls}.attr("{constant.name}") = py::cast({typ}::{constant.name});']
-        cpp += [f'auto* {var}_binding = dclpy::MessageAdapter<{typ}, {var}_tag>::initialize("{qualified(typename)}");',
+        cpp += [f'auto* {var}_binding = dclpy::MessageAdapter<{typ}, {var}_tag>::initialize("{qualified(typename)}", "{digest}");',
                 f'{cls}.attr("__dclpy_message_binding__") = py::capsule({var}_binding, "dclpy.MessageBindingV1");']
-    for service in package.services.values():
+        if msg_key in package.top_level_messages and group == "msg":
+            manifest_interfaces.append({
+                "canonical_name": canonical_name(typename),
+                "kind": "message",
+                "module": f"{package.name}_dclpy.{group}",
+                "class_name": typename.name,
+                "wire_type_name": f"{package.name}::{group}::dds_::{typename.name}_",
+                "schema_digest": digest,
+                "source_closure": closure,
+            })
+
+    for svc_key, service in package.services.items():
         typename = service.namespaced_type
         typ, var = key(typename), variable(typename)
         request = variable(service.request_message.structure.namespaced_type)
         response = variable(service.response_message.structure.namespaced_type)
-        groups[typename.namespaces[1]].append(typename.name)
+        group = typename.namespaces[1]
+        groups[group].append(typename.name)
+        digest, closure = digest_for_service(service, loaded)
         cpp += [f'auto {var}_class = py::class_<{typ}>(module, "{typename.name}");',
                 f'{var}_class.attr("Request") = {request}_class;',
                 f'{var}_class.attr("Response") = {response}_class;',
                 f'auto* {var}_binding = dclpy::ServiceAdapter<{typ}>::initialize("{qualified(typename)}", '
-                f'{request}_binding, {response}_binding);',
+                f'{request}_binding, {response}_binding, "{digest}");',
                 f'{var}_class.attr("__dclpy_service_binding__") = py::capsule({var}_binding, "dclpy.ServiceBindingV1");']
+        if svc_key in package.top_level_services and group == "srv":
+            manifest_interfaces.append({
+                "canonical_name": canonical_name(typename),
+                "kind": "service",
+                "module": f"{package.name}_dclpy.{group}",
+                "class_name": typename.name,
+                "schema_digest": digest,
+                "source_closure": closure,
+            })
+
     for action in package.actions:
         typename = action.namespaced_type
         typ, var = key(typename), variable(typename)
@@ -184,6 +303,7 @@ def emit_package(package: Package, destination: Path) -> None:
             for m in (action.goal, action.result, action.feedback, action.feedback_message)]
         send, get = [variable(s.namespaced_type) for s in (action.send_goal_service, action.get_result_service)]
         groups["action"].append(typename.name)
+        digest, closure = digest_for_action(action, loaded)
         cancel_type = NamespacedType(["action_msgs", "srv"], "CancelGoal")
         status_type = NamespacedType(["action_msgs", "msg"], "GoalStatusArray")
         cpp += [f'auto {var}_class = py::class_<{typ}>(module, "{typename.name}");',
@@ -199,8 +319,17 @@ def emit_package(package: Package, destination: Path) -> None:
                 f'auto* {var}_binding = dclpy::ActionAdapter<{typ}>::initialize("{qualified(typename)}", '
                 f'{goal}_binding, {result}_binding, {feedback}_binding, {send}_binding, '
                 f'{foreign_binding(cancel_type, "Service")}, {get}_binding, {feedback_message}_binding, '
-                f'{foreign_binding(status_type, "Message")});',
+                f'{foreign_binding(status_type, "Message")}, "{digest}");',
                 f'{var}_class.attr("__dclpy_action_binding__") = py::capsule({var}_binding, "dclpy.ActionBindingV1");']
+        manifest_interfaces.append({
+            "canonical_name": canonical_name(typename),
+            "kind": "action",
+            "module": f"{package.name}_dclpy.action",
+            "class_name": typename.name,
+            "schema_digest": digest,
+            "source_closure": closure,
+        })
+
     cpp += ["}"]
     (output / "binding.cpp").write_text("\n".join(cpp) + "\n")
     for group, names in groups.items():
@@ -208,7 +337,16 @@ def emit_package(package: Package, destination: Path) -> None:
         path.mkdir(exist_ok=True)
         source = f"from .._{package.name} import " + ", ".join(names) + "\n" if names else ""
         (path / "__init__.py").write_text(source)
-    (output / "__init__.py").write_text(f"from ._{package.name} import __dclpy_compatibility_id__\nfrom . import msg, srv, action\n")
+    (output / "__init__.py").write_text(
+        f"from ._{package.name} import __dclpy_compatibility_id__\nfrom . import msg, srv, action\n"
+    )
+    (output / "manifest.json").write_text(json.dumps({
+        "format_major": 1,
+        "canonical_package": package.name,
+        "provider_id": f"{package.name}_dclpy",
+        "interface_abi": 1,
+        "interfaces": sorted(manifest_interfaces, key=lambda x: x["canonical_name"]),
+    }, indent=2) + "\n")
 
 
 def generate(packages: list[str], prefixes: list[Path], destination: Path) -> None:
@@ -238,14 +376,14 @@ def generate(packages: list[str], prefixes: list[Path], destination: Path) -> No
     destination.mkdir(parents=True, exist_ok=True)
     cmake = ["cmake_minimum_required(VERSION 3.20)", "project(dclpy_interfaces LANGUAGES CXX)",
              "find_package(Python 3.10 COMPONENTS Interpreter Development.Module REQUIRED)",
-             "find_package(pybind11 3.0 CONFIG REQUIRED)", "find_package(dmw 0.1 CONFIG REQUIRED)",
+             "find_package(pybind11 2.9 CONFIG REQUIRED)", "find_package(dmw 1.0 CONFIG REQUIRED)",
              "find_package(fastcdr CONFIG REQUIRED)",
              'set(DCLPY_INCLUDE_DIR "" CACHE PATH "DCLPY public binding headers")',
              'if(NOT EXISTS "${DCLPY_INCLUDE_DIR}/dclpy/interface_binding.h")',
              'message(FATAL_ERROR "DCLPY_INCLUDE_DIR must point to the shared binding headers")', "endif()",
              'set(DCLPY_ROS_PROFILE "humble" CACHE STRING "Frozen ROS interface profile")']
     for package in order:
-        emit_package(package, destination)
+        emit_package(package, loaded, destination)
         name = package.name
         target = name + "_dclpy"
         cmake += [f"find_package({name} CONFIG REQUIRED)",
@@ -259,9 +397,10 @@ def generate(packages: list[str], prefixes: list[Path], destination: Path) -> No
                   f'set_target_properties({target} PROPERTIES OUTPUT_NAME _{name} '
                   'INSTALL_RPATH "$<TARGET_FILE_DIR:dmw::dmw>" INSTALL_RPATH_USE_LINK_PATH TRUE)',
                   f"install(TARGETS {target} LIBRARY DESTINATION {target})",
-                  f'install(DIRECTORY {target}/ DESTINATION {target} FILES_MATCHING PATTERN "*.py")']
+                  f'install(DIRECTORY {target}/ DESTINATION {target} FILES_MATCHING PATTERN "*.py" PATTERN "manifest.json")']
     (destination / "CMakeLists.txt").write_text("\n".join(cmake) + "\n")
     (destination / "manifest.json").write_text(json.dumps({
+        "format_major": 1,
         "packages": [package.name for package in order],
         "interface_abi": 1,
         "sources": {package.name: str(package.directory) for package in order},

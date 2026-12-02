@@ -1,11 +1,11 @@
 cmake_minimum_required(VERSION 3.20)
-project(dclpy VERSION 0.1.0 LANGUAGES CXX)
+project(dclpy VERSION 1.0.0 LANGUAGES CXX)
 
 find_package(Python 3.10 COMPONENTS Interpreter Development.Module REQUIRED)
 if(Python_VERSION VERSION_GREATER_EQUAL 3.14)
     message(FATAL_ERROR "DCLPY V1 supports CPython 3.10 through 3.13")
 endif()
-find_package(pybind11 3.0 CONFIG REQUIRED)
+find_package(pybind11 2.9 CONFIG REQUIRED)
 find_package(dmw 1.0 CONFIG REQUIRED)
 find_package(fastrtps CONFIG REQUIRED)
 find_package(fastcdr CONFIG REQUIRED)
@@ -14,12 +14,14 @@ option(DCLPY_ENABLE_DDS_TESTS "Run DCLPY native tests requiring local DDS networ
 option(DCLPY_BUILD_TESTS "Build DCLPY native contract tests" OFF)
 option(DCLPY_BUILD_MFR3DUO_INTERFACES
        "Generate and install mfr3duo_msgs_dclpy and its ROSIDL provider dependencies" OFF)
-set(DCLPY_INTERFACE_GENERATOR_PYTHON "/usr/bin/python3.10" CACHE FILEPATH
+option(DCLPY_BUILD_STANDARD_INTERFACES
+       "Generate and install standard ROSIDL interface providers (std_msgs, std_srvs, example_interfaces, rcl_interfaces)" OFF)
+set(DCLPY_INTERFACE_GENERATOR_PYTHON "${Python_EXECUTABLE}" CACHE FILEPATH
     "Python interpreter with rosidl_parser for interface provider generation")
 set(DCLPY_MFR3DUO_INTERFACE_PREFIX "" CACHE PATH
     "Install prefix containing share/mfr3duo_msgs; required for DCLPY_BUILD_MFR3DUO_INTERFACES")
-set(DCLPY_ROS_INTERFACE_PREFIX "/opt/ros/humble" CACHE PATH
-    "ROS 2 Humble prefix containing standard ROSIDL packages for provider generation")
+set(DCLPY_ROS_INTERFACE_PREFIX "/opt/ros/${DCLPY_ROS_PROFILE}" CACHE PATH
+    "ROS 2 prefix containing standard ROSIDL packages for provider generation")
 
 pybind11_add_module(_dclpy NO_EXTRAS src/module.cpp src/error.cpp src/parameter.cpp src/type_support.cpp
     src/context.cpp src/qos.cpp src/entity.cpp src/build_info.cpp
@@ -92,6 +94,32 @@ if(DCLPY_BUILD_MFR3DUO_INTERFACES)
     endif()
     add_subdirectory("${DCLPY_GENERATED_INTERFACES_DIR}"
                      "${CMAKE_CURRENT_BINARY_DIR}/generated_interfaces")
+endif()
+
+if(DCLPY_BUILD_STANDARD_INTERFACES)
+    if(NOT EXISTS "${DCLPY_ROS_INTERFACE_PREFIX}/share/std_msgs")
+        message(FATAL_ERROR
+            "DCLPY_ROS_INTERFACE_PREFIX must contain standard ROSIDL packages (std_msgs, example_interfaces)")
+    endif()
+    set(DCLPY_STD_INTERFACES_DIR "${CMAKE_CURRENT_BINARY_DIR}/std_interfaces")
+    set(DCLPY_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include" CACHE PATH "DCLPY public binding headers")
+    execute_process(
+        COMMAND "${DCLPY_INTERFACE_GENERATOR_PYTHON}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tools/interface_generator/generate.py"
+                --package std_msgs
+                --package std_srvs
+                --package example_interfaces
+                --package rcl_interfaces
+                --prefix "${DCLPY_ROS_INTERFACE_PREFIX}"
+                --output "${DCLPY_STD_INTERFACES_DIR}"
+        RESULT_VARIABLE DCLPY_STD_GEN_RESULT
+        OUTPUT_VARIABLE DCLPY_STD_GEN_OUTPUT
+        ERROR_VARIABLE DCLPY_STD_GEN_ERROR)
+    if(NOT DCLPY_STD_GEN_RESULT EQUAL 0)
+        message(FATAL_ERROR "DCLPY standard interface generation failed:\n${DCLPY_STD_GEN_OUTPUT}${DCLPY_STD_GEN_ERROR}")
+    endif()
+    add_subdirectory("${DCLPY_STD_INTERFACES_DIR}"
+                     "${CMAKE_CURRENT_BINARY_DIR}/generated_std_interfaces")
 endif()
 
 if(DCLPY_BUILD_TESTS)

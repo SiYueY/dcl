@@ -161,17 +161,44 @@ struct MessageAdapter {
         return nullptr;
     }
     static void destroy_sample(void* sample) noexcept { delete static_cast<Sample*>(sample); }
+    static bool measure_sample(
+        const void* source, std::size_t* bytes, DclpyBindingErrorV1* error) noexcept {
+        if (!source || !bytes) {
+            diagnostic(error, DclpyBindingErrorCodeV1::InvalidArgument, "Null sample or output");
+            return false;
+        }
+        try {
+            const auto* handle = Tag::support();
+            if (handle && handle->data) {
+                const auto* cbs = static_cast<const message_type_support_callbacks_t*>(handle->data);
+                if (cbs->get_serialized_size) {
+                    *bytes = static_cast<std::size_t>(
+                        cbs->get_serialized_size(const_cast<void*>(source))) + 4U;
+                    return true;
+                }
+            }
+            *bytes = sizeof(Sample);
+            return true;
+        } catch (const std::exception& ex) {
+            diagnostic(error, DclpyBindingErrorCodeV1::Internal, ex.what());
+        } catch (...) {
+            diagnostic(error, DclpyBindingErrorCodeV1::Internal, "measure_sample failed");
+        }
+        return false;
+    }
     static const dmw::MessageType* message_type() noexcept { return descriptor ? &*descriptor : nullptr; }
 
-    static const DclpyMessageBindingV1* initialize(const char* qualified_name) {
+    static const DclpyMessageBindingV1* initialize(
+        const char* qualified_name, const char* digest = nullptr) {
         if (!descriptor) {
-            auto type = dmw::fastdds::create_message_type<RosTopicDataType<Sample, Tag>, Sample>();
+            std::string_view sv = digest ? std::string_view(digest) : std::string_view{};
+            auto type = dmw::fastdds::create_message_type<RosTopicDataType<Sample, Tag>, Sample>(sv);
             if (!type) throw py::import_error(std::string(type.error().message()));
             descriptor.emplace(std::move(type).value());
             binding.emplace(DclpyMessageBindingV1{
                 {DCLPY_INTERFACE_BINDING_ABI, sizeof(DclpyMessageBindingV1), interface_compatibility_id()},
                 qualified_name, &message_type, &is_instance, &sample_ptr, &create_instance,
-                &clone_sample, &destroy_sample});
+                &clone_sample, &destroy_sample, &measure_sample, digest});
         }
         return &*binding;
     }
@@ -183,7 +210,8 @@ struct ServiceAdapter {
     inline static std::optional<DclpyServiceBindingV1> binding;
     static const dmw::ServiceType* service_type() noexcept { return descriptor ? &*descriptor : nullptr; }
     static const DclpyServiceBindingV1* initialize(const char* name,
-        const DclpyMessageBindingV1* request, const DclpyMessageBindingV1* response) {
+        const DclpyMessageBindingV1* request, const DclpyMessageBindingV1* response,
+        const char* digest = nullptr) {
         if (binding) {
             if (binding->request != request || binding->response != response ||
                 std::strcmp(binding->python_qualified_name, name) != 0)
@@ -193,7 +221,7 @@ struct ServiceAdapter {
         descriptor.emplace(*request->message_type(), *response->message_type());
         binding.emplace(DclpyServiceBindingV1{
             {DCLPY_INTERFACE_BINDING_ABI, sizeof(DclpyServiceBindingV1), interface_compatibility_id()},
-            name, &service_type, request, response});
+            name, &service_type, request, response, digest});
         return &*binding;
     }
 };
@@ -207,7 +235,8 @@ struct ActionAdapter {
         const DclpyMessageBindingV1* goal, const DclpyMessageBindingV1* result,
         const DclpyMessageBindingV1* feedback, const DclpyServiceBindingV1* send_goal,
         const DclpyServiceBindingV1* cancel_goal, const DclpyServiceBindingV1* get_result,
-        const DclpyMessageBindingV1* feedback_message, const DclpyMessageBindingV1* status_message) {
+        const DclpyMessageBindingV1* feedback_message, const DclpyMessageBindingV1* status_message,
+        const char* digest = nullptr) {
         if (binding) {
             if (binding->goal != goal || binding->result != result || binding->feedback != feedback ||
                 binding->send_goal != send_goal || binding->cancel_goal != cancel_goal ||
@@ -222,7 +251,7 @@ struct ActionAdapter {
         binding.emplace(DclpyActionBindingV1{
             {DCLPY_INTERFACE_BINDING_ABI, sizeof(DclpyActionBindingV1), interface_compatibility_id()},
             name, &action_type, goal, result, feedback, send_goal, cancel_goal, get_result,
-            feedback_message, status_message});
+            feedback_message, status_message, digest});
         return &*binding;
     }
 };
