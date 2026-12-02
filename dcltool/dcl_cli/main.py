@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 import dclpy
 
-from . import commands_core
+from . import commands_core, commands_ext
 from .exit_codes import EXIT_OK, EXIT_USAGE, ToolFailure, classify_exception, emit_error
 from .runtime import SessionConfig
 
@@ -96,6 +96,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = s_node.add_parser("info", help="Show endpoints of a logical node")
     p.add_argument("node", help="Logical node FQN")
     p.set_defaults(handler=commands_core.cmd_node_info, op="node info", target_attr="node")
+    p = s_node.add_parser("stats", help="Query observability statistics for a node")
+    p.add_argument("node", help="Logical node FQN")
+    p.set_defaults(handler=commands_ext.cmd_node_stats, op="node stats", target_attr="node")
 
     # --- topic ---
     p_topic = sub.add_parser("topic", help="Inspect and interact with topics")
@@ -106,6 +109,53 @@ def build_parser() -> argparse.ArgumentParser:
     p = s_topic.add_parser("info", help="Show publishers and subscribers for a topic")
     p.add_argument("topic", help="Logical topic name")
     p.set_defaults(handler=commands_core.cmd_topic_info, op="topic info", target_attr="topic")
+    p = s_topic.add_parser("idl", help="Show verified OMG IDL schema for a topic")
+    p.add_argument("topic", help="Logical topic name")
+    p.add_argument("--archive", default=None, help="Optional TypeArchive file for cold inspection")
+    p.set_defaults(handler=commands_ext.cmd_topic_idl, op="topic idl", target_attr="topic")
+    p = s_topic.add_parser("keys", help="Show verified key members for a topic")
+    p.add_argument("topic", help="Logical topic name")
+    p.add_argument("--archive", default=None, help="Optional TypeArchive file for cold inspection")
+    p.set_defaults(handler=commands_ext.cmd_topic_keys, op="topic keys", target_attr="topic")
+    p = s_topic.add_parser("echo", help="Subscribe and print topic samples (typed or generic fallback)")
+    p.add_argument("topic", help="Logical topic name")
+    p.add_argument("--type", default=None, help="Optional explicit interface type")
+    p.add_argument("--archive", default=None, help="Optional TypeArchive file for generic decode")
+    p.add_argument("--count", type=int, default=None, help="Stop after N samples")
+    p.add_argument("--duration", type=float, default=None, help="Stop after duration in seconds")
+    p.add_argument("--raw", action="store_true", help="Output raw CDR bytes without decoding")
+    p.add_argument("--transient-local", action="store_true", help="Use TRANSIENT_LOCAL durability")
+    p.set_defaults(handler=commands_ext.cmd_topic_echo, op="topic echo", target_attr="topic")
+    p = s_topic.add_parser("pub", help="Publish samples to a topic (typed or generic fallback)")
+    p.add_argument("topic", help="Logical topic name")
+    p.add_argument("type", help="Interface or wire type name")
+    p.add_argument("value", nargs="?", default="{}", help="YAML/JSON payload")
+    p.add_argument("--once", action="store_true", help="Publish once and exit")
+    p.add_argument("--times", type=int, default=1, help="Number of samples to publish (default: 1)")
+    p.add_argument("--rate", type=float, default=1.0, help="Publish rate in Hz (default: 1.0)")
+    p.add_argument("--archive", default=None, help="Optional TypeArchive file for generic publish")
+    p.add_argument("--transient-local", action="store_true", help="Use TRANSIENT_LOCAL durability")
+    p.set_defaults(handler=commands_ext.cmd_topic_pub, op="topic pub", target_attr="topic")
+    p = s_topic.add_parser("hz", help="Measure topic arrival rate locally")
+    p.add_argument("topic", help="Logical topic name")
+    p.add_argument("--type", default=None, help="Optional explicit interface type")
+    p.add_argument("--archive", default=None, help="Optional TypeArchive file")
+    p.add_argument("--count", type=int, default=None, help="Sample count limit")
+    p.add_argument("--duration", type=float, default=None, help="Measurement duration in seconds")
+    p.set_defaults(handler=commands_ext.cmd_topic_hz, op="topic hz", target_attr="topic")
+    p = s_topic.add_parser("bw", help="Measure topic bandwidth locally")
+    p.add_argument("topic", help="Logical topic name")
+    p.add_argument("--type", default=None, help="Optional explicit interface type")
+    p.add_argument("--archive", default=None, help="Optional TypeArchive file")
+    p.add_argument("--count", type=int, default=None, help="Sample count limit")
+    p.add_argument("--duration", type=float, default=None, help="Measurement duration in seconds")
+    p.set_defaults(handler=commands_ext.cmd_topic_bw, op="topic bw", target_attr="topic")
+    p = s_topic.add_parser("latency", help="Query topic latency statistics")
+    p.add_argument("topic", help="Logical topic name")
+    p.set_defaults(handler=commands_ext.cmd_topic_latency, op="topic latency", target_attr="topic")
+    p = s_topic.add_parser("loss", help="Query topic packet/byte loss statistics")
+    p.add_argument("topic", help="Logical topic name")
+    p.set_defaults(handler=commands_ext.cmd_topic_loss, op="topic loss", target_attr="topic")
 
     # --- service ---
     p_srv = sub.add_parser("service", help="Inspect and call services")

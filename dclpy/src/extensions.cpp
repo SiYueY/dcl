@@ -661,6 +661,8 @@ void bind_extensions(py::module_& module) {
         .def("actual_qos", &NativeGenericPublisher::actual_qos, py::call_guard<py::gil_scoped_release>())
         .def("matched_subscriber_count", &NativeGenericPublisher::matched_subscriber_count,
              py::call_guard<py::gil_scoped_release>())
+        .def("quiescent", [](const NativeGenericPublisher& self) { return self.backing()->quiescent(); })
+        .def("retire_binding", [](const NativeGenericPublisher&) {})
         .def_property_readonly("topic_name", &NativeGenericPublisher::topic_name);
     bind_lifecycle(gpub);
 

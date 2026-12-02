@@ -120,8 +120,9 @@ class ToolSession:
         obs = None
         if config.enable_statistics:
             obs = dclpy.ObservabilityOptions()
-            obs.enable_statistics = True
-            obs.enabled_metrics = dclpy.MetricKindMask.all()
+            obs.collect_native_statistics = True
+            obs.publish_local_statistics = True
+            obs.metrics = dclpy.MetricKindMask.all()
 
         self.context = dclpy.Context(
             domain_id=config.domain_id,
