@@ -20,18 +20,22 @@
 #include <fastdds/dds/subscriber/Subscriber.hpp>
 #include <fastdds/dds/subscriber/qos/DataReaderQos.hpp>
 
+#include "dmw/extension_resource_policy.hpp"
 #include "dmw/runtime_mode.hpp"
 #include "dmw/message_type.hpp"
 #include "dmw/qos.hpp"
 #include "dmw/result.hpp"
+#include "dmw/runtime_type.hpp"
 #include "impl/lock_rank.hpp"
 #include "impl/discovery_graph.hpp"
 #include "impl/entity_reservation.hpp"
+#include "impl/extension_runtime.hpp"
 #include "impl/graph_metadata.hpp"
 #include "impl/topic.hpp"
 #include "impl/process_lifetime.hpp"
 #include "impl/native_sample.hpp"
 #include "impl/bounded_payload_pool.hpp"
+#include "impl/type_registry.hpp"
 
 namespace dmw {
 
@@ -83,7 +87,10 @@ public:
         RuntimeMode runtime_mode, eprosima::fastdds::dds::DataWriterQos writer_qos_baseline,
         eprosima::fastdds::dds::DataReaderQos reader_qos_baseline,
         std::shared_ptr<DiscoveryGraph> discovery_graph,
-        std::shared_ptr<ContextOutcome> outcome = {}, EffectiveDeployment deployment = {});
+        std::shared_ptr<ContextOutcome> outcome = {}, EffectiveDeployment deployment = {},
+        std::shared_ptr<ExtensionRuntime> extension_runtime = {},
+        std::shared_ptr<TypeRegistry> type_registry = {},
+        std::shared_ptr<TypeIdentityRelations> identity_relations = {});
     ~Context() noexcept;
     Result<std::shared_ptr<RealtimeMonitor>> realtime_monitor();
     /// Shared-root deleter: native teardown precedes C++ backing destruction.
@@ -109,6 +116,18 @@ public:
         const MessageType& type, const Qos& requested) const;
     Result<eprosima::fastdds::dds::DataReaderQos> reader_qos(
         const MessageType& type, const Qos& requested) const;
+    Result<eprosima::fastdds::dds::DataWriterQos> generic_writer_qos(
+        const RuntimeType& type, const Qos& requested) const;
+    Result<eprosima::fastdds::dds::DataReaderQos> generic_reader_qos(
+        const RuntimeType& type, const Qos& requested) const;
+
+    const std::shared_ptr<ExtensionRuntime>& extension_runtime() const noexcept {
+        return extension_runtime_;
+    }
+    const std::shared_ptr<TypeRegistry>& type_registry() const noexcept { return type_registry_; }
+    const std::shared_ptr<TypeIdentityRelations>& identity_relations() const noexcept {
+        return identity_relations_;
+    }
     /// Internal admission/interrupt state, including the draining interval.
     bool is_shutdown() const noexcept;
     /// Logical terminal is published only after admitted work has drained.
@@ -168,6 +187,8 @@ public:
 
     Result<Topic> acquire_topic(
         const MessageType& type, const std::string& dds_topic_name, const Qos& qos);
+    Result<Topic> acquire_generic_topic(
+        const RuntimeType& type, const std::string& dds_topic_name, const Qos& qos);
 
 private:
     friend class Topic;
@@ -194,13 +215,25 @@ private:
             const std::shared_ptr<TypeIdentityRelations>& relations)
         : type(std::move(descriptor)),
           pubsub_type(identity),
-          identity_facts(relations->retain(type.identity())),
-          native_support(make_native_type_support(type, max_payload, relations, identity_facts)) {}
+          identity_facts(relations->retain(type->identity())),
+          native_support(make_native_type_support(*type, max_payload, relations, identity_facts)),
+          is_generic(false) {}
 
-        MessageType type;
-        std::type_index pubsub_type;
+        RegisteredType(
+            const RuntimeType& runtime_type, std::size_t max_payload,
+            const std::shared_ptr<TypeIdentityRelations>& relations)
+        : type(std::nullopt),
+          pubsub_type(std::nullopt),
+          identity_facts(relations->retain(runtime_type.identity())),
+          native_support(
+              make_generic_type_support(runtime_type, max_payload, relations, identity_facts)),
+          is_generic(true) {}
+
+        std::optional<MessageType> type;
+        std::optional<std::type_index> pubsub_type;
         std::shared_ptr<TypeIdentityRelations::Facts> identity_facts;
         eprosima::fastdds::dds::TypeSupport native_support;
+        bool is_generic{false};
         RegistryEntryPhase phase{RegistryEntryPhase::Creating};
         std::size_t endpoint_reference_count{0};
     };
@@ -214,8 +247,12 @@ private:
         std::size_t endpoint_reference_count{0};
     };
 
+    Result<Topic> acquire_topic_with_registration(
+        TypeRegistration type_registration, const std::string& type_name,
+        const std::string& dds_topic_name);
     bool release_topic(std::string topic_name) noexcept;
     Result<TypeRegistration> acquire_type(const MessageType& type);
+    Result<TypeRegistration> acquire_generic_type(const RuntimeType& type);
     void release_type(std::string type_name) noexcept;
 
     eprosima::fastdds::dds::DomainParticipantFactory* factory_;
@@ -251,8 +288,10 @@ private:
     std::condition_variable_any topic_registry_cv_;
     bool topic_registry_degraded_{false};
     std::unordered_map<std::string, RegisteredType> registered_types_;
-    const std::shared_ptr<TypeIdentityRelations> identity_relations_{
+    std::shared_ptr<TypeIdentityRelations> identity_relations_{
         std::make_shared<TypeIdentityRelations>()};
+    std::shared_ptr<ExtensionRuntime> extension_runtime_;
+    std::shared_ptr<TypeRegistry> type_registry_;
     std::unordered_map<std::string, RegisteredTopic> topics_;
     std::shared_ptr<DiscoveryGraph> discovery_graph_{std::make_shared<DiscoveryGraph>()};
     std::mutex realtime_monitor_mutex_;

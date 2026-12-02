@@ -43,6 +43,10 @@ public:
         const MessageType&, std::string_view, const Qos&);
     Result<std::unique_ptr<Subscriber>> create_subscriber(
         const MessageType&, std::string_view, const Qos&);
+    Result<std::unique_ptr<GenericPublisher>> create_generic_publisher(
+        const RuntimeType&, std::string_view, const Qos&);
+    Result<std::unique_ptr<GenericSubscriber>> create_generic_subscriber(
+        const RuntimeType&, std::string_view, const Qos&);
     Result<std::unique_ptr<Client>> create_client(
         const ServiceType&, std::string_view, const Qos&);
     Result<std::unique_ptr<Server>> create_server(

@@ -7,11 +7,26 @@
 
 #include "dmw/type_identity.hpp"
 
+namespace dmw::detail {
+
+class TypeIdentityAccess {
+public:
+    static TypeIdentifierValue create_identifier(std::vector<std::uint8_t> bytes);
+    static TypeIdentity create(
+        std::string wire_name, std::vector<std::uint8_t> minimal,
+        std::vector<std::uint8_t> complete);
+};
+
+}  // namespace dmw::detail
+
 namespace dmw::impl {
 
 class TypeIdentityAccess {
 public:
     // Only validated provider/discovery/archive adapters may supply canonical bytes.
+    static TypeIdentifierValue create_identifier(std::vector<std::uint8_t> bytes) {
+        return dmw::detail::TypeIdentityAccess::create_identifier(std::move(bytes));
+    }
     static TypeIdentity create(
         std::string wire_name, std::vector<std::uint8_t> minimal,
         std::vector<std::uint8_t> complete);

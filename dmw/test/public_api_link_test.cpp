@@ -1,11 +1,24 @@
 #include "dmw/client.hpp"
 #include "dmw/context.hpp"
+#include "dmw/dynamic_value.hpp"
 #include "dmw/event.hpp"
+#include "dmw/extension_diagnostics.hpp"
+#include "dmw/extension_resource_policy.hpp"
+#include "dmw/generic_conversion.hpp"
+#include "dmw/generic_instance_key.hpp"
+#include "dmw/generic_publisher.hpp"
+#include "dmw/generic_subscriber.hpp"
 #include "dmw/guard_condition.hpp"
 #include "dmw/node.hpp"
+#include "dmw/owned_payload.hpp"
 #include "dmw/publisher.hpp"
+#include "dmw/runtime_type.hpp"
+#include "dmw/serialized_sample.hpp"
 #include "dmw/server.hpp"
 #include "dmw/subscriber.hpp"
+#include "dmw/topic_identity.hpp"
+#include "dmw/type_archive.hpp"
+#include "dmw/type_schema.hpp"
 #include "dmw/wait_set.hpp"
 
 int main() {
@@ -59,5 +72,53 @@ int main() {
             &dmw::WaitSet::add);
     [[maybe_unused]] auto wait_remove = &dmw::WaitSet::remove;
     [[maybe_unused]] auto wait = &dmw::WaitSet::wait;
+
+    // S2-11 generic runtime & introspection symbols
+    [[maybe_unused]] auto ctx_prepare_res = &dmw::Context::prepare_type_resolution;
+    [[maybe_unused]] auto ctx_resolve_rt_1 =
+        static_cast<dmw::Result<dmw::RuntimeType> (dmw::Context::*)(
+            const dmw::TypeIdentity&, dmw::WaitTimeout)>(&dmw::Context::resolve_runtime_type);
+    [[maybe_unused]] auto ctx_resolve_rt_2 =
+        static_cast<dmw::Result<dmw::RuntimeType> (dmw::Context::*)(
+            const dmw::TypeIdentity&, dmw::WaitTimeout, const dmw::TypeResolutionToken&)>(
+            &dmw::Context::resolve_runtime_type);
+    [[maybe_unused]] auto ctx_resolve_topic_1 =
+        static_cast<dmw::Result<dmw::RuntimeType> (dmw::Context::*)(
+            std::string_view, dmw::WaitTimeout)>(&dmw::Context::resolve_topic_type);
+    [[maybe_unused]] auto ctx_resolve_topic_2 =
+        static_cast<dmw::Result<dmw::RuntimeType> (dmw::Context::*)(
+            std::string_view, dmw::WaitTimeout, const dmw::TypeResolutionToken&)>(
+            &dmw::Context::resolve_topic_type);
+    [[maybe_unused]] auto ctx_int_one = &dmw::Context::interrupt_type_resolution;
+    [[maybe_unused]] auto ctx_int_all = &dmw::Context::interrupt_type_resolutions;
+    [[maybe_unused]] auto ctx_ser = &dmw::Context::serialize_message;
+    [[maybe_unused]] auto ctx_deser_1 =
+        static_cast<dmw::Result<void> (dmw::Context::*)(
+            const dmw::MessageType&, const dmw::SerializedSample&, void*)>(
+            &dmw::Context::deserialize_message);
+    [[maybe_unused]] auto ctx_deser_2 =
+        static_cast<dmw::Result<void> (dmw::Context::*)(
+            const dmw::MessageType&, const dmw::TopicIdentity&, dmw::ByteView, std::string_view,
+            void*)>(&dmw::Context::deserialize_message);
+    [[maybe_unused]] auto ctx_payload = &dmw::Context::make_owned_payload;
+    [[maybe_unused]] auto ctx_ext_diag = &dmw::Context::extension_diagnostics;
+
+    [[maybe_unused]] auto node_gpub = &dmw::Node::create_generic_publisher;
+    [[maybe_unused]] auto node_gsub = &dmw::Node::create_generic_subscriber;
+    [[maybe_unused]] auto wait_gsub =
+        static_cast<dmw::Result<dmw::WaitableRegistration> (dmw::WaitSet::*)(
+            dmw::GenericSubscriber&)>(&dmw::WaitSet::add);
+
+    [[maybe_unused]] auto gpub_write = &dmw::GenericPublisher::write;
+    [[maybe_unused]] auto gsub_read = &dmw::GenericSubscriber::read;
+    [[maybe_unused]] auto fn_decode = &dmw::decode;
+    [[maybe_unused]] auto fn_encode = &dmw::encode;
+    [[maybe_unused]] auto fn_make_data = &dmw::make_data_sample;
+    [[maybe_unused]] auto fn_key_1 =
+        static_cast<dmw::Result<dmw::GenericInstanceKey> (*)(
+            const dmw::RuntimeType&, const dmw::SerializedSample&)>(&dmw::extract_instance_key);
+    [[maybe_unused]] auto fn_key_2 =
+        static_cast<dmw::Result<dmw::GenericInstanceKey> (*)(
+            const dmw::RuntimeType&, const dmw::DynamicValue&)>(&dmw::extract_instance_key);
     return 0;
 }

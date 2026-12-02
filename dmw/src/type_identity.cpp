@@ -29,6 +29,14 @@ ByteView TypeIdentifierValue::bytes() const noexcept {
     return impl_ ? ByteView(impl_->bytes.data(), impl_->bytes.size()) : ByteView{};
 }
 
+bool operator==(const TypeIdentifierValue& lhs, const TypeIdentifierValue& rhs) noexcept {
+    if (!lhs.valid() && !rhs.valid()) return true;
+    if (!lhs.valid() || !rhs.valid()) return false;
+    const auto a = lhs.bytes();
+    const auto b = rhs.bytes();
+    return a.size() == b.size() && std::equal(a.data(), a.data() + a.size(), b.data());
+}
+
 bool TypeIdentity::valid() const noexcept { return impl_ && !impl_->name.empty(); }
 
 std::string_view TypeIdentity::wire_type_name() const noexcept {
@@ -52,19 +60,28 @@ const TypeIdentifierValue& TypeIdentity::complete_identifier() const noexcept {
     return impl_ ? impl_->complete : missing;
 }
 
+namespace detail {
+
+TypeIdentifierValue TypeIdentityAccess::create_identifier(std::vector<std::uint8_t> bytes) {
+    if (bytes.empty()) return TypeIdentifierValue{};
+    return TypeIdentifierValue(std::make_shared<const TypeIdentifierValue::Impl>(std::move(bytes)));
+}
+
+TypeIdentity TypeIdentityAccess::create(
+    std::string name, std::vector<std::uint8_t> minimal, std::vector<std::uint8_t> complete) {
+    return TypeIdentity(std::make_shared<const TypeIdentity::Impl>(
+        std::move(name), create_identifier(std::move(minimal)),
+        create_identifier(std::move(complete))));
+}
+
+}  // namespace detail
+
 namespace impl {
 
 TypeIdentity TypeIdentityAccess::create(
     std::string name, std::vector<std::uint8_t> minimal, std::vector<std::uint8_t> complete) {
-    TypeIdentifierValue minimal_value, complete_value;
-    if (!minimal.empty())
-        minimal_value = TypeIdentifierValue(
-            std::make_shared<const TypeIdentifierValue::Impl>(std::move(minimal)));
-    if (!complete.empty())
-        complete_value = TypeIdentifierValue(
-            std::make_shared<const TypeIdentifierValue::Impl>(std::move(complete)));
-    return TypeIdentity(std::make_shared<const TypeIdentity::Impl>(
-        std::move(name), std::move(minimal_value), std::move(complete_value)));
+    return dmw::detail::TypeIdentityAccess::create(
+        std::move(name), std::move(minimal), std::move(complete));
 }
 
 bool equal_identifiers(const TypeIdentifierValue& left, const TypeIdentifierValue& right) noexcept {

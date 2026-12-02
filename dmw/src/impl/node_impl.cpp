@@ -11,6 +11,8 @@
 
 #include "dmw/error.hpp"
 #include "impl/action_impl.hpp"
+#include "impl/generic_publisher_impl.hpp"
+#include "impl/generic_subscriber_impl.hpp"
 #include "impl/graph_names.hpp"
 #include "impl/publisher_impl.hpp"
 #include "impl/subscriber_impl.hpp"
@@ -410,6 +412,122 @@ Result<std::unique_ptr<Subscriber>> Node::Impl::create_subscriber(
     subscriber_impl->retain_node_entities(impl_->entities_);
     return impl_->context_->publish_created(
         operation, std::unique_ptr<Subscriber>(new Subscriber(std::move(subscriber_impl))));
+}
+
+Result<std::unique_ptr<GenericPublisher>> Node::Impl::create_generic_publisher(
+    const RuntimeType& type, std::string_view topic_name, const Qos& qos) {
+    auto logical_name = impl::resolve_remapped_name(
+        impl_->name_, impl_->node_namespace_, impl_->remaps_, topic_name);
+    if (!logical_name) {
+        return Result<std::unique_ptr<GenericPublisher>>::failure(std::move(logical_name.error()));
+    }
+    auto writer_qos = impl_->context_->generic_writer_qos(type, qos);
+    if (!writer_qos) {
+        return Result<std::unique_ptr<GenericPublisher>>::failure(std::move(writer_qos.error()));
+    }
+    const auto operation = impl_->context_->try_acquire_operation();
+    if (!operation) {
+        return Result<std::unique_ptr<GenericPublisher>>::failure(
+            Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    }
+    auto entities = impl_->context_->reserve_entities(impl::EntityKind::Endpoint, 1);
+    if (!entities) {
+        return Result<std::unique_ptr<GenericPublisher>>::failure(std::move(entities.error()));
+    }
+
+    const auto dds_name = dds_topic_name(*impl_->context_, logical_name.value());
+    auto topic = impl_->context_->acquire_generic_topic(type, dds_name, qos);
+    if (!topic) {
+        return Result<std::unique_ptr<GenericPublisher>>::failure(std::move(topic.error()));
+    }
+    auto writer_pool =
+        impl::prepare_payload_pool(*impl_->context_, writer_qos.value().resource_limits());
+    auto* writer = impl::create_native_endpoint(*impl_->context_, [&] {
+        return impl::create_native_writer(
+            *impl_->context_, topic.value().get(), writer_qos.value(), writer_pool);
+    });
+    if (writer == nullptr) {
+        return Result<std::unique_ptr<GenericPublisher>>::failure(
+            Error(ErrorCode::DDSError, "Fast DDS failed to create a generic DataWriter"));
+    }
+    TopicIdentity topic_id{logical_name.value(), std::string(type.identity().wire_type_name())};
+    std::unique_ptr<GenericPublisher::Impl> publisher_impl;
+    try {
+        auto metadata = impl::register_local_endpoint(
+            impl_->context_->discovery_graph(),
+            eprosima::fastrtps::rtps::iHandle2GUID(writer->get_instance_handle()),
+            impl::EndpointKind::Writer, dds_name, std::string(type.identity().wire_type_name()),
+            qos, impl_->node_id_, type.identity());
+        publisher_impl = std::unique_ptr<GenericPublisher::Impl>(new GenericPublisher::Impl(
+            impl_->context_, writer, std::move(topic_id), type, std::move(topic.value()),
+            std::move(metadata)));
+    } catch (...) {
+        delete_writer_noexcept(*impl_->context_, writer);
+        throw;
+    }
+    publisher_impl->adopt_entity_reservation(std::move(entities.value()));
+    publisher_impl->retain_node_entities(impl_->entities_);
+    return impl_->context_->publish_created(
+        operation,
+        std::unique_ptr<GenericPublisher>(new GenericPublisher(std::move(publisher_impl))));
+}
+
+Result<std::unique_ptr<GenericSubscriber>> Node::Impl::create_generic_subscriber(
+    const RuntimeType& type, std::string_view topic_name, const Qos& qos) {
+    auto logical_name = impl::resolve_remapped_name(
+        impl_->name_, impl_->node_namespace_, impl_->remaps_, topic_name);
+    if (!logical_name) {
+        return Result<std::unique_ptr<GenericSubscriber>>::failure(std::move(logical_name.error()));
+    }
+    auto reader_qos = impl_->context_->generic_reader_qos(type, qos);
+    if (!reader_qos) {
+        return Result<std::unique_ptr<GenericSubscriber>>::failure(std::move(reader_qos.error()));
+    }
+    const auto operation = impl_->context_->try_acquire_operation();
+    if (!operation) {
+        return Result<std::unique_ptr<GenericSubscriber>>::failure(
+            Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    }
+    auto entities = impl_->context_->reserve_entities(impl::EntityKind::Endpoint, 1);
+    if (!entities) {
+        return Result<std::unique_ptr<GenericSubscriber>>::failure(std::move(entities.error()));
+    }
+
+    const auto dds_name = dds_topic_name(*impl_->context_, logical_name.value());
+    auto topic = impl_->context_->acquire_generic_topic(type, dds_name, qos);
+    if (!topic) {
+        return Result<std::unique_ptr<GenericSubscriber>>::failure(std::move(topic.error()));
+    }
+    auto reader_pool =
+        impl::prepare_payload_pool(*impl_->context_, reader_qos.value().resource_limits());
+    auto* reader = impl::create_native_endpoint(*impl_->context_, [&] {
+        return impl::create_native_reader(
+            *impl_->context_, topic.value().get(), reader_qos.value(), reader_pool);
+    });
+    if (reader == nullptr) {
+        return Result<std::unique_ptr<GenericSubscriber>>::failure(
+            Error(ErrorCode::DDSError, "Fast DDS failed to create a generic DataReader"));
+    }
+    TopicIdentity topic_id{logical_name.value(), std::string(type.identity().wire_type_name())};
+    std::unique_ptr<GenericSubscriber::Impl> subscriber_impl;
+    try {
+        auto metadata = impl::register_local_endpoint(
+            impl_->context_->discovery_graph(),
+            eprosima::fastrtps::rtps::iHandle2GUID(reader->get_instance_handle()),
+            impl::EndpointKind::Reader, dds_name, std::string(type.identity().wire_type_name()),
+            qos, impl_->node_id_, type.identity());
+        subscriber_impl = std::unique_ptr<GenericSubscriber::Impl>(new GenericSubscriber::Impl(
+            impl_->context_, reader, std::move(topic_id), type, std::move(topic.value()),
+            std::move(metadata)));
+    } catch (...) {
+        delete_reader_noexcept(*impl_->context_, reader);
+        throw;
+    }
+    subscriber_impl->adopt_entity_reservation(std::move(entities.value()));
+    subscriber_impl->retain_node_entities(impl_->entities_);
+    return impl_->context_->publish_created(
+        operation,
+        std::unique_ptr<GenericSubscriber>(new GenericSubscriber(std::move(subscriber_impl))));
 }
 
 Result<std::unique_ptr<Client>> Node::Impl::create_client(

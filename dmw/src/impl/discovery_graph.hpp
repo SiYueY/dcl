@@ -26,6 +26,7 @@
 #include "impl/lock_rank.hpp"
 #include "impl/native_type_identity.hpp"
 #include "impl/qos.hpp"
+#include "impl/type_identity.hpp"
 
 namespace dmw::impl {
 
@@ -840,8 +841,12 @@ private:
 
 class DiscoveryListener final : public eprosima::fastdds::dds::DomainParticipantListener {
 public:
-    explicit DiscoveryListener(std::weak_ptr<DiscoveryGraph> graph) noexcept
-    : graph_(std::move(graph)) {}
+    using TypeObserver = std::function<void(
+        const TypeIdentity&, const eprosima::fastrtps::types::TypeInformation*)>;
+
+    explicit DiscoveryListener(
+        std::weak_ptr<DiscoveryGraph> graph, TypeObserver type_observer = {}) noexcept
+    : graph_(std::move(graph)), type_observer_(std::move(type_observer)) {}
     // Publish construction before giving this pointer to Fast DDS, whose
     // listener callback thread is outside DMW's mutex/condition-variable
     // synchronization domain.
@@ -871,32 +876,38 @@ public:
         eprosima::fastrtps::rtps::ReaderDiscoveryInfo&& info) override {
         const auto type_name = info.info.typeName().to_string();
         TypeIdentity identity;
+        const eprosima::fastrtps::types::TypeInformation* raw_info = nullptr;
         if (info.info.has_type_information()) {
-            identity = capture_discovered_type_identity(
-                info.info.type_information().type_information, type_name);
+            raw_info = &info.info.type_information().type_information;
+            identity = capture_discovered_type_identity(*raw_info, type_name);
+        } else if (!type_name.empty()) {
+            identity = TypeIdentityAccess::create(type_name, {}, {});
         }
         auto partitions = info.info.m_qos.m_partition.names();
         endpoint(
             info.info.guid(), EndpointKind::Reader, info.info.topicName().to_string(), type_name,
             discovery_qos_or_unknown(info.info.m_qos),
             info.status == eprosima::fastrtps::rtps::ReaderDiscoveryInfo::REMOVED_READER,
-            std::move(identity), std::move(partitions));
+            std::move(identity), raw_info, std::move(partitions));
     }
     void on_publisher_discovery(
         eprosima::fastdds::dds::DomainParticipant*,
         eprosima::fastrtps::rtps::WriterDiscoveryInfo&& info) override {
         const auto type_name = info.info.typeName().to_string();
         TypeIdentity identity;
+        const eprosima::fastrtps::types::TypeInformation* raw_info = nullptr;
         if (info.info.has_type_information()) {
-            identity = capture_discovered_type_identity(
-                info.info.type_information().type_information, type_name);
+            raw_info = &info.info.type_information().type_information;
+            identity = capture_discovered_type_identity(*raw_info, type_name);
+        } else if (!type_name.empty()) {
+            identity = TypeIdentityAccess::create(type_name, {}, {});
         }
         auto partitions = info.info.m_qos.m_partition.names();
         endpoint(
             info.info.guid(), EndpointKind::Writer, info.info.topicName().to_string(), type_name,
             discovery_qos_or_unknown(info.info.m_qos),
             info.status == eprosima::fastrtps::rtps::WriterDiscoveryInfo::REMOVED_WRITER,
-            std::move(identity), std::move(partitions));
+            std::move(identity), raw_info, std::move(partitions));
     }
 
 private:
@@ -917,8 +928,12 @@ private:
     void endpoint(
         const eprosima::fastrtps::rtps::GUID_t& guid, EndpointKind kind, std::string topic,
         std::string type, Qos qos, bool removed, TypeIdentity identity,
+        const eprosima::fastrtps::types::TypeInformation* raw_info,
         std::vector<std::string> partitions) noexcept {
         guard([&](DiscoveryGraph& graph) {
+            if (!removed && type_observer_ && identity.valid()) {
+                type_observer_(identity, raw_info);
+            }
             graph.apply_endpoint(
                 guid, kind, std::move(topic), std::move(type),
                 removed ? DiscoveryChange::Removed : DiscoveryChange::Added, std::move(qos),
@@ -926,6 +941,7 @@ private:
         });
     }
     std::weak_ptr<DiscoveryGraph> graph_;
+    TypeObserver type_observer_;
     std::atomic<bool> active_{false};
     RankedMutex<LockRank::ListenerState> mutex_;
     std::condition_variable_any cv_;

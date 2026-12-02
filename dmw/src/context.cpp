@@ -52,4 +52,60 @@ Result<std::unique_ptr<GuardCondition>> Context::create_guard_condition(
     return impl_->create_guard_condition(options);
 }
 
+Result<TypeResolutionToken> Context::prepare_type_resolution() const {
+    return impl_->prepare_type_resolution();
+}
+
+Result<RuntimeType> Context::resolve_runtime_type(
+    const TypeIdentity& identity, WaitTimeout timeout) {
+    return impl_->resolve_runtime_type(identity, timeout);
+}
+
+Result<RuntimeType> Context::resolve_runtime_type(
+    const TypeIdentity& identity, WaitTimeout timeout, const TypeResolutionToken& token) {
+    return impl_->resolve_runtime_type(identity, timeout, token);
+}
+
+Result<RuntimeType> Context::resolve_topic_type(
+    std::string_view topic_name, WaitTimeout timeout) {
+    return impl_->resolve_topic_type(topic_name, timeout);
+}
+
+Result<RuntimeType> Context::resolve_topic_type(
+    std::string_view topic_name, WaitTimeout timeout, const TypeResolutionToken& token) {
+    return impl_->resolve_topic_type(topic_name, timeout, token);
+}
+
+Result<void> Context::interrupt_type_resolution(const TypeResolutionToken& token) {
+    return impl_->interrupt_type_resolution(token);
+}
+
+Result<void> Context::interrupt_type_resolutions() {
+    return impl_->interrupt_type_resolutions();
+}
+
+Result<SerializedSample> Context::serialize_message(
+    const MessageType& type, const TopicIdentity& topic, const void* message) {
+    return impl_->serialize_message(type, topic, message);
+}
+
+Result<void> Context::deserialize_message(
+    const MessageType& type, const SerializedSample& sample, void* destination) {
+    return impl_->deserialize_message(type, sample, destination);
+}
+
+Result<void> Context::deserialize_message(
+    const MessageType& type, const TopicIdentity& topic, ByteView cdr,
+    std::string_view recorded_schema_digest, void* destination) {
+    return impl_->deserialize_message(type, topic, cdr, recorded_schema_digest, destination);
+}
+
+Result<OwnedPayload> Context::make_owned_payload(ByteView serialized_payload) {
+    return impl_->make_owned_payload(serialized_payload);
+}
+
+ExtensionDiagnostics Context::extension_diagnostics() const noexcept {
+    return impl_->extension_diagnostics();
+}
+
 }  // namespace dmw

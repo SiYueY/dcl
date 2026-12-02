@@ -109,6 +109,18 @@ add_library(dmw SHARED
     src/impl/bounded_payload_pool.cpp
     src/impl/native_profile.cpp
     src/impl/native_type_registry_coordinator.cpp
+    src/impl/extension_runtime.cpp
+    src/impl/type_model.cpp
+    src/impl/type_registry.cpp
+    src/owned_payload.cpp
+    src/generic_instance_key.cpp
+    src/serialized_sample.cpp
+    src/type_archive.cpp
+    src/runtime_type.cpp
+    src/dynamic_value.cpp
+    src/generic_conversion.cpp
+    src/generic_publisher.cpp
+    src/generic_subscriber.cpp
     src/client.cpp
     src/impl/client_impl.cpp
     src/event.cpp
@@ -294,6 +306,14 @@ if(BUILD_TESTING)
     target_link_libraries(dmw_native_type_registry_test PRIVATE dmw::fastdds_binding)
     add_test(NAME dmw.native_type_registry COMMAND dmw_native_type_registry_test)
     set_tests_properties(dmw.native_type_registry PROPERTIES LABELS "unit;integration;native" TIMEOUT 30)
+
+    add_executable(dmw_generic_runtime_test test/generic_runtime_test.cpp)
+    target_include_directories(dmw_generic_runtime_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(dmw_generic_runtime_test PRIVATE dmw::fastdds_binding fastcdr)
+    add_test(NAME dmw.generic_runtime COMMAND dmw_generic_runtime_test)
+    set_tests_properties(dmw.generic_runtime PROPERTIES
+        ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
+        LABELS "unit;integration;generic" TIMEOUT 60)
     if(DMW_USE_CONTROLLED_NATIVE_PROFILE)
         add_executable(dmw_native_key_recovery_test test/native_key_recovery_test.cpp)
         target_include_directories(dmw_native_key_recovery_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

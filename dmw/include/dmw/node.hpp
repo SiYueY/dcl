@@ -13,6 +13,8 @@
 #include "dmw/arguments.hpp"
 #include "dmw/client.hpp"
 #include "dmw/clock.hpp"
+#include "dmw/generic_publisher.hpp"
+#include "dmw/generic_subscriber.hpp"
 #include "dmw/message_type.hpp"
 #include "dmw/parameter.hpp"
 #include "dmw/parameter_change_set.hpp"
@@ -20,6 +22,7 @@
 #include "dmw/publisher.hpp"
 #include "dmw/qos.hpp"
 #include "dmw/result.hpp"
+#include "dmw/runtime_type.hpp"
 #include "dmw/server.hpp"
 #include "dmw/service_type.hpp"
 #include "dmw/subscriber.hpp"
@@ -122,6 +125,14 @@ public:
 
     /// Create an independent TimeJumpEvent cursor on this Node's ROS clock.
     Result<std::unique_ptr<TimeJumpEvent>> create_time_jump_event();
+
+    /// Create a GenericPublisher bound to a resolved RuntimeType.
+    Result<std::unique_ptr<GenericPublisher>> create_generic_publisher(
+        const RuntimeType& type, std::string_view topic_name, const Qos& qos);
+
+    /// Create a GenericSubscriber bound to a resolved RuntimeType.
+    Result<std::unique_ptr<GenericSubscriber>> create_generic_subscriber(
+        const RuntimeType& type, std::string_view topic_name, const Qos& qos);
 
 private:
     friend class Context;
