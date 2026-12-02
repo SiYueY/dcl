@@ -1,0 +1,739 @@
+#include "internal.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <utility>
+
+namespace dclcpp {
+
+struct SingleThreadedExecutor::Backing {
+    std::shared_ptr<ExecutorBacking> impl;
+};
+
+ExecutorBacking::~ExecutorBacking() noexcept {
+    try {
+        (void)shutdown(WaitTimeout::infinite());
+    } catch (...) {
+    }
+}
+
+Result<void> ExecutorBacking::wake() noexcept {
+    if (wake_guard) {
+        return wake_guard->trigger();
+    }
+    return Result<void>::success();
+}
+
+Result<void> ExecutorBacking::post(std::function<void()> work) {
+    if (!work) {
+        return Result<void>::failure(
+            Error(ErrorCode::InvalidArgument, "Posted work must not be empty"));
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (state == State::Stopping || state == State::Stopped ||
+            (context && context->is_shutdown())) {
+            return Result<void>::failure(
+                Error(ErrorCode::InvalidState, "Executor is stopping or stopped"));
+        }
+        if (user_queue.size() >= context->options.max_pending_operations) {
+            return Result<void>::failure(
+                Error(ErrorCode::ResourceExhausted, "Executor user work queue is full"));
+        }
+        user_queue.push_back(std::move(work));
+    }
+    (void)wake();
+    return Result<void>::success();
+}
+
+void ExecutorBacking::post_control(std::function<void()> work) noexcept {
+    if (!work) return;
+    try {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (state == State::Stopped) return;
+            control_queue.push_back(std::move(work));
+        }
+        (void)wake();
+    } catch (...) {
+    }
+}
+
+void ExecutorBacking::schedule_deadline(
+    std::chrono::steady_clock::time_point due, std::function<void()> fn) {
+    if (!fn) return;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (state == State::Stopped) return;
+        deadlines.push_back(DeadlineTask{due, next_deadline_seq++, std::move(fn)});
+    }
+    (void)wake();
+}
+
+Result<void> ExecutorBacking::add_node(const std::shared_ptr<NodeBacking>& node) {
+    if (!node) {
+        return Result<void>::failure(Error(ErrorCode::InvalidArgument, "Node must not be null"));
+    }
+    if (node->context.get() != context.get()) {
+        return Result<void>::failure(
+            Error(ErrorCode::InvalidArgument, "Node belongs to a different Context"));
+    }
+    std::vector<std::shared_ptr<WaitableBinding>> node_waitables;
+    std::uint64_t new_gen = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (state == State::Stopping || state == State::Stopped) {
+            return Result<void>::failure(
+                Error(ErrorCode::InvalidState, "Executor is stopping or stopped"));
+        }
+        std::lock_guard<std::mutex> nlock(node->mutex);
+        if (auto existing = node->attached_executor.lock()) {
+            return Result<void>::failure(
+                Error(ErrorCode::Busy, "Node is already attached to an Executor"));
+        }
+        std::size_t action_servers_needed = 0;
+        for (const auto& wb : node->waitables) {
+            if (wb->is_action_server) ++action_servers_needed;
+        }
+        if (reserved_cancel_servers + action_servers_needed > options.reserved_cancel_work) {
+            return Result<void>::failure(Error(
+                ErrorCode::ResourceExhausted,
+                "Executor reserved_cancel_work exhausted for ActionServer attach"));
+        }
+        reserved_cancel_servers += action_servers_needed;
+        new_gen = ++node->attachment_generation;
+        node->attached_executor = weak_from_this();
+        node_waitables = node->waitables;
+        attached_nodes.push_back(node);
+    }
+
+    for (const auto& wb : node_waitables) {
+        attach_waitable_from_node(node, wb);
+    }
+    (void)new_gen;
+    (void)wake();
+    return Result<void>::success();
+}
+
+Result<void> ExecutorBacking::remove_node(const std::shared_ptr<NodeBacking>& node) {
+    if (!node) {
+        return Result<void>::failure(Error(ErrorCode::InvalidArgument, "Node must not be null"));
+    }
+    std::vector<std::uint64_t> binding_ids;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = std::find(attached_nodes.begin(), attached_nodes.end(), node);
+        if (it == attached_nodes.end()) {
+            return Result<void>::failure(
+                Error(ErrorCode::NotFound, "Node is not attached to this Executor"));
+        }
+        attached_nodes.erase(it);
+        std::lock_guard<std::mutex> nlock(node->mutex);
+        ++node->attachment_generation;
+        node->attached_executor.reset();
+        for (const auto& wb : node->waitables) {
+            binding_ids.push_back(wb->binding_id);
+            if (wb->is_action_server && reserved_cancel_servers > 0) {
+                --reserved_cancel_servers;
+            }
+        }
+    }
+    for (std::uint64_t id : binding_ids) {
+        detach_waitable(id);
+    }
+    (void)wake();
+    return Result<void>::success();
+}
+
+void ExecutorBacking::attach_waitable_from_node(
+    const std::shared_ptr<NodeBacking>& node, const std::shared_ptr<WaitableBinding>& binding) {
+    if (!binding || !binding->attach_fn || !wait_set) return;
+    std::uint64_t gen = 0;
+    {
+        std::lock_guard<std::mutex> nlock(node->mutex);
+        gen = node->attachment_generation;
+    }
+    auto reg = binding->attach_fn(*wait_set);
+    if (!reg) return;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (state == State::Stopped) {
+            (void)wait_set->remove(reg.value());
+            return;
+        }
+        registered_waitables[binding->binding_id] =
+            RegisteredWaitable{binding, reg.value(), gen};
+    }
+    (void)wake();
+}
+
+void ExecutorBacking::detach_waitable(std::uint64_t binding_id) {
+    std::optional<dmw::WaitableRegistration> reg;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = registered_waitables.find(binding_id);
+        if (it != registered_waitables.end()) {
+            reg = it->second.registration;
+            registered_waitables.erase(it);
+        }
+    }
+    if (reg && wait_set) {
+        (void)wait_set->remove(*reg);
+    }
+}
+
+bool ExecutorBacking::run_control_and_deadlines_once() {
+    bool did_any = false;
+    std::vector<std::function<void()>> batch;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        const std::size_t cap = std::max<std::size_t>(1, options.max_dispatch_per_spin);
+        while (!control_queue.empty() && batch.size() < cap) {
+            batch.push_back(std::move(control_queue.front()));
+            control_queue.pop_front();
+        }
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = deadlines.begin(); it != deadlines.end();) {
+            if (it->due <= now && batch.size() < cap) {
+                batch.push_back(std::move(it->fn));
+                it = deadlines.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (state != State::Stopping && state != State::Stopped) {
+            while (!user_queue.empty() && batch.size() < cap) {
+                batch.push_back(std::move(user_queue.front()));
+                user_queue.pop_front();
+            }
+        }
+    }
+    for (auto& fn : batch) {
+        did_any = true;
+        try {
+            fn();
+        } catch (...) {
+        }
+    }
+    return did_any;
+}
+
+bool ExecutorBacking::run_one_spin_iteration(
+    std::optional<std::chrono::steady_clock::time_point> caller_deadline,
+    bool poll_only,
+    const std::shared_ptr<api_private::FutureStateBase>& stop_future,
+    bool& did_work,
+    Result<void>& error_out) {
+    did_work = false;
+    if (stop_future && stop_future->ready()) return false;
+
+    if (run_control_and_deadlines_once()) {
+        did_work = true;
+        return true;
+    }
+
+    if (stop_future && stop_future->ready()) return false;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (state == State::Stopping || state == State::Stopped) {
+            return false;
+        }
+    }
+
+    // Compute wait timeout = min(caller_deadline, earliest scheduled deadline).
+    WaitTimeout effective = poll_only ? WaitTimeout::poll() : WaitTimeout::infinite();
+    std::optional<std::chrono::steady_clock::time_point> earliest;
+    if (caller_deadline) earliest = caller_deadline;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (const auto& d : deadlines) {
+            if (!earliest || d.due < *earliest) earliest = d.due;
+        }
+    }
+    if (!poll_only && earliest) {
+        const auto now = std::chrono::steady_clock::now();
+        if (*earliest <= now) {
+            effective = WaitTimeout::poll();
+        } else {
+            auto ft = WaitTimeout::finite(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(*earliest - now));
+            effective = ft ? ft.value() : WaitTimeout::poll();
+        }
+    }
+
+    auto waited = wait_set->wait(effective);
+    if (!waited) {
+        if (waited.error().code() == ErrorCode::ContextShutdown) {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (state != State::Stopped) state = State::Stopping;
+            return false;
+        }
+        error_out = Result<void>::failure(waited.error());
+        return false;
+    }
+
+    if (waited.value().status() == dmw::WaitStatus::Ready) {
+        std::vector<std::function<void()>> to_dispatch;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            std::vector<std::pair<std::uint64_t, std::function<void()>>> eligible;
+            for (const auto& entry : waited.value().ready()) {
+                if (entry.registration == wake_registration) {
+                    continue;
+                }
+                for (const auto& [bid, rw] : registered_waitables) {
+                    if (rw.registration == entry.registration) {
+                        if (rw.binding && rw.binding->dispatch_fn) {
+                            eligible.emplace_back(bid, rw.binding->dispatch_fn);
+                        }
+                        break;
+                    }
+                }
+            }
+            if (!eligible.empty()) {
+                const std::size_t n = eligible.size();
+                const std::size_t start = round_robin_cursor % n;
+                const std::size_t cap = std::min<std::size_t>(n, options.max_dispatch_per_spin);
+                for (std::size_t i = 0; i < cap; ++i) {
+                    to_dispatch.push_back(std::move(eligible[(start + i) % n].second));
+                }
+                round_robin_cursor = (start + cap) % n;
+            }
+        }
+        for (auto& fn : to_dispatch) {
+            did_work = true;
+            try {
+                fn();
+            } catch (...) {
+            }
+        }
+    }
+
+    // Drain any control work posted by wake or dispatch.
+    if (run_control_and_deadlines_once()) {
+        did_work = true;
+    }
+    return true;
+}
+
+void ExecutorBacking::drain_stopping_locked(
+    std::unique_lock<std::mutex>& lock,
+    std::optional<std::chrono::steady_clock::time_point> deadline) {
+    while (true) {
+        if (deadline && std::chrono::steady_clock::now() >= *deadline) break;
+        bool has_control = !control_queue.empty();
+        if (!has_control) break;
+        std::deque<std::function<void()>> batch;
+        batch.swap(control_queue);
+        lock.unlock();
+        for (auto& fn : batch) {
+            try {
+                fn();
+            } catch (...) {
+            }
+        }
+        lock.lock();
+    }
+    user_queue.clear();
+    deadlines.clear();
+    if (control_queue.empty()) {
+        state = State::Stopped;
+    }
+}
+
+Result<void> ExecutorBacking::request_shutdown() {
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (state == State::Stopped) return Result<void>::success();
+        state = State::Stopping;
+    }
+    (void)wake();
+    cv.notify_all();
+    return Result<void>::success();
+}
+
+Result<void> ExecutorBacking::shutdown(WaitTimeout timeout) {
+    if (ActiveSpinScope::is_in_context_spin(context.get())) {
+        return Result<void>::failure(Error(
+            ErrorCode::InvalidState,
+            "Cannot call Executor::shutdown inside an active spin owner of the same Context"));
+    }
+    const auto has_deadline = (timeout.kind() == WaitTimeout::Kind::Finite);
+    const std::optional<std::chrono::steady_clock::time_point> deadline =
+        has_deadline ? std::make_optional(std::chrono::steady_clock::now() + timeout.duration())
+                     : std::nullopt;
+
+    (void)request_shutdown();
+
+    std::unique_lock<std::mutex> lock(mutex);
+    if (state == State::Stopped) return Result<void>::success();
+
+    if (spin_claimed) {
+        const auto done = [&] { return !spin_claimed || state == State::Stopped; };
+        if (timeout.kind() == WaitTimeout::Kind::Poll) {
+            if (!done()) {
+                return Result<void>::failure(
+                    Error(ErrorCode::Timeout, "Executor spin owner is still active"));
+            }
+        } else if (timeout.kind() == WaitTimeout::Kind::Infinite) {
+            cv.wait(lock, done);
+        } else {
+            if (!cv.wait_until(lock, *deadline, done)) {
+                return Result<void>::failure(
+                    Error(ErrorCode::Timeout, "Timed out waiting for Executor shutdown"));
+            }
+        }
+    }
+
+    if (state != State::Stopped) {
+        // Acquire control-only owner to drain remaining control work safely.
+        spin_claimed = true;
+        owner_thread = std::this_thread::get_id();
+        {
+            ActiveSpinScope scope(context.get(), this);
+            drain_stopping_locked(lock, deadline);
+        }
+        spin_claimed = false;
+        owner_thread = {};
+        cv.notify_all();
+    }
+
+    if (state != State::Stopped) {
+        return Result<void>::failure(
+            Error(ErrorCode::Timeout, "Executor shutdown deadline reached while STOPPING"));
+    }
+
+    // Detach waitables from WaitSet but keep Node objects usable for safe re-attach.
+    auto regs = std::move(registered_waitables);
+    registered_waitables.clear();
+    auto nodes = std::move(attached_nodes);
+    attached_nodes.clear();
+    reserved_cancel_servers = 0;
+    lock.unlock();
+
+    for (auto& n : nodes) {
+        std::lock_guard<std::mutex> nlock(n->mutex);
+        ++n->attachment_generation;
+        n->attached_executor.reset();
+    }
+    if (wait_set) {
+        for (auto& [_, rw] : regs) {
+            (void)wait_set->remove(rw.registration);
+        }
+        (void)wait_set->remove(wake_registration);
+    }
+    return Result<void>::success();
+}
+
+Result<void> ExecutorBacking::spin() {
+    if (ActiveSpinScope::is_in_context_spin(context.get())) {
+        return Result<void>::failure(
+            Error(ErrorCode::InvalidState, "Recursive spin within same Context is forbidden"));
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (state == State::Stopping || state == State::Stopped) {
+            return Result<void>::failure(
+                Error(ErrorCode::Interrupted, "Executor is stopping or stopped"));
+        }
+        if (spin_claimed) {
+            return Result<void>::failure(
+                Error(ErrorCode::Busy, "Executor already has an active spin owner"));
+        }
+        spin_claimed = true;
+        owner_thread = std::this_thread::get_id();
+        state = State::Running;
+    }
+
+    Result<void> outcome = Result<void>::success();
+    {
+        ActiveSpinScope scope(context.get(), this);
+        while (true) {
+            bool did_work = false;
+            Result<void> err = Result<void>::success();
+            if (!run_one_spin_iteration(std::nullopt, false, nullptr, did_work, err)) {
+                if (!err) outcome = std::move(err);
+                break;
+            }
+        }
+    }
+
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (state == State::Stopping) {
+            ActiveSpinScope scope(context.get(), this);
+            drain_stopping_locked(lock, std::nullopt);
+        } else if (state == State::Running) {
+            state = State::Created;
+        }
+        spin_claimed = false;
+        owner_thread = {};
+    }
+    cv.notify_all();
+    return outcome;
+}
+
+Result<bool> ExecutorBacking::spin_once(WaitTimeout timeout) {
+    if (ActiveSpinScope::is_in_context_spin(context.get())) {
+        return Result<bool>::failure(
+            Error(ErrorCode::InvalidState, "Recursive spin_once within same Context is forbidden"));
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (state == State::Stopping || state == State::Stopped) {
+            return Result<bool>::failure(
+                Error(ErrorCode::Interrupted, "Executor is stopping or stopped"));
+        }
+        if (spin_claimed) {
+            return Result<bool>::failure(
+                Error(ErrorCode::Busy, "Executor already has an active spin owner"));
+        }
+        spin_claimed = true;
+        owner_thread = std::this_thread::get_id();
+        state = State::Running;
+    }
+
+    const bool poll_only = (timeout.kind() == WaitTimeout::Kind::Poll);
+    const std::optional<std::chrono::steady_clock::time_point> deadline =
+        (timeout.kind() == WaitTimeout::Kind::Finite)
+            ? std::make_optional(std::chrono::steady_clock::now() + timeout.duration())
+            : std::nullopt;
+
+    bool did_work = false;
+    Result<void> err = Result<void>::success();
+    {
+        ActiveSpinScope scope(context.get(), this);
+        (void)run_one_spin_iteration(deadline, poll_only, nullptr, did_work, err);
+    }
+
+    bool stopped_or_stopping = false;
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (state == State::Stopping) {
+            stopped_or_stopping = true;
+            ActiveSpinScope scope(context.get(), this);
+            drain_stopping_locked(lock, std::nullopt);
+        } else if (state == State::Running) {
+            state = State::Created;
+        }
+        spin_claimed = false;
+        owner_thread = {};
+    }
+    cv.notify_all();
+    if (!err) return Result<bool>::failure(std::move(err.error()));
+    if (stopped_or_stopping && !did_work) {
+        if (context && context->is_shutdown()) {
+            return Result<bool>::failure(
+                Error(ErrorCode::ContextShutdown, "Context shut down during spin_once"));
+        }
+        return Result<bool>::failure(
+            Error(ErrorCode::Interrupted, "Executor stopped during spin_once"));
+    }
+    return Result<bool>::success(did_work);
+}
+
+Result<bool> ExecutorBacking::spin_until_future_complete(
+    const std::shared_ptr<api_private::FutureStateBase>& future_state, WaitTimeout timeout) {
+    if (!future_state) {
+        return Result<bool>::failure(Error(ErrorCode::InvalidArgument, "Future is invalid"));
+    }
+    // Only accept Futures belonging to this Executor.
+    auto f_exec = future_state->executor_backing().lock();
+    if (!f_exec || f_exec.get() != this) {
+        return Result<bool>::failure(
+            Error(ErrorCode::InvalidArgument, "Future does not belong to this Executor"));
+    }
+    if (ActiveSpinScope::is_in_context_spin(context.get())) {
+        return Result<bool>::failure(Error(
+            ErrorCode::InvalidState,
+            "Recursive spin_until_future_complete within same Context is forbidden"));
+    }
+    if (future_state->ready()) {
+        return Result<bool>::success(true);
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (state == State::Stopping || state == State::Stopped) {
+            return Result<bool>::failure(
+                Error(ErrorCode::Interrupted, "Executor is stopping or stopped"));
+        }
+        if (spin_claimed) {
+            return Result<bool>::failure(
+                Error(ErrorCode::Busy, "Executor already has an active spin owner"));
+        }
+        spin_claimed = true;
+        owner_thread = std::this_thread::get_id();
+        state = State::Running;
+    }
+
+    const bool poll_only = (timeout.kind() == WaitTimeout::Kind::Poll);
+    const std::optional<std::chrono::steady_clock::time_point> deadline =
+        (timeout.kind() == WaitTimeout::Kind::Finite)
+            ? std::make_optional(std::chrono::steady_clock::now() + timeout.duration())
+            : std::nullopt;
+
+    Result<void> err = Result<void>::success();
+    {
+        ActiveSpinScope scope(context.get(), this);
+        while (!future_state->ready()) {
+            if (deadline && std::chrono::steady_clock::now() >= *deadline) break;
+            bool did_work = false;
+            const bool cont = run_one_spin_iteration(deadline, poll_only, future_state, did_work, err);
+            if (future_state->ready()) break;
+            if (!cont || poll_only) break;
+        }
+    }
+
+    bool stopped_or_stopping = false;
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (state == State::Stopping) {
+            stopped_or_stopping = true;
+            ActiveSpinScope scope(context.get(), this);
+            drain_stopping_locked(lock, std::nullopt);
+        } else if (state == State::Running) {
+            state = State::Created;
+        }
+        spin_claimed = false;
+        owner_thread = {};
+    }
+    cv.notify_all();
+
+    if (future_state->ready()) return Result<bool>::success(true);
+    if (!err) return Result<bool>::failure(std::move(err.error()));
+    if (stopped_or_stopping) {
+        if (context && context->is_shutdown()) {
+            return Result<bool>::failure(Error(
+                ErrorCode::ContextShutdown, "Context shut down before Future completed"));
+        }
+        return Result<bool>::failure(
+            Error(ErrorCode::Interrupted, "Executor stopped before Future completed"));
+    }
+    return Result<bool>::success(false);
+}
+
+Result<std::shared_ptr<SingleThreadedExecutor>> SingleThreadedExecutor::create(
+    std::shared_ptr<Context> context, const ExecutorOptions& options) {
+    if (!context) {
+        return Result<std::shared_ptr<SingleThreadedExecutor>>::failure(
+            Error(ErrorCode::InvalidArgument, "Context must not be null"));
+    }
+    auto valid = validate_executor_options(options);
+    if (!valid) {
+        return Result<std::shared_ptr<SingleThreadedExecutor>>::failure(std::move(valid.error()));
+    }
+    auto ctx_backing = ContextAccess::get(*context);
+    if (!ctx_backing || !ctx_backing->dmw_context || ctx_backing->is_shutdown()) {
+        return Result<std::shared_ptr<SingleThreadedExecutor>>::failure(
+            Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    }
+    auto ws = ctx_backing->dmw_context->create_wait_set();
+    if (!ws) {
+        return Result<std::shared_ptr<SingleThreadedExecutor>>::failure(std::move(ws.error()));
+    }
+    auto guard = ctx_backing->dmw_context->create_guard_condition();
+    if (!guard) {
+        return Result<std::shared_ptr<SingleThreadedExecutor>>::failure(std::move(guard.error()));
+    }
+    auto reg = ws.value()->add(*guard.value());
+    if (!reg) {
+        return Result<std::shared_ptr<SingleThreadedExecutor>>::failure(std::move(reg.error()));
+    }
+
+    auto exec_impl = std::make_shared<ExecutorBacking>(
+        ctx_backing, options, std::move(ws.value()), std::move(guard.value()), reg.value());
+    ctx_backing->register_executor(exec_impl);
+
+    auto facade = std::shared_ptr<SingleThreadedExecutor>(new SingleThreadedExecutor());
+    facade->backing_ = std::make_shared<Backing>();
+    facade->backing_->impl = std::move(exec_impl);
+    return Result<std::shared_ptr<SingleThreadedExecutor>>::success(std::move(facade));
+}
+
+SingleThreadedExecutor::~SingleThreadedExecutor() noexcept {
+    if (backing_ && backing_->impl) {
+        try {
+            (void)backing_->impl->request_shutdown();
+        } catch (...) {
+        }
+    }
+}
+
+Result<void> SingleThreadedExecutor::add_node(std::shared_ptr<Node> node) {
+    if (!backing_ || !backing_->impl) {
+        return Result<void>::failure(Error(ErrorCode::InvalidState, "Executor has no backing"));
+    }
+    if (!node) {
+        return Result<void>::failure(Error(ErrorCode::InvalidArgument, "Node must not be null"));
+    }
+    return backing_->impl->add_node(NodeAccess::backing(*node));
+}
+
+Result<void> SingleThreadedExecutor::remove_node(const std::shared_ptr<Node>& node) {
+    if (!backing_ || !backing_->impl) {
+        return Result<void>::failure(Error(ErrorCode::InvalidState, "Executor has no backing"));
+    }
+    if (!node) {
+        return Result<void>::failure(Error(ErrorCode::InvalidArgument, "Node must not be null"));
+    }
+    return backing_->impl->remove_node(NodeAccess::backing(*node));
+}
+
+Result<void> SingleThreadedExecutor::spin() {
+    if (!backing_ || !backing_->impl) {
+        return Result<void>::failure(Error(ErrorCode::InvalidState, "Executor has no backing"));
+    }
+    return backing_->impl->spin();
+}
+
+Result<bool> SingleThreadedExecutor::spin_once(WaitTimeout timeout) {
+    if (!backing_ || !backing_->impl) {
+        return Result<bool>::failure(Error(ErrorCode::InvalidState, "Executor has no backing"));
+    }
+    return backing_->impl->spin_once(timeout);
+}
+
+Result<void> SingleThreadedExecutor::wake() {
+    if (!backing_ || !backing_->impl) {
+        return Result<void>::failure(Error(ErrorCode::InvalidState, "Executor has no backing"));
+    }
+    return backing_->impl->wake();
+}
+
+Result<void> SingleThreadedExecutor::request_shutdown() {
+    if (!backing_ || !backing_->impl) {
+        return Result<void>::failure(Error(ErrorCode::InvalidState, "Executor has no backing"));
+    }
+    return backing_->impl->request_shutdown();
+}
+
+Result<void> SingleThreadedExecutor::shutdown(WaitTimeout timeout) {
+    if (!backing_ || !backing_->impl) {
+        return Result<void>::failure(Error(ErrorCode::InvalidState, "Executor has no backing"));
+    }
+    return backing_->impl->shutdown(timeout);
+}
+
+Result<void> SingleThreadedExecutor::post(std::function<void()> work) {
+    if (!backing_ || !backing_->impl) {
+        return Result<void>::failure(Error(ErrorCode::InvalidState, "Executor has no backing"));
+    }
+    return backing_->impl->post(std::move(work));
+}
+
+namespace api_private {
+
+Result<bool> spin_until_future_complete_erased(
+    SingleThreadedExecutor& executor,
+    const std::shared_ptr<FutureStateBase>& state,
+    WaitTimeout timeout) {
+    if (!executor.backing_ || !executor.backing_->impl) {
+        return Result<bool>::failure(Error(ErrorCode::InvalidState, "Executor has no backing"));
+    }
+    return executor.backing_->impl->spin_until_future_complete(state, timeout);
+}
+
+}  // namespace api_private
+
+}  // namespace dclcpp

@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(dmw 1.0.0 CONFIG REQUIRED)
+find_dependency(rcl_interfaces CONFIG REQUIRED)
+
+include("${CMAKE_CURRENT_LIST_DIR}/dclcppTargets.cmake")
+
+check_required_components(dclcpp)
