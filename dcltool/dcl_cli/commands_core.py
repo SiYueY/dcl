@@ -705,6 +705,7 @@ def cmd_doctor(cfg: SessionConfig, args: Any) -> int:
     with ToolSession(cfg) as session:
         dep = session.context.effective_deployment()
         diag = session.context.extension_diagnostics()
+        usage = session.context.resource_usage()
         sh = session.context.shutdown_info()
         snap = session.discover_graph(wait_sec=min(0.2, cfg.discover_sec))
         data = {
@@ -718,6 +719,15 @@ def cmd_doctor(cfg: SessionConfig, args: Any) -> int:
                 "max_samples": int(dep.native_limits.max_samples),
                 "max_endpoints": int(dep.native_limits.max_endpoints),
                 "max_serialized_bytes": int(dep.native_limits.max_serialized_bytes),
+            },
+            "resource_usage": {
+                k: {
+                    "current": int(v.current),
+                    "high_watermark": int(v.high_watermark),
+                    "rejects": int(v.rejects),
+                    "drops": int(v.drops),
+                }
+                for k, v in usage.items()
             },
             "extension_diagnostics": {
                 "type_registry_entries": int(diag.type_registry_entries),

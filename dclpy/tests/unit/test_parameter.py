@@ -41,15 +41,17 @@ def test_explicit_empty_array_and_snapshot():
 def test_node_atomic_parameter_change_set_and_validation():
     context = Context(participant_name="dclpy-parameter-test")
     try:
-        node = Node("parameter_node", context=context)
+        node = context.create_node("parameter_node")
+        observed = []
+        h = node.add_post_set_parameters_callback(observed.append)
         assert node.declare_parameter("enabled", False).value is False
-        change = node.set_parameters_atomically([Parameter("enabled", True)])
-        assert [value.name for value in change.changed_parameters] == ["enabled"]
+        res = node.set_parameters_atomically([Parameter("enabled", True)])
+        assert res.successful
         assert node.get_parameter("enabled").value is True
-        pending = node.take_parameter_changes()
-        assert [value.name for value in pending.new_parameters] == ["enabled"]
-        assert [value.name for value in pending.changed_parameters] == ["enabled"]
         node.undeclare_parameter("enabled")
-        assert [value.name for value in node.take_parameter_changes().deleted_parameters] == ["enabled"]
+        h.close()
+        assert [p.name for p in observed[0].new_parameters] == ["enabled"]
+        assert [p.name for p in observed[1].changed_parameters] == ["enabled"]
+        assert [p.name for p in observed[2].deleted_parameters] == ["enabled"]
     finally:
         context.shutdown()

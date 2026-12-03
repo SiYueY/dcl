@@ -26,7 +26,12 @@ from std_msgs_dclpy.msg import String
 def test_dynamic_subscription_lifecycle_retires_leases_and_records():
     async def run():
         context = Context(domain_id=191)
-        node = Node("s306_cleanup", context=context)
+        node = Node(
+            "s306_cleanup",
+            context=context,
+            enable_parameter_services=False,
+            enable_parameter_events=False,
+        )
         executor = AsyncIOExecutor(context)
         executor.add_node(node)
         executor.start()

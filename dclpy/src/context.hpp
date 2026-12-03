@@ -148,6 +148,9 @@ public:
     NativeClock(std::shared_ptr<NativeContext> context, dmw::ClockType type)
     : context_(std::move(context)),
       backing_(context_->adopt(unwrap(context_->operation()->create_clock(type)))) {}
+    explicit NativeClock(const std::shared_ptr<NativeNode>& node)
+    : context_(node->context()),
+      backing_(context_->adopt(unwrap(node->backing()->operation()->ros_clock()))) {}
     const std::shared_ptr<EntityBacking<dmw::Clock>>& backing() const noexcept { return backing_; }
     const std::shared_ptr<NativeContext>& context() const noexcept { return context_; }
 private:

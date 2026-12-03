@@ -16,6 +16,7 @@ public:
     : type_(std::move(type)), context_(node->context()),
       backing_(context_->adopt(unwrap(node->backing()->operation()->create_publisher(type_->type, name, qos)))) {}
     const std::shared_ptr<EntityBacking<dmw::Publisher>>& backing() const noexcept { return backing_; }
+    const std::shared_ptr<NativeContext>& context() const noexcept { return context_; }
     const std::shared_ptr<const MessageBindingHandle>& type() const noexcept { return type_; }
     std::uint64_t entity_id() const noexcept { return entity_id_; }
     bool quiescent() const noexcept { return backing_->quiescent(); }
@@ -44,6 +45,7 @@ public:
     : type_(std::move(type)), context_(node->context()),
       backing_(context_->adopt(unwrap(node->backing()->operation()->create_subscriber(type_->type, name, qos)))) {}
     const std::shared_ptr<EntityBacking<dmw::Subscriber>>& backing() const noexcept { return backing_; }
+    const std::shared_ptr<NativeContext>& context() const noexcept { return context_; }
     const std::shared_ptr<const MessageBindingHandle>& type() const noexcept { return type_; }
     dmw::Result<dmw::WaitableRegistration> register_with(dmw::WaitSet& wait_set) override {
         return register_backing(backing_, wait_set);

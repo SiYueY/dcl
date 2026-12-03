@@ -34,7 +34,7 @@ class Timer(Entity):
     _dispatch_kind = "timer"
 
     def __init__(self, node: Any, period_sec: float, callback: Any, *, clock: Clock,
-                 autostart: bool = True) -> None:
+                 autostart: bool = True, with_timer_info: bool = False) -> None:
         if not callable(callback):
             raise TypeError("Timer callback must be callable")
         if not isinstance(clock, Clock) or clock.context is not node.context:
@@ -48,7 +48,7 @@ class Timer(Entity):
         if period_ns <= 0:
             raise InvalidArgumentError("Timer period must be positive")
         node._check_open()
-        self.callback = _normalize_timer_callback(callback)
+        self.callback = callback if with_timer_info else _normalize_timer_callback(callback)
         self.clock = clock
         native = _native._Timer(clock._native, period_ns, autostart)
         super().__init__(node, native)
@@ -85,6 +85,10 @@ class Timer(Entity):
     def is_ready(self) -> bool:
         self._check_open()
         return self._native.is_ready()
+
+    def time_until_next_call(self) -> int:
+        self._check_open()
+        return self._native.time_until_next_call()
 
     def time_until_next_call_ns(self) -> int:
         self._check_open()

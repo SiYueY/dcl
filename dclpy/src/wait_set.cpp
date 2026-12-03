@@ -36,7 +36,10 @@ void NativeWaitSet::remove(std::uint64_t token) {
     const auto found = registrations_.find(token);
     if (found == registrations_.end())
         throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::NotRegistered, "Registration is stale"));
-    unwrap(control_->remove(found->second.native));
+    const auto removed = control_->remove(found->second.native);
+    if (!removed && removed.error().code() != dmw::ErrorCode::NotRegistered) {
+        throw MiddlewareFailure(removed.error());
+    }
     found->second.entity->mark_unregistered();
     registrations_.erase(found);
 }
@@ -102,7 +105,10 @@ void NativeWaitSet::close() {
     // The owner joins its wait thread and retires every mailbox producer before
     // closing. No active wait may race these permanent control leases.
     for (auto entry = registrations_.begin(); entry != registrations_.end();) {
-        unwrap(control_->remove(entry->second.native));
+        const auto removed = control_->remove(entry->second.native);
+        if (!removed && removed.error().code() != dmw::ErrorCode::NotRegistered) {
+            throw MiddlewareFailure(removed.error());
+        }
         entry->second.entity->mark_unregistered();
         entry = registrations_.erase(entry);
     }

@@ -1,3 +1,4 @@
+#include "event.hpp"
 #include "module.hpp"
 #include "type_support.hpp"
 #include "waitable.hpp"
@@ -217,6 +218,13 @@ void bind_extensions(py::module_& module) {
         .value("COMPLETE", dmw::TypeIdentityLevel::Complete)
         .value("COMPLETE_AND_MINIMAL", dmw::TypeIdentityLevel::CompleteAndMinimal);
 
+    py::class_<dmw::TypeIdentifierValue>(module, "TypeIdentifierValue")
+        .def_property_readonly("valid", &dmw::TypeIdentifierValue::valid)
+        .def_property_readonly("bytes", [](const dmw::TypeIdentifierValue& self) {
+            const auto v = self.bytes();
+            return py::bytes(reinterpret_cast<const char*>(v.data()), v.size());
+        });
+
     py::class_<dmw::TypeIdentity>(module, "TypeIdentity")
         .def(py::init<>())
         .def_property_readonly("wire_type_name",
@@ -226,6 +234,16 @@ void bind_extensions(py::module_& module) {
             [](const dmw::TypeIdentity& self) { return self.minimal_identifier().valid(); })
         .def_property_readonly("has_complete",
             [](const dmw::TypeIdentity& self) { return self.complete_identifier().valid(); })
+        .def_property_readonly("minimal_identifier",
+            [](const dmw::TypeIdentity& self) -> py::object {
+                if (!self.minimal_identifier().valid()) return py::none();
+                return py::cast(self.minimal_identifier());
+            })
+        .def_property_readonly("complete_identifier",
+            [](const dmw::TypeIdentity& self) -> py::object {
+                if (!self.complete_identifier().valid()) return py::none();
+                return py::cast(self.complete_identifier());
+            })
         .def_property_readonly("minimal_identifier_bytes",
             [](const dmw::TypeIdentity& self) -> py::object {
                 if (!self.minimal_identifier().valid()) {
@@ -285,9 +303,25 @@ void bind_extensions(py::module_& module) {
         .def_readonly("statistics_unsupported_queries", &dmw::ExtensionDiagnostics::statistics_unsupported_queries);
 
     // --- OwnedPayload ---
+    py::enum_<dmw::DataRepresentation>(module, "DataRepresentation")
+        .value("XCDR1", dmw::DataRepresentation::Xcdr1)
+        .value("XCDR2", dmw::DataRepresentation::Xcdr2);
+
+    py::enum_<dmw::CdrEndianness>(module, "CdrEndianness")
+        .value("BIG", dmw::CdrEndianness::Big)
+        .value("LITTLE", dmw::CdrEndianness::Little);
+
     py::class_<dmw::OwnedPayload>(module, "OwnedPayload")
         .def_property_readonly("valid", &dmw::OwnedPayload::valid)
         .def_property_readonly("size", &dmw::OwnedPayload::size)
+        .def_property_readonly("representation", &dmw::OwnedPayload::representation)
+        .def_property_readonly("endianness", &dmw::OwnedPayload::endianness)
+        .def_property_readonly("encapsulation_identifier", &dmw::OwnedPayload::encapsulation_identifier)
+        .def_property_readonly("encapsulation_options", &dmw::OwnedPayload::encapsulation_options)
+        .def_property_readonly("data", [](const dmw::OwnedPayload& self) {
+            auto bv = self.bytes();
+            return py::memoryview::from_memory(bv.data(), static_cast<py::ssize_t>(bv.size()));
+        }, py::keep_alive<0, 1>())
         .def("__len__", &dmw::OwnedPayload::size)
         .def("__bytes__", [](const dmw::OwnedPayload& self) {
             auto bv = self.bytes();
@@ -371,6 +405,9 @@ void bind_extensions(py::module_& module) {
         .def("member", [](const dmw::DynamicValue& self, const std::string& name) {
             return unwrap(self.member(name));
         })
+        .def("member", [](const dmw::DynamicValue& self, dmw::MemberId id) {
+            return unwrap(self.member(id));
+        })
         .def("member_by_id", [](const dmw::DynamicValue& self, dmw::MemberId id) {
             return unwrap(self.member(id));
         })
@@ -379,14 +416,24 @@ void bind_extensions(py::module_& module) {
         })
         .def("as_bool", [](const dmw::DynamicValue& self) { return unwrap(self.as_bool()); })
         .def("as_int", [](const dmw::DynamicValue& self) { return unwrap(self.as_int64()); })
+        .def("as_int64", [](const dmw::DynamicValue& self) { return unwrap(self.as_int64()); })
         .def("as_uint", [](const dmw::DynamicValue& self) { return unwrap(self.as_uint64()); })
+        .def("as_uint64", [](const dmw::DynamicValue& self) { return unwrap(self.as_uint64()); })
         .def("as_float", [](const dmw::DynamicValue& self) { return unwrap(self.as_double()); })
+        .def("as_double", [](const dmw::DynamicValue& self) { return unwrap(self.as_double()); })
         .def("as_string", [](const dmw::DynamicValue& self) { return unwrap(self.as_string()); })
-        .def("to_python", [](const dmw::DynamicValue& self) { return dynamic_value_to_python(self); });
+        .def("to_python", [](const dmw::DynamicValue& self) { return dynamic_value_to_python(self); })
+        .def("to_builtin", [](const dmw::DynamicValue& self) { return dynamic_value_to_python(self); });
 
     py::class_<dmw::DynamicValueBuilder>(module, "DynamicValueBuilder")
         .def_static("create", [](const dmw::RuntimeType& rt) {
             return unwrap(dmw::DynamicValueBuilder::create(rt));
+        })
+        .def("set", [](dmw::DynamicValueBuilder& self, const dmw::MemberPath& path, const dmw::DynamicValue& v) {
+            unwrap(self.set(path, v));
+        })
+        .def("append", [](dmw::DynamicValueBuilder& self, const dmw::MemberPath& path, const dmw::DynamicValue& v) {
+            unwrap(self.append(path, v));
         })
         .def("set_bool", [](dmw::DynamicValueBuilder& self, const dmw::MemberPath& path, bool v) {
             unwrap(self.set_bool(path, v));
@@ -394,14 +441,38 @@ void bind_extensions(py::module_& module) {
         .def("set_int", [](dmw::DynamicValueBuilder& self, const dmw::MemberPath& path, std::int64_t v) {
             unwrap(self.set_int64(path, v));
         })
+        .def("set_int64", [](dmw::DynamicValueBuilder& self, const dmw::MemberPath& path, std::int64_t v) {
+            unwrap(self.set_int64(path, v));
+        })
         .def("set_uint", [](dmw::DynamicValueBuilder& self, const dmw::MemberPath& path, std::uint64_t v) {
+            unwrap(self.set_uint64(path, v));
+        })
+        .def("set_uint64", [](dmw::DynamicValueBuilder& self, const dmw::MemberPath& path, std::uint64_t v) {
             unwrap(self.set_uint64(path, v));
         })
         .def("set_float", [](dmw::DynamicValueBuilder& self, const dmw::MemberPath& path, double v) {
             unwrap(self.set_double(path, v));
         })
+        .def("set_double", [](dmw::DynamicValueBuilder& self, const dmw::MemberPath& path, double v) {
+            unwrap(self.set_double(path, v));
+        })
         .def("set_string", [](dmw::DynamicValueBuilder& self, const dmw::MemberPath& path, const std::string& v) {
             unwrap(self.set_string(path, v));
+        })
+        .def("append_bool", [](dmw::DynamicValueBuilder& self, const dmw::MemberPath& path, bool v) {
+            unwrap(self.append_bool(path, v));
+        })
+        .def("append_int64", [](dmw::DynamicValueBuilder& self, const dmw::MemberPath& path, std::int64_t v) {
+            unwrap(self.append_int64(path, v));
+        })
+        .def("append_uint64", [](dmw::DynamicValueBuilder& self, const dmw::MemberPath& path, std::uint64_t v) {
+            unwrap(self.append_uint64(path, v));
+        })
+        .def("append_double", [](dmw::DynamicValueBuilder& self, const dmw::MemberPath& path, double v) {
+            unwrap(self.append_double(path, v));
+        })
+        .def("append_string", [](dmw::DynamicValueBuilder& self, const dmw::MemberPath& path, const std::string& v) {
+            unwrap(self.append_string(path, v));
         })
         .def("resize", [](dmw::DynamicValueBuilder& self, const dmw::MemberPath& path, std::size_t n) {
             unwrap(self.resize(path, n));
@@ -496,6 +567,35 @@ void bind_extensions(py::module_& module) {
             self.enable(kind);
             return self;
         });
+
+    py::enum_<dmw::LocatorKind>(module, "LocatorKind")
+        .value("UDPV4", dmw::LocatorKind::UdpV4)
+        .value("UDPV6", dmw::LocatorKind::UdpV6)
+        .value("TCPV4", dmw::LocatorKind::TcpV4)
+        .value("TCPV6", dmw::LocatorKind::TcpV6)
+        .value("SHARED_MEMORY", dmw::LocatorKind::SharedMemory)
+        .value("OTHER", dmw::LocatorKind::Other);
+
+    py::class_<dmw::LocatorKey>(module, "LocatorKey")
+        .def_static("create",
+            [](dmw::LocatorKind kind, py::buffer address, std::uint32_t port, std::int32_t opaque_kind) {
+                auto info = address.request();
+                if (info.itemsize != 1 || info.ndim != 1 || info.size != 16) {
+                    throw MiddlewareFailure(dmw::Error(
+                        dmw::ErrorCode::InvalidArgument, "LocatorKey address must be 16 bytes"));
+                }
+                std::array<std::uint8_t, 16> arr{};
+                std::memcpy(arr.data(), info.ptr, 16);
+                return unwrap(dmw::LocatorKey::create(kind, arr, port, opaque_kind));
+            },
+            py::arg("kind"), py::arg("address"), py::arg("port"), py::arg("opaque_kind") = 0)
+        .def_property_readonly("kind", &dmw::LocatorKey::kind)
+        .def_property_readonly("address", [](const dmw::LocatorKey& self) {
+            const auto& a = self.address();
+            return py::bytes(reinterpret_cast<const char*>(a.data()), a.size());
+        })
+        .def_property_readonly("port", &dmw::LocatorKey::port)
+        .def_property_readonly("opaque_kind", &dmw::LocatorKey::opaque_kind);
 
     py::enum_<dmw::MetricTargetKind>(module, "MetricTargetKind")
         .value("PARTICIPANT", dmw::MetricTargetKind::Participant)
@@ -607,14 +707,111 @@ void bind_extensions(py::module_& module) {
         .def_readonly("retained_native_roots", &dmw::ShutdownInfo::retained_native_roots);
 
     py::enum_<dmw::TransportPolicy>(module, "TransportPolicy")
+        .value("DEFAULT", dmw::TransportPolicy::Default)
+        .value("UDPV4", dmw::TransportPolicy::UDPv4)
+        .value("SHM", dmw::TransportPolicy::SHM)
+        .value("UDPV4_AND_SHM", dmw::TransportPolicy::UDPv4AndSHM)
         .value("Default", dmw::TransportPolicy::Default)
         .value("UDPv4", dmw::TransportPolicy::UDPv4)
-        .value("SHM", dmw::TransportPolicy::SHM)
         .value("UDPv4AndSHM", dmw::TransportPolicy::UDPv4AndSHM);
 
     py::enum_<dmw::DiscoveryMode>(module, "DiscoveryMode")
+        .value("SIMPLE", dmw::DiscoveryMode::Simple)
+        .value("DISCOVERY_SERVER", dmw::DiscoveryMode::DiscoveryServer)
         .value("Simple", dmw::DiscoveryMode::Simple)
         .value("DiscoveryServer", dmw::DiscoveryMode::DiscoveryServer);
+
+    // --- Event / TimeJumpEvent / GuardCondition ---
+    py::enum_<dmw::EventType>(module, "EventType")
+        .value("LIVELINESS_CHANGED", dmw::EventType::LivelinessChanged)
+        .value("REQUESTED_DEADLINE_MISSED", dmw::EventType::RequestedDeadlineMissed)
+        .value("REQUESTED_INCOMPATIBLE_QOS", dmw::EventType::RequestedIncompatibleQos)
+        .value("MESSAGE_LOST", dmw::EventType::MessageLost)
+        .value("LIVELINESS_LOST", dmw::EventType::LivelinessLost)
+        .value("OFFERED_DEADLINE_MISSED", dmw::EventType::OfferedDeadlineMissed)
+        .value("OFFERED_INCOMPATIBLE_QOS", dmw::EventType::OfferedIncompatibleQos);
+
+    py::enum_<dmw::QosPolicyKind>(module, "QosPolicyKind")
+        .value("UNKNOWN", dmw::QosPolicyKind::Unknown)
+        .value("HISTORY", dmw::QosPolicyKind::History)
+        .value("RELIABILITY", dmw::QosPolicyKind::Reliability)
+        .value("DURABILITY", dmw::QosPolicyKind::Durability)
+        .value("DEADLINE", dmw::QosPolicyKind::Deadline)
+        .value("LIFESPAN", dmw::QosPolicyKind::Lifespan)
+        .value("LIVELINESS", dmw::QosPolicyKind::Liveliness);
+
+    py::class_<dmw::DeadlineMissedInfo>(module, "DeadlineMissedInfo")
+        .def_readonly("total_count", &dmw::DeadlineMissedInfo::total_count)
+        .def_readonly("total_count_change", &dmw::DeadlineMissedInfo::total_count_change);
+    py::class_<dmw::LivelinessLostInfo>(module, "LivelinessLostInfo")
+        .def_readonly("total_count", &dmw::LivelinessLostInfo::total_count)
+        .def_readonly("total_count_change", &dmw::LivelinessLostInfo::total_count_change);
+    py::class_<dmw::LivelinessChangedInfo>(module, "LivelinessChangedInfo")
+        .def_readonly("alive_count", &dmw::LivelinessChangedInfo::alive_count)
+        .def_readonly("not_alive_count", &dmw::LivelinessChangedInfo::not_alive_count)
+        .def_readonly("alive_count_change", &dmw::LivelinessChangedInfo::alive_count_change)
+        .def_readonly("not_alive_count_change", &dmw::LivelinessChangedInfo::not_alive_count_change);
+    py::class_<dmw::IncompatibleQosInfo>(module, "IncompatibleQosInfo")
+        .def_readonly("total_count", &dmw::IncompatibleQosInfo::total_count)
+        .def_readonly("total_count_change", &dmw::IncompatibleQosInfo::total_count_change)
+        .def_readonly("last_policy_kind", &dmw::IncompatibleQosInfo::last_policy_kind);
+    py::class_<dmw::MessageLostInfo>(module, "MessageLostInfo")
+        .def_readonly("total_count", &dmw::MessageLostInfo::total_count)
+        .def_readonly("total_count_change", &dmw::MessageLostInfo::total_count_change);
+
+    auto ev = py::class_<NativeEvent, NativeWaitable, std::shared_ptr<NativeEvent>>(module, "_Event");
+    ev.def("work_lease", [](NativeEvent& self) -> std::shared_ptr<WorkPin> {
+          return std::make_shared<TypedWorkPin<dmw::Event>>(self.backing()->work());
+      }, py::call_guard<py::gil_scoped_release>())
+      .def("dispatch_lease", &NativeEvent::pin_dispatch, py::call_guard<py::gil_scoped_release>())
+      .def("take", [](NativeEvent& self) -> py::object {
+          auto info = self.take();
+          if (!info) return py::none();
+          return std::visit([](const auto& v) { return py::cast(v); }, *info);
+      })
+      .def("take_with_pin", [](NativeEvent& self, const std::shared_ptr<DispatchPin>& pin) -> py::object {
+          auto info = self.take_with_pin(pin);
+          if (!info) return py::none();
+          return std::visit([](const auto& v) { return py::cast(v); }, *info);
+      })
+      .def("retire_binding", &NativeEvent::retire_binding);
+    bind_lifecycle(ev);
+
+    py::enum_<dmw::TimeJumpKind>(module, "TimeJumpKind")
+        .value("ACTIVATED", dmw::TimeJumpKind::Activated)
+        .value("DEACTIVATED", dmw::TimeJumpKind::Deactivated)
+        .value("FORWARD", dmw::TimeJumpKind::Forward)
+        .value("BACKWARD", dmw::TimeJumpKind::Backward);
+
+    py::class_<dmw::TimeJumpInfo>(module, "TimeJumpInfo")
+        .def_readonly("kind", &dmw::TimeJumpInfo::kind)
+        .def_readonly("previous", &dmw::TimeJumpInfo::previous)
+        .def_readonly("current", &dmw::TimeJumpInfo::current)
+        .def_readonly("revision", &dmw::TimeJumpInfo::revision)
+        .def_readonly("skipped", &dmw::TimeJumpInfo::skipped);
+
+    auto tje = py::class_<NativeTimeJumpEvent, NativeWaitable, std::shared_ptr<NativeTimeJumpEvent>>(
+        module, "_TimeJumpEvent");
+    tje.def(py::init<std::shared_ptr<NativeNode>>(), py::call_guard<py::gil_scoped_release>())
+       .def("work_lease", [](NativeTimeJumpEvent& self) -> std::shared_ptr<WorkPin> {
+           return std::make_shared<TypedWorkPin<dmw::TimeJumpEvent>>(self.backing()->work());
+       }, py::call_guard<py::gil_scoped_release>())
+       .def("dispatch_lease", &NativeTimeJumpEvent::pin_dispatch, py::call_guard<py::gil_scoped_release>())
+       .def("take", &NativeTimeJumpEvent::take, py::call_guard<py::gil_scoped_release>())
+       .def("take_with_pin", &NativeTimeJumpEvent::take_with_pin, py::call_guard<py::gil_scoped_release>())
+       .def("retire_binding", &NativeTimeJumpEvent::retire_binding);
+    bind_lifecycle(tje);
+
+    auto gc = py::class_<NativeGuardCondition, NativeWaitable, std::shared_ptr<NativeGuardCondition>>(
+        module, "_GuardCondition");
+    gc.def(py::init<std::shared_ptr<NativeContext>>(), py::call_guard<py::gil_scoped_release>())
+      .def("work_lease", [](NativeGuardCondition& self) -> std::shared_ptr<WorkPin> {
+          return std::make_shared<TypedWorkPin<dmw::GuardCondition>>(self.backing()->work());
+      }, py::call_guard<py::gil_scoped_release>())
+      .def("dispatch_lease", &NativeGuardCondition::pin_dispatch, py::call_guard<py::gil_scoped_release>())
+      .def("trigger", &NativeGuardCondition::trigger, py::call_guard<py::gil_scoped_release>())
+      .def("retire_binding", &NativeGuardCondition::retire_binding);
+    bind_lifecycle(gc);
 
     py::class_<dmw::NetworkEndpoint>(module, "NetworkEndpoint")
         .def(py::init<>())

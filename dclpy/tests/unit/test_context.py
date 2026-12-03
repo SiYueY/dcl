@@ -36,17 +36,23 @@ def test_node_close_rejects_operations_without_shutting_other_nodes():
 
 def test_parameter_batch_constraints_are_atomic():
     with Context(domain_id=213) as context:
-        node = Node("parameters", context=context)
+        node = context.create_node("parameters")
         node.declare_parameter("width", 0.04)
         read_only = ParameterDescriptor()
         read_only.read_only = True
         node.declare_parameter("identity", "robot", read_only)
-        with pytest.raises(InvalidStateError):
-            node.set_parameters_atomically([Parameter("width", 0.08), Parameter("identity", "other")])
+        post_events = []
+        handle = node.add_post_set_parameters_callback(post_events.append)
+        rejected = node.set_parameters_atomically([Parameter("width", 0.08), Parameter("identity", "other")])
+        assert not rejected.successful
         assert node.get_parameter("width").value == 0.04
-        changes = node.set_parameters_atomically([Parameter("width", 0.06)])
-        assert changes.changed_parameters[0].name == "width"
-        assert changes.changed_parameters[0].value == 0.06
+        committed = node.set_parameters_atomically([Parameter("width", 0.06)])
+        assert committed.successful
+        assert node.get_parameter("width").value == 0.06
+        assert len(post_events) == 1
+        assert post_events[0].changed_parameters[0].name == "width"
+        assert post_events[0].changed_parameters[0].value == 0.06
+        handle.close()
 
 
 def test_native_errors_preserve_expected_exception_class():

@@ -79,12 +79,20 @@ def _make_value(value: Any, kind: ParameterType | None) -> _native._ParameterVal
 class Parameter:
     Type = ParameterType
 
-    def __init__(self, name: str, value: Any = None, *, type_: ParameterType | None = None) -> None:
+    def __init__(
+        self,
+        name: str,
+        value: Any = None,
+        *,
+        parameter_type: ParameterType | None = None,
+        type_: ParameterType | None = None,
+    ) -> None:
         if not isinstance(name, str):
             raise InvalidArgumentError("Parameter name must be a string")
+        resolved_type = parameter_type if parameter_type is not None else type_
         self._native = _native._Parameter()
         self._native.name = name
-        self._native.value = _make_value(value, type_)
+        self._native.value = _make_value(value, resolved_type)
 
     @classmethod
     def _from_native(cls, value: _native._Parameter) -> Parameter:
@@ -106,16 +114,42 @@ class Parameter:
 
 
 @dataclass(frozen=True)
+class SetParameterResult:
+    successful: bool
+    reason: str = ""
+
+
+class ParameterCallbackHandle:
+    """Handle returned by Node.add_{on,post}_set_parameters_callback()."""
+
+    def __init__(self, unregister_fn: Any) -> None:
+        self._unregister = unregister_fn
+        self._closed = False
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            fn = self._unregister
+            self._unregister = None
+            if fn is not None:
+                fn()
+
+
+@dataclass(frozen=True)
 class ParameterChangeSet:
     new_parameters: tuple[Parameter, ...]
     changed_parameters: tuple[Parameter, ...]
     deleted_parameters: tuple[Parameter, ...]
+    revision: int = 0
 
     @classmethod
     def _from_native(cls, change: _native._ParameterChangeSet) -> ParameterChangeSet:
-        return cls(*(tuple(Parameter._from_native(value) for value in group)
-                     for group in (change.new_parameters, change.changed_parameters,
-                                   change.deleted_parameters)))
+        return cls(
+            *(tuple(Parameter._from_native(value) for value in group)
+              for group in (change.new_parameters, change.changed_parameters,
+                            change.deleted_parameters)),
+            revision=int(getattr(change, "revision", 0)),
+        )
 
 
 def _normalize_node_fqn(node_name: str) -> str:
@@ -199,7 +233,7 @@ def _flatten_ros_parameters(mapping: dict[str, Any], prefix: str = "") -> dict[s
     return out
 
 
-def load_parameter_file(path: str, node_fqn: str) -> list[Parameter]:
+def load_parameter_file(path: str, node_fqn: str) -> tuple[Parameter, ...]:
     """Load ROS 2 parameter YAML for normalized node_fqn (/** merged then exact fqn)."""
     import pathlib
     import yaml
@@ -208,7 +242,7 @@ def load_parameter_file(path: str, node_fqn: str) -> list[Parameter]:
     fqn = _normalize_node_fqn(node_fqn)
     raw = yaml.safe_load(pathlib.Path(path).read_text(encoding="utf-8"))
     if raw is None:
-        return []
+        return ()
     if not isinstance(raw, dict):
         raise InvalidArgumentError("Parameter YAML root must be a mapping")
 
@@ -233,7 +267,7 @@ def load_parameter_file(path: str, node_fqn: str) -> list[Parameter]:
         if val is None:
             raise UnsupportedError(f"Unsupported null parameter value for '{name}'")
         params.append(Parameter(name, val))
-    return params
+    return tuple(params)
 
 
 def format_parameter_file(node_fqn: str, parameters: list[Parameter]) -> str:
@@ -259,33 +293,41 @@ class AsyncParametersClient:
 
     def __init__(self, node: Any, remote_node_name: str) -> None:
         from rcl_interfaces_dclpy import msg as rcl_msg, srv as rcl_srv
+        from .qos import qos_profile_parameters
 
         self._node = node
+        self.context = node.context
+        self._closed = False
         self._remote = _normalize_node_fqn(remote_node_name)
         self._rcl_msg = rcl_msg
         self._rcl_srv = rcl_srv
         self._list_client = node.create_client(
-            rcl_srv.ListParameters, f"{self._remote}/list_parameters"
+            rcl_srv.ListParameters, f"{self._remote}/list_parameters", qos_profile=qos_profile_parameters
         )
         self._get_client = node.create_client(
-            rcl_srv.GetParameters, f"{self._remote}/get_parameters"
+            rcl_srv.GetParameters, f"{self._remote}/get_parameters", qos_profile=qos_profile_parameters
         )
         self._get_types_client = node.create_client(
-            rcl_srv.GetParameterTypes, f"{self._remote}/get_parameter_types"
+            rcl_srv.GetParameterTypes, f"{self._remote}/get_parameter_types", qos_profile=qos_profile_parameters
         )
         self._set_client = node.create_client(
-            rcl_srv.SetParameters, f"{self._remote}/set_parameters"
+            rcl_srv.SetParameters, f"{self._remote}/set_parameters", qos_profile=qos_profile_parameters
         )
         self._set_atomic_client = node.create_client(
-            rcl_srv.SetParametersAtomically, f"{self._remote}/set_parameters_atomically"
+            rcl_srv.SetParametersAtomically,
+            f"{self._remote}/set_parameters_atomically",
+            qos_profile=qos_profile_parameters,
         )
         self._describe_client = node.create_client(
-            rcl_srv.DescribeParameters, f"{self._remote}/describe_parameters"
+            rcl_srv.DescribeParameters, f"{self._remote}/describe_parameters", qos_profile=qos_profile_parameters
         )
 
     @property
     def remote_node_name(self) -> str:
         return self._remote
+
+    def wait_for_service(self, timeout_sec: float | None = None) -> bool:
+        return self.wait_for_services(timeout_sec=timeout_sec)
 
     def wait_for_services(self, timeout_sec: float | None = None) -> bool:
         import time
@@ -305,39 +347,40 @@ class AsyncParametersClient:
         return True
 
     def list_parameters(
-        self, prefixes: list[str] | None = None, depth: int = 0
+        self, prefixes: Any = (), depth: int = 0
     ) -> Any:
         req = self._rcl_srv.ListParameters.Request()
-        req.prefixes = list(prefixes or [])
+        req.prefixes = list(prefixes or ())
         req.depth = int(depth)
         return self._list_client.call_async(req)
 
-    def get_parameters(self, names: list[str]) -> Any:
+    def get_parameters(self, names: Any) -> Any:
         req = self._rcl_srv.GetParameters.Request()
         req.names = list(names)
         return self._get_client.call_async(req)
 
-    def get_parameter_types(self, names: list[str]) -> Any:
+    def get_parameter_types(self, names: Any) -> Any:
         req = self._rcl_srv.GetParameterTypes.Request()
         req.names = list(names)
         return self._get_types_client.call_async(req)
 
-    def set_parameters(self, parameters: list[Parameter]) -> Any:
+    def set_parameters(self, parameters: Any) -> Any:
         req = self._rcl_srv.SetParameters.Request()
         req.parameters = [_param_to_ros_msg(p, self._rcl_msg) for p in parameters]
         return self._set_client.call_async(req)
 
-    def set_parameters_atomically(self, parameters: list[Parameter]) -> Any:
+    def set_parameters_atomically(self, parameters: Any) -> Any:
         req = self._rcl_srv.SetParametersAtomically.Request()
         req.parameters = [_param_to_ros_msg(p, self._rcl_msg) for p in parameters]
         return self._set_atomic_client.call_async(req)
 
-    def describe_parameters(self, names: list[str]) -> Any:
+    def describe_parameters(self, names: Any) -> Any:
         req = self._rcl_srv.DescribeParameters.Request()
         req.names = list(names)
         return self._describe_client.call_async(req)
 
     def close(self) -> None:
+        self._closed = True
         for client in (
             self._list_client,
             self._get_client,
@@ -348,36 +391,119 @@ class AsyncParametersClient:
         ):
             client.close()
 
+    def is_closed(self) -> bool:
+        return self._closed
+
+    def wait_closed(self, timeout: float | None = None) -> bool:
+        import time
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
+        for client in (
+            self._list_client,
+            self._get_client,
+            self._get_types_client,
+            self._set_client,
+            self._set_atomic_client,
+            self._describe_client,
+        ):
+            rem = None if deadline is None else max(0.0, deadline - time.monotonic())
+            if not client.wait_closed(rem):
+                return False
+        return True
+
+    def shutdown_info(self) -> Any:
+        return self.context.shutdown_info()
+
+
+class ParameterEventPublisher:
+    """Publishes rcl_interfaces/msg/ParameterEvent on /parameter_events for a Node."""
+
+    def __init__(self, node: Any) -> None:
+        from rcl_interfaces_dclpy import msg as rcl_msg
+        from .qos import qos_profile_parameter_events
+
+        self._node = node
+        self._rcl_msg = rcl_msg
+        self._pub = node.create_publisher(
+            rcl_msg.ParameterEvent, "/parameter_events", qos_profile_parameter_events
+        )
+
+    def publish_change_set(self, changes: ParameterChangeSet) -> None:
+        if self._pub.is_closed():
+            return
+        if not (changes.new_parameters or changes.changed_parameters or changes.deleted_parameters):
+            return
+        ev = self._rcl_msg.ParameterEvent()
+        try:
+            now = self._node.get_clock().now()
+            ev.stamp.sec = int(now.nanoseconds // 1_000_000_000)
+            ev.stamp.nanosec = int(now.nanoseconds % 1_000_000_000)
+        except Exception:
+            pass
+        ev.node = self._node.get_fully_qualified_name()
+        ev.new_parameters = [_param_to_ros_msg(p, self._rcl_msg) for p in changes.new_parameters]
+        ev.changed_parameters = [_param_to_ros_msg(p, self._rcl_msg) for p in changes.changed_parameters]
+        ev.deleted_parameters = [_param_to_ros_msg(p, self._rcl_msg) for p in changes.deleted_parameters]
+        try:
+            self._pub.publish(ev)
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        self._pub.close()
+
 
 class ParameterServices:
     """Expose a DCLPY Node's ParameterStore over the six standard ROS 2 parameter services."""
 
     def __init__(self, node: Any) -> None:
         from rcl_interfaces_dclpy import msg as rcl_msg, srv as rcl_srv
+        from .qos import qos_profile_parameters
 
         self._node = node
         self._rcl_msg = rcl_msg
+        existing = getattr(node, "_parameter_services", None)
+        if existing is not None:
+            self._services = list(existing._services)
+            self._owns_services = False
+            return
+        self._owns_services = True
         fqn = _normalize_node_fqn(node.get_fully_qualified_name())
         self._services = [
             node.create_service(
-                rcl_srv.ListParameters, f"{fqn}/list_parameters", self._on_list
+                rcl_srv.ListParameters,
+                f"{fqn}/list_parameters",
+                self._on_list,
+                qos_profile=qos_profile_parameters,
             ),
             node.create_service(
-                rcl_srv.GetParameters, f"{fqn}/get_parameters", self._on_get
+                rcl_srv.GetParameters,
+                f"{fqn}/get_parameters",
+                self._on_get,
+                qos_profile=qos_profile_parameters,
             ),
             node.create_service(
-                rcl_srv.GetParameterTypes, f"{fqn}/get_parameter_types", self._on_get_types
+                rcl_srv.GetParameterTypes,
+                f"{fqn}/get_parameter_types",
+                self._on_get_types,
+                qos_profile=qos_profile_parameters,
             ),
             node.create_service(
-                rcl_srv.SetParameters, f"{fqn}/set_parameters", self._on_set
+                rcl_srv.SetParameters,
+                f"{fqn}/set_parameters",
+                self._on_set,
+                qos_profile=qos_profile_parameters,
             ),
             node.create_service(
                 rcl_srv.SetParametersAtomically,
                 f"{fqn}/set_parameters_atomically",
                 self._on_set_atomic,
+                qos_profile=qos_profile_parameters,
             ),
             node.create_service(
-                rcl_srv.DescribeParameters, f"{fqn}/describe_parameters", self._on_describe
+                rcl_srv.DescribeParameters,
+                f"{fqn}/describe_parameters",
+                self._on_describe,
+                qos_profile=qos_profile_parameters,
             ),
         ]
 
@@ -417,9 +543,9 @@ class ParameterServices:
             sr = self._rcl_msg.SetParametersResult()
             try:
                 param = _ros_value_to_param(item.name, item.value)
-                self._node.set_parameters_atomically([param])
-                sr.successful = True
-                sr.reason = ""
+                r = self._node.set_parameters_atomically([param])
+                sr.successful = bool(r.successful)
+                sr.reason = str(r.reason)
             except Exception as exc:
                 sr.successful = False
                 sr.reason = str(exc)
@@ -430,9 +556,9 @@ class ParameterServices:
     def _on_set_atomic(self, req: Any, resp: Any) -> Any:
         try:
             params = [_ros_value_to_param(item.name, item.value) for item in req.parameters]
-            self._node.set_parameters_atomically(params)
-            resp.result.successful = True
-            resp.result.reason = ""
+            r = self._node.set_parameters_atomically(params)
+            resp.result.successful = bool(r.successful)
+            resp.result.reason = str(r.reason)
         except Exception as exc:
             resp.result.successful = False
             resp.result.reason = str(exc)
@@ -458,5 +584,6 @@ class ParameterServices:
         return resp
 
     def close(self) -> None:
-        for srv in self._services:
-            srv.close()
+        if getattr(self, "_owns_services", True):
+            for srv in self._services:
+                srv.close()

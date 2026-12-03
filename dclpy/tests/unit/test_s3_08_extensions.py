@@ -212,7 +212,7 @@ def test_observability_facade_disabled_and_enabled():
     # 1. Disabled by default -> empty targets & NOT_ENABLED/UNSUPPORTED
     ctx = Context(domain_id=204, runtime_mode=RuntimeMode.DDS)
     try:
-        assert ctx.metric_targets(MetricKind.DATA_COUNT) == []
+        assert ctx.metric_targets(MetricKind.DATA_COUNT) == ()
         q = MetricQuery()
         q.kind = MetricKind.DATA_COUNT
         q.window_sec = 1.0
@@ -233,7 +233,7 @@ def test_observability_facade_disabled_and_enabled():
         pub = node.create_publisher(String, "/s308_obs_topic", 10)
         pub.publish(String(data="ping"))
         targets = ctx2.metric_targets(MetricKind.DATA_COUNT)
-        assert isinstance(targets, list)
+        assert isinstance(targets, tuple)
         if targets:
             q = MetricQuery()
             q.kind = MetricKind.DATA_COUNT

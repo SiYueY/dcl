@@ -1,16 +1,19 @@
 """Topic publication with a private snapshot taken before releasing the GIL."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from . import _dclpy as _native
 from ._entity import Entity
-from .qos import QoSProfile, _profile
+from .event import Event, EventType
+from .qos import Qos, QoSProfile, _profile
 
 
 class Publisher(Entity):
     _dispatch_kind = "publisher"
-    def __init__(self, node: Any, message_type: type, topic: str, qos: QoSProfile | int) -> None:
+
+    def __init__(self, node: Any, message_type: type, topic: str, qos: Qos | QoSProfile | int) -> None:
         node._check_open()
         self.message_type = message_type
         self.topic_name = topic
@@ -33,5 +36,30 @@ class Publisher(Entity):
             raise InvalidStateError("publish_async requires an attached executor")
         return owner._submit_publish(self, snapshot)
 
+    def actual_qos(self) -> Qos:
+        self._check_open()
+        return Qos._from_native(self._native.actual_qos())
+
     def get_actual_qos(self) -> QoSProfile:
+        self._check_open()
         return QoSProfile._from_native(self._native.actual_qos())
+
+    def wait_for_all_acked(self, timeout_sec: float | None = None) -> bool:
+        self._check_open()
+        return bool(self._native.wait_for_all_acked(timeout_sec))
+
+    def assert_liveliness(self) -> None:
+        self._check_open()
+        self._native.assert_liveliness()
+
+    def matched_subscriber_count(self) -> int:
+        self._check_open()
+        return int(self._native.matched_subscriber_count())
+
+    def create_event(self, event_type: EventType, callback: Callable[[Any], Any]) -> Event:
+        self._check_open()
+        native_ev = self._native.create_event(event_type)
+        return Event(self.node, native_ev, callback)
+
+
+__all__ = ["Publisher"]

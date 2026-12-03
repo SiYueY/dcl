@@ -1,3 +1,4 @@
+#include "event.hpp"
 #include "module.hpp"
 #include "topic.hpp"
 #include <pybind11/stl.h>
@@ -51,6 +52,13 @@ void bind_subscription(py::module_& module) {
         .def("retire_binding", &NativeSubscription::retire_binding)
         .def("actual_qos", [](NativeSubscription& self) {
             return unwrap(self.backing()->operation()->actual_qos());
+        }, py::call_guard<py::gil_scoped_release>())
+        .def("matched_publisher_count", [](NativeSubscription& self) {
+            return unwrap(self.backing()->operation()->matched_publisher_count());
+        }, py::call_guard<py::gil_scoped_release>())
+        .def("create_event", [](NativeSubscription& self, dmw::EventType event_type) {
+            return std::make_shared<NativeEvent>(
+                self.context(), unwrap(self.backing()->operation()->create_event(event_type)));
         }, py::call_guard<py::gil_scoped_release>());
     bind_lifecycle(subscriber);
 }

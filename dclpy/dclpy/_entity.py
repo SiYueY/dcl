@@ -41,6 +41,15 @@ class Entity:
 
     destroy = close
 
+    def is_closed(self) -> bool:
+        with self._lock:
+            if self._closing:
+                return True
+        return self._native.state == _native._EntityState.CLOSED
+
+    def shutdown_info(self) -> Any:
+        return self.context.shutdown_info()
+
     def wait_closed(self, timeout: float | None = None) -> bool:
         closed = self._native.wait_closed(timeout)
         if closed:

@@ -13,11 +13,28 @@ void bind_context(py::module_& module) {
     module.def("_parse_arguments", [](const std::vector<std::string>& arguments) {
         return unwrap(dmw::parse_arguments(arguments));
     });
+    py::class_<dmw::FastDdsProfileRef>(module, "FastDdsProfileRef")
+        .def(py::init<>())
+        .def(py::init([](std::string xml_path, std::string participant_profile) {
+            return dmw::FastDdsProfileRef{std::move(xml_path), std::move(participant_profile)};
+        }), py::arg("xml_path"), py::arg("participant_profile"))
+        .def_readwrite("xml_path", &dmw::FastDdsProfileRef::xml_path)
+        .def_readwrite("participant_profile", &dmw::FastDdsProfileRef::participant_profile);
+    py::class_<dmw::DeploymentOptions>(module, "DeploymentOptions")
+        .def(py::init<>())
+        .def_readwrite("profile", &dmw::DeploymentOptions::profile)
+        .def_readwrite("transport", &dmw::DeploymentOptions::transport)
+        .def_readwrite("interface_allowlist", &dmw::DeploymentOptions::interface_allowlist)
+        .def_readwrite("initial_peers", &dmw::DeploymentOptions::initial_peers)
+        .def_readwrite("discovery", &dmw::DeploymentOptions::discovery)
+        .def_readwrite("discovery_servers", &dmw::DeploymentOptions::discovery_servers);
     py::class_<dmw::ContextOptions>(module, "_ContextOptions")
         .def(py::init<>()).def_readwrite("domain_id", &dmw::ContextOptions::domain_id)
         .def_readwrite("participant_name", &dmw::ContextOptions::participant_name)
         .def_readwrite("runtime_mode", &dmw::ContextOptions::runtime_mode)
         .def_readwrite("arguments", &dmw::ContextOptions::arguments)
+        .def_readwrite("deployment", &dmw::ContextOptions::deployment)
+        .def_readwrite("native_limits", &dmw::ContextOptions::native_limits)
         .def_readwrite("extension_resources", &dmw::ContextOptions::extension_resources)
         .def_readwrite("observability", &dmw::ContextOptions::observability);
     py::class_<NativeContext, std::shared_ptr<NativeContext>>(module, "_Context")
@@ -43,7 +60,8 @@ void bind_context(py::module_& module) {
         .def_readwrite("namespace", &dmw::NodeOptions::node_namespace)
         .def_readwrite("arguments", &dmw::NodeOptions::arguments)
         .def_readwrite("use_global_arguments", &dmw::NodeOptions::use_global_arguments)
-        .def_readwrite("allow_undeclared_parameters", &dmw::NodeOptions::allow_undeclared_parameters);
+        .def_readwrite("allow_undeclared_parameters", &dmw::NodeOptions::allow_undeclared_parameters)
+        .def_readwrite("parameter_overrides", &dmw::NodeOptions::parameter_overrides);
     auto node = py::class_<NativeNode, std::shared_ptr<NativeNode>>(module, "_Node");
     node.def(py::init<std::shared_ptr<NativeContext>, const dmw::NodeOptions&>(),
              py::call_guard<py::gil_scoped_release>())
@@ -55,7 +73,10 @@ void bind_context(py::module_& module) {
         })
         .def_property_readonly("fully_qualified_name", [](NativeNode& self) {
             return std::string(self.backing()->operation()->fully_qualified_name());
-        });
+        })
+        .def("ros_clock", [](const std::shared_ptr<NativeNode>& self) {
+            return std::make_shared<NativeClock>(self);
+        }, py::call_guard<py::gil_scoped_release>());
     bind_lifecycle(node);
     py::enum_<dmw::ClockType>(module, "ClockType")
         .value("SYSTEM_TIME", dmw::ClockType::System)

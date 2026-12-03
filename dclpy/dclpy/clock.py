@@ -31,15 +31,34 @@ class Time:
         value.clock_type = self.clock_type.value
         return value
 
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Time):
+            return NotImplemented
+        return self.nanoseconds == other.nanoseconds and self.clock_type == other.clock_type
+
+    def __repr__(self) -> str:
+        return f"TimePoint(nanoseconds={self.nanoseconds}, clock_type={self.clock_type!r})"
+
+
+TimePoint = Time
+
 
 class Clock:
-    def __init__(self, context: Any, clock_type: ClockType = ClockType.SYSTEM) -> None:
+    def __init__(
+        self,
+        context: Any,
+        clock_type: ClockType = ClockType.SYSTEM,
+        *,
+        _native_clock: Any = None,
+    ) -> None:
         context._check_open()
         if not isinstance(clock_type, ClockType):
             raise TypeError("clock_type must be a ClockType")
         self.context = context
         self.clock_type = clock_type
-        self._native = _native._Clock(context._native, clock_type.value)
+        self._native = (
+            _native_clock if _native_clock is not None else _native._Clock(context._native, clock_type.value)
+        )
         self._closing = False
 
     def _check_open(self) -> None:
@@ -47,9 +66,9 @@ class Clock:
         if self._closing:
             raise EntityClosedError("Clock is closing")
 
-    def now(self) -> Time:
+    def now(self) -> TimePoint:
         self._check_open()
-        return Time._from_native(self._native.now())
+        return TimePoint._from_native(self._native.now())
 
     def enable_ros_time_override(self, enabled: bool) -> None:
         self._check_open()
@@ -57,15 +76,14 @@ class Clock:
             raise TypeError("enabled must be bool")
         self._native.enable_ros_time_override(enabled)
 
-    def set_ros_time(self, value: Time) -> None:
+    def set_ros_time(self, value: TimePoint) -> None:
         self._check_open()
         if not isinstance(value, Time):
-            raise TypeError("value must be a Time")
+            raise TypeError("value must be a TimePoint")
         if value.clock_type is not ClockType.ROS:
-            raise TypeError("ROS time override requires a ROS clock Time")
+            raise TypeError("ROS time override requires a ROS clock TimePoint")
         self._native.set_ros_time(value._to_native())
 
-    @property
     def ros_time_override_enabled(self) -> bool:
         self._check_open()
         return self._native.ros_time_override_enabled()
@@ -73,6 +91,12 @@ class Clock:
     def close(self) -> None:
         self._closing = True
         self._native.close()
+
+    def is_closed(self) -> bool:
+        return self._closing or self._native.state == _native._EntityState.CLOSED
+
+    def shutdown_info(self) -> Any:
+        return self.context.shutdown_info()
 
     def wait_closed(self, timeout: float | None = None) -> bool:
         return self._native.wait_closed(timeout)

@@ -57,6 +57,10 @@ void bind_timer(py::module_ &module) {
   py::class_<dmw::TimerInfo>(module, "TimerInfo")
       .def_readonly("expected_call_time", &dmw::TimerInfo::expected_call_time)
       .def_readonly("actual_call_time", &dmw::TimerInfo::actual_call_time)
+      .def_property_readonly("elapsed_since_last_call",
+                             [](const dmw::TimerInfo &value) {
+                               return value.elapsed_since_last_call.count();
+                             })
       .def_property_readonly("elapsed_since_last_call_ns",
                              [](const dmw::TimerInfo &value) {
                                return value.elapsed_since_last_call.count();

@@ -43,9 +43,26 @@ void bind_qos(py::module_ &module) {
           throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidState,
                                              "QoS duration is not finite"));
         return value.value().count();
+      })
+      .def_property_readonly("value", [](const dmw::QosDuration &value) {
+        if (value.kind() != dmw::QosDuration::Kind::Finite)
+          throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidState,
+                                             "QoS duration is not finite"));
+        return value.value().count();
       });
+  py::enum_<dmw::QosCompatibility>(module, "QosCompatibility")
+      .value("COMPATIBLE", dmw::QosCompatibility::Compatible)
+      .value("WARNING", dmw::QosCompatibility::Warning)
+      .value("INCOMPATIBLE", dmw::QosCompatibility::Incompatible);
+  py::class_<dmw::QosCompatibilityResult>(module, "QosCompatibilityResult")
+      .def_readonly("compatibility", &dmw::QosCompatibilityResult::compatibility)
+      .def_readonly("reason", &dmw::QosCompatibilityResult::reason);
+  module.def("_check_qos_compatibility", &dmw::check_qos_compatibility);
   py::class_<dmw::Qos>(module, "_Qos")
       .def(py::init<>())
+      .def_static("keep_last",
+                  [](std::size_t depth) { return unwrap(dmw::Qos::keep_last(depth)); })
+      .def_static("system_default", &dmw::Qos::system_default)
       .def_static("ros2_default", &dmw::Qos::ros2_default)
       .def_static("services_default", &dmw::Qos::ros2_services_default)
       .def_static("sensor_data", &dmw::Qos::ros2_sensor_data)

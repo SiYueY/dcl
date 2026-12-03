@@ -219,7 +219,7 @@ class ToolSession:
         return self.context.graph_snapshot()
 
 
-def qos_to_dict(qos: dclpy.QoSProfile) -> dict[str, Any]:
+def qos_to_dict(qos: Any) -> dict[str, Any]:
     def _dur(d: Any) -> dict[str, Any]:
         kind_name = d.kind.name.lower()
         if kind_name == "finite":
@@ -228,15 +228,37 @@ def qos_to_dict(qos: dclpy.QoSProfile) -> dict[str, Any]:
             return {"kind": "infinite"}
         return {"kind": "system_default"}
 
+    if callable(getattr(qos, "history", None)):
+        hist = qos.history()
+        hist_kind = hist.kind.name.lower()
+        hist_depth = int(hist.depth)
+        rel = qos.reliability().name.lower()
+        dur = qos.durability().name.lower()
+        liv = qos.liveliness().name.lower()
+        lease = _dur(qos.liveliness_lease_duration())
+        deadline = _dur(qos.deadline())
+        lifespan = _dur(qos.lifespan())
+        blocking = _dur(qos.max_blocking_time())
+    else:
+        hist_kind = qos.history.name.lower()
+        hist_depth = int(qos.depth)
+        rel = qos.reliability.name.lower()
+        dur = qos.durability.name.lower()
+        liv = qos.liveliness.name.lower()
+        lease = _dur(qos.liveliness_lease_duration)
+        deadline = _dur(qos.deadline)
+        lifespan = _dur(qos.lifespan)
+        blocking = _dur(qos.max_blocking_time)
+
     return {
-        "history": {"kind": qos.history.name.lower(), "depth": int(qos.depth)},
-        "reliability": qos.reliability.name.lower(),
-        "durability": qos.durability.name.lower(),
+        "history": {"kind": hist_kind, "depth": hist_depth},
+        "reliability": rel,
+        "durability": dur,
         "liveliness": {
-            "kind": qos.liveliness.name.lower(),
-            "lease_duration": _dur(qos.liveliness_lease_duration),
+            "kind": liv,
+            "lease_duration": lease,
         },
-        "deadline": _dur(qos.deadline),
-        "lifespan": _dur(qos.lifespan),
-        "max_blocking_time": _dur(qos.max_blocking_time),
+        "deadline": deadline,
+        "lifespan": lifespan,
+        "max_blocking_time": blocking,
     }

@@ -13,7 +13,7 @@ from typing import Any
 from . import _dclpy as _native
 from .context import Context, _timeout
 from .exceptions import (AlreadyRegisteredError, BusyError, ContextShutdownError,
-                         ExecutorStoppedError, InvalidStateError)
+                         ExecutorStoppedError, InvalidStateError, NotRegisteredError)
 from .future import Future
 
 _LOGGER = logging.getLogger(__name__)
@@ -428,7 +428,10 @@ class SingleThreadedExecutor:
         for record in closing:
             with self._lock:
                 if record.registration is not None:
-                    self._wait_set.remove(record.registration)
+                    try:
+                        self._wait_set.remove(record.registration)
+                    except NotRegisteredError:
+                        pass
                     self._registrations.pop(record.registration, None)
                     record.registration = None
             if record.entity._native.state == _native._EntityState.CLOSED:
@@ -449,10 +452,11 @@ class SingleThreadedExecutor:
     def _is_managed_current_task(self) -> bool:
         return False
 
-    def spin_once(self, timeout_sec: float | None = None) -> None:
+    def spin_once(self, timeout_sec: float | None = None) -> bool:
         timeout_sec = _timeout(timeout_sec)
         if not self._spin_lock.acquire(blocking=False):
             raise BusyError("Executor already has a spin/control owner")
+        did_work = False
         try:
             with self._lock:
                 if self._state is ExecutorState.STOPPED:
@@ -463,7 +467,7 @@ class SingleThreadedExecutor:
             self._control()
             if self.state is ExecutorState.STOPPING:
                 self._drain_shutdown()
-                return
+                return False
             batch = self._wait_set.wait(timeout_sec)
             try:
                 for ready in batch.entries:
@@ -474,6 +478,7 @@ class SingleThreadedExecutor:
                         raise InvalidStateError("Ready batch has a stale owner generation")
                     if not admitted or not self.context.ok() or record.entity._closing:
                         continue
+                    did_work = True
                     if record.entity._dispatch_kind == "client":
                         record.entity._take_response(ready.pin)
                         continue
@@ -511,6 +516,7 @@ class SingleThreadedExecutor:
             self._control()
             if self.state is ExecutorState.STOPPING:
                 self._drain_shutdown()
+            return did_work
         finally:
             self._spin_thread = None
             self._spin_lock.release()
@@ -518,6 +524,27 @@ class SingleThreadedExecutor:
     def spin(self) -> None:
         while self.state is not ExecutorState.STOPPED:
             self.spin_once()
+
+    def wake(self) -> None:
+        self._wait_set.wake()
+
+    def spin_until_future_complete(
+        self, future: Future[Any], timeout_sec: float | None = None
+    ) -> bool:
+        timeout = _timeout(timeout_sec)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not future.done():
+            if self.state is ExecutorState.STOPPED or not self.context.ok():
+                return future.done()
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return future.done()
+                step = min(remaining, 0.05)
+            else:
+                step = 0.05
+            self.spin_once(timeout_sec=step)
+        return True
 
     def _request_shutdown(self, *, cause: BaseException | None, cancel_tasks: bool) -> None:
         with self._lock:
