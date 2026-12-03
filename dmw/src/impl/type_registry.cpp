@@ -1,7 +1,9 @@
 #include "impl/type_registry.hpp"
 
 #include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <utility>
 
@@ -133,7 +135,10 @@ void TypeRegistry::observe_static_type(const MessageType& type) noexcept {
         if (shutdown_) return;
         Entry* existing = find_matching_entry_locked(id);
         if (!existing) {
-            if (entries_.size() >= runtime_->policy().max_type_registry_entries) return;
+            if (entries_.size() >= runtime_->policy().max_type_registry_entries) {
+                runtime_->note_resolution_failure();
+                return;
+            }
             const std::string key = make_entry_key(id);
             auto [it, inserted] = entries_.emplace(key, Entry{});
             (void)inserted;
@@ -161,7 +166,13 @@ void TypeRegistry::observe_static_type(const MessageType& type) noexcept {
             existing->complete_object = *complete_obj;
         }
         cv_.notify_all();
+    } catch (const std::exception& e) {
+        if (runtime_) runtime_->note_resolution_failure();
+        std::fprintf(stderr, "[dmw::TypeRegistry] observe_static_type error: %s\n", e.what());
     } catch (...) {
+        if (runtime_) runtime_->note_resolution_failure();
+        std::fprintf(
+            stderr, "[dmw::TypeRegistry] observe_static_type error: unknown exception\n");
     }
 }
 
@@ -173,7 +184,10 @@ void TypeRegistry::observe_discovered_type(
         if (shutdown_) return;
         Entry* existing = find_matching_entry_locked(identity);
         if (!existing) {
-            if (entries_.size() >= runtime_->policy().max_type_registry_entries) return;
+            if (entries_.size() >= runtime_->policy().max_type_registry_entries) {
+                runtime_->note_resolution_failure();
+                return;
+            }
             const std::string key = make_entry_key(identity);
             auto [it, inserted] = entries_.emplace(key, Entry{});
             (void)inserted;
@@ -202,7 +216,13 @@ void TypeRegistry::observe_discovered_type(
             existing->remote_info = *info;
         }
         cv_.notify_all();
+    } catch (const std::exception& e) {
+        if (runtime_) runtime_->note_resolution_failure();
+        std::fprintf(stderr, "[dmw::TypeRegistry] observe_discovered_type error: %s\n", e.what());
     } catch (...) {
+        if (runtime_) runtime_->note_resolution_failure();
+        std::fprintf(
+            stderr, "[dmw::TypeRegistry] observe_discovered_type error: unknown exception\n");
     }
 }
 
