@@ -159,5 +159,26 @@ DCLCPP_PUBLIC void register_interface_provider(
     std::string canonical_name, int kind, std::string provider_id,
     std::optional<std::string> schema_digest);
 
+// Runtime parameter type-support hook registered by libdclcpp_rcl_interfaces_dcl
+// (keeps libdclcpp.so DT_NEEDED completely free of Fast DDS / Fast CDR).
+struct ParameterTypeSupportProvider {
+    std::function<Result<dmw::ServiceType>()> get_parameters;
+    std::function<Result<dmw::ServiceType>()> get_parameter_types;
+    std::function<Result<dmw::ServiceType>()> describe_parameters;
+    std::function<Result<dmw::ServiceType>()> list_parameters;
+    std::function<Result<dmw::ServiceType>()> set_parameters;
+    std::function<Result<dmw::ServiceType>()> set_parameters_atomically;
+    std::function<Result<dmw::MessageType>()> parameter_event;
+    std::function<Result<std::size_t>(const void*)> measure_get_parameters_req;
+    std::function<Result<std::size_t>(const void*)> measure_get_parameter_types_req;
+    std::function<Result<std::size_t>(const void*)> measure_describe_parameters_req;
+    std::function<Result<std::size_t>(const void*)> measure_list_parameters_req;
+    std::function<Result<std::size_t>(const void*)> measure_set_parameters_req;
+    std::function<Result<std::size_t>(const void*)> measure_set_parameters_atomically_req;
+    std::function<Result<std::size_t>(const void*)> measure_parameter_event;
+};
+
+DCLCPP_PUBLIC void register_parameter_type_support_provider(ParameterTypeSupportProvider provider);
+
 }  // namespace api_private
 }  // namespace dclcpp

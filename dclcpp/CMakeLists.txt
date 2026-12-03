@@ -47,9 +47,52 @@ target_link_libraries(dclcpp
     PUBLIC
         dmw::dmw
         rcl_interfaces::rcl_interfaces__rosidl_generator_cpp
+    PRIVATE
+        ${CMAKE_DL_LIBS}
 )
 
 target_compile_options(dclcpp PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+option(DCLCPP_BUILD_STANDARD_PROVIDERS "Generate and build official C++ ROSIDL type-support providers" ON)
+set(DCLCPP_HAS_STANDARD_PROVIDERS FALSE)
+if(DCLCPP_BUILD_STANDARD_PROVIDERS)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    set(_dclcpp_ros_prefixes "")
+    if(DEFINED ENV{AMENT_PREFIX_PATH} AND NOT "$ENV{AMENT_PREFIX_PATH}" STREQUAL "")
+        string(REPLACE ":" ";" _ament_list "$ENV{AMENT_PREFIX_PATH}")
+        list(APPEND _dclcpp_ros_prefixes ${_ament_list})
+    endif()
+    list(APPEND _dclcpp_ros_prefixes ${CMAKE_PREFIX_PATH})
+    if(DEFINED ENV{ROS_DISTRO} AND EXISTS "/opt/ros/$ENV{ROS_DISTRO}")
+        list(APPEND _dclcpp_ros_prefixes "/opt/ros/$ENV{ROS_DISTRO}")
+    endif()
+    list(REMOVE_DUPLICATES _dclcpp_ros_prefixes)
+    set(_dclcpp_prefix_args "")
+    foreach(_p IN LISTS _dclcpp_ros_prefixes)
+        if(EXISTS "${_p}/share")
+            list(APPEND _dclcpp_prefix_args "--prefix" "${_p}")
+        endif()
+    endforeach()
+    set(_dclcpp_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/generated_providers")
+    execute_process(
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_cpp_providers.py"
+            --package builtin_interfaces
+            --package unique_identifier_msgs
+            --package action_msgs
+            --package std_msgs
+            --package std_srvs
+            --package example_interfaces
+            --package rcl_interfaces
+            ${_dclcpp_prefix_args}
+            --output "${_dclcpp_gen_dir}"
+        RESULT_VARIABLE _dclcpp_gen_rc
+    )
+    if(NOT _dclcpp_gen_rc EQUAL 0)
+        message(FATAL_ERROR "Failed to generate DCLCPP standard C++ ROSIDL providers (rc=${_dclcpp_gen_rc})")
+    endif()
+    add_subdirectory("${_dclcpp_gen_dir}" "${_dclcpp_gen_dir}")
+    set(DCLCPP_HAS_STANDARD_PROVIDERS TRUE)
+endif()
 
 install(TARGETS dclcpp
     EXPORT dclcppTargets
@@ -89,6 +132,9 @@ install(FILES
 if(BUILD_TESTING)
     add_executable(dclcpp_core_test tests/core_test.cpp)
     target_link_libraries(dclcpp_core_test PRIVATE dclcpp::dclcpp)
+    if(DCLCPP_HAS_STANDARD_PROVIDERS)
+        add_dependencies(dclcpp_core_test dclcpp_rcl_interfaces_dcl)
+    endif()
     set_target_properties(dclcpp_core_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
     target_compile_options(dclcpp_core_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     add_test(NAME dclcpp.core COMMAND dclcpp_core_test)
@@ -98,6 +144,9 @@ if(BUILD_TESTING)
 
     add_executable(dclcpp_future_executor_test tests/future_executor_test.cpp)
     target_link_libraries(dclcpp_future_executor_test PRIVATE dclcpp::dclcpp)
+    if(DCLCPP_HAS_STANDARD_PROVIDERS)
+        add_dependencies(dclcpp_future_executor_test dclcpp_rcl_interfaces_dcl)
+    endif()
     set_target_properties(dclcpp_future_executor_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
     target_compile_options(dclcpp_future_executor_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     add_test(NAME dclcpp.future_executor COMMAND dclcpp_future_executor_test)
@@ -191,4 +240,22 @@ if(BUILD_TESTING)
     set_tests_properties(dclcpp.install_consumer PROPERTIES
         ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
         LABELS "package;s3-01" TIMEOUT 60)
+
+    if(DCLCPP_HAS_STANDARD_PROVIDERS)
+        add_executable(dclcpp_contract_closure_test tests/contract_closure_test.cpp)
+        target_link_libraries(dclcpp_contract_closure_test PRIVATE
+            dclcpp::dclcpp
+            dclcpp::std_msgs_dcl
+            dclcpp::std_srvs_dcl
+            dclcpp::example_interfaces_dcl
+            dclcpp::rcl_interfaces_dcl
+        )
+        set_target_properties(dclcpp_contract_closure_test PROPERTIES
+            CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+        target_compile_options(dclcpp_contract_closure_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        add_test(NAME dclcpp.contract_closure COMMAND dclcpp_contract_closure_test)
+        set_tests_properties(dclcpp.contract_closure PROPERTIES
+            ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
+            LABELS "integration;contract-closure;c2" TIMEOUT 60)
+    endif()
 endif()

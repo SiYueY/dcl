@@ -11,4 +11,9 @@ set_target_properties(dclcpp_package_consumer PROPERTIES
     CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON
 )
-target_link_libraries(dclcpp_package_consumer PRIVATE dclcpp::dclcpp)
+target_link_libraries(dclcpp_package_consumer PRIVATE
+    dclcpp::dclcpp
+    dclcpp::std_msgs_dcl
+    dclcpp::example_interfaces_dcl
+    dclcpp::rcl_interfaces_dcl
+)

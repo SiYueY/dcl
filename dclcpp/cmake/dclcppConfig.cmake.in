@@ -5,6 +5,16 @@ include(CMakeFindDependencyMacro)
 find_dependency(dmw 1.0.0 CONFIG REQUIRED)
 find_dependency(rcl_interfaces CONFIG REQUIRED)
 
+set(DCLCPP_HAS_STANDARD_PROVIDERS @DCLCPP_HAS_STANDARD_PROVIDERS@)
+if(DCLCPP_HAS_STANDARD_PROVIDERS)
+    find_dependency(builtin_interfaces CONFIG REQUIRED)
+    find_dependency(unique_identifier_msgs CONFIG REQUIRED)
+    find_dependency(action_msgs CONFIG REQUIRED)
+    find_dependency(std_msgs CONFIG REQUIRED)
+    find_dependency(std_srvs CONFIG REQUIRED)
+    find_dependency(example_interfaces CONFIG REQUIRED)
+endif()
+
 include("${CMAKE_CURRENT_LIST_DIR}/dclcppTargets.cmake")
 
 check_required_components(dclcpp)

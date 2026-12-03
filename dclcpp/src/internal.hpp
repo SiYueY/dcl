@@ -258,10 +258,18 @@ struct NodeBacking : std::enable_shared_from_this<NodeBacking> {
     std::vector<ParamCbEntry> on_set_callbacks;
     std::vector<ParamCbEntry> post_set_callbacks;
 
+    // Per-Node Parameter MutationCoordinator (DCLCPP §4.3)
+    bool parameter_mutation_active{false};
+    std::thread::id parameter_mutation_owner{};
+    std::function<void(const dmw::ParameterChangeSet&)> parameter_event_publish_fn;
+    std::vector<std::shared_ptr<Entity>> owned_extension_entities;
+
     void register_waitable(const std::shared_ptr<WaitableBinding>& binding);
     void unregister_waitable(std::uint64_t binding_id);
     void register_child(const std::shared_ptr<EntityBacking>& child);
 };
+
+Result<void> wire_node_parameter_extensions(const std::shared_ptr<Node>& node);
 
 struct ExecutorBacking : std::enable_shared_from_this<ExecutorBacking> {
     enum class State { Created, Running, Stopping, Stopped };

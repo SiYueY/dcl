@@ -1,5 +1,7 @@
 #include "internal.hpp"
 
+#include <dlfcn.h>
+
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -9,6 +11,15 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <rcl_interfaces/msg/floating_point_range.hpp>
+#include <rcl_interfaces/msg/integer_range.hpp>
+#include <rcl_interfaces/msg/parameter.hpp>
+#include <rcl_interfaces/msg/parameter_descriptor.hpp>
+#include <rcl_interfaces/msg/parameter_event.hpp>
+#include <rcl_interfaces/msg/parameter_type.hpp>
+#include <rcl_interfaces/msg/parameter_value.hpp>
+#include <rcl_interfaces/msg/set_parameters_result.hpp>
 
 namespace dclcpp {
 
@@ -594,7 +605,521 @@ Result<InterfaceInfo> describe_interface(std::string_view canonical_name) {
     return Result<InterfaceInfo>::success(it->second);
 }
 
-// ---------------- AsyncParametersClient (stubbed until rcl_interfaces provider linked) ----------------
+// ---------------- Parameter ROS 2 conversion & provider hook ----------------
+
+namespace {
+
+struct InternalEntity final : Entity {
+    InternalEntity() = default;
+};
+
+struct ParamProviderRegistry {
+    std::mutex mutex;
+    std::optional<api_private::ParameterTypeSupportProvider> provider;
+    bool dlopen_attempted{false};
+};
+
+ParamProviderRegistry& param_provider_registry() {
+    static ParamProviderRegistry reg;
+    return reg;
+}
+
+void try_load_rcl_interfaces_provider_library() {
+    std::vector<std::string> candidates;
+    Dl_info dli{};
+    if (::dladdr(reinterpret_cast<const void*>(&try_load_rcl_interfaces_provider_library), &dli) !=
+            0 &&
+        dli.dli_fname != nullptr) {
+        std::string self_path(dli.dli_fname);
+        const auto slash = self_path.find_last_of('/');
+        if (slash != std::string::npos) {
+            const std::string dir = self_path.substr(0, slash);
+            candidates.push_back(dir + "/libdclcpp_rcl_interfaces_dcl.so.1");
+            candidates.push_back(dir + "/libdclcpp_rcl_interfaces_dcl.so");
+            candidates.push_back(dir + "/generated_providers/libdclcpp_rcl_interfaces_dcl.so.1");
+            candidates.push_back(dir + "/generated_providers/libdclcpp_rcl_interfaces_dcl.so");
+        }
+    }
+    candidates.push_back("libdclcpp_rcl_interfaces_dcl.so.1");
+    candidates.push_back("libdclcpp_rcl_interfaces_dcl.so");
+
+    for (const auto& path : candidates) {
+        void* handle = ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (handle != nullptr) {
+            // Keep library loaded for the lifetime of the process so type support stays valid.
+            return;
+        }
+    }
+}
+
+Result<api_private::ParameterTypeSupportProvider> resolve_parameter_provider() {
+    auto& reg = param_provider_registry();
+    {
+        std::lock_guard<std::mutex> lock(reg.mutex);
+        if (reg.provider.has_value()) {
+            return Result<api_private::ParameterTypeSupportProvider>::success(*reg.provider);
+        }
+    }
+    // Load outside the lock because static initializers call register_parameter_type_support_provider.
+    bool should_try = false;
+    {
+        std::lock_guard<std::mutex> lock(reg.mutex);
+        if (!reg.dlopen_attempted) {
+            reg.dlopen_attempted = true;
+            should_try = true;
+        }
+    }
+    if (should_try) {
+        try_load_rcl_interfaces_provider_library();
+    }
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    if (reg.provider.has_value()) {
+        return Result<api_private::ParameterTypeSupportProvider>::success(*reg.provider);
+    }
+    return Result<api_private::ParameterTypeSupportProvider>::failure(Error(
+        ErrorCode::Unsupported,
+        "libdclcpp_rcl_interfaces_dcl provider library could not be loaded"));
+}
+
+std::string normalize_remote_node_prefix(std::string_view raw) {
+    std::string out(raw);
+    if (out.empty()) return out;
+    if (out.front() != '/') out.insert(out.begin(), '/');
+    while (out.size() > 1 && out.back() == '/') out.pop_back();
+    return out;
+}
+
+rcl_interfaces::msg::ParameterValue to_ros_param_value(const dmw::ParameterValue& v) {
+    rcl_interfaces::msg::ParameterValue out{};
+    switch (v.type()) {
+        case dmw::ParameterType::NotSet:
+            out.type = rcl_interfaces::msg::ParameterType::PARAMETER_NOT_SET;
+            break;
+        case dmw::ParameterType::Bool:
+            out.type = rcl_interfaces::msg::ParameterType::PARAMETER_BOOL;
+            out.bool_value = v.as_bool();
+            break;
+        case dmw::ParameterType::Integer:
+            out.type = rcl_interfaces::msg::ParameterType::PARAMETER_INTEGER;
+            out.integer_value = v.as_integer();
+            break;
+        case dmw::ParameterType::Double:
+            out.type = rcl_interfaces::msg::ParameterType::PARAMETER_DOUBLE;
+            out.double_value = v.as_double();
+            break;
+        case dmw::ParameterType::String:
+            out.type = rcl_interfaces::msg::ParameterType::PARAMETER_STRING;
+            out.string_value = v.as_string();
+            break;
+        case dmw::ParameterType::ByteArray:
+            out.type = rcl_interfaces::msg::ParameterType::PARAMETER_BYTE_ARRAY;
+            out.byte_array_value = v.as_byte_array();
+            break;
+        case dmw::ParameterType::BoolArray:
+            out.type = rcl_interfaces::msg::ParameterType::PARAMETER_BOOL_ARRAY;
+            out.bool_array_value.assign(v.as_bool_array().begin(), v.as_bool_array().end());
+            break;
+        case dmw::ParameterType::IntegerArray:
+            out.type = rcl_interfaces::msg::ParameterType::PARAMETER_INTEGER_ARRAY;
+            out.integer_array_value = v.as_integer_array();
+            break;
+        case dmw::ParameterType::DoubleArray:
+            out.type = rcl_interfaces::msg::ParameterType::PARAMETER_DOUBLE_ARRAY;
+            out.double_array_value = v.as_double_array();
+            break;
+        case dmw::ParameterType::StringArray:
+            out.type = rcl_interfaces::msg::ParameterType::PARAMETER_STRING_ARRAY;
+            out.string_array_value = v.as_string_array();
+            break;
+    }
+    return out;
+}
+
+Result<dmw::ParameterValue> from_ros_param_value(const rcl_interfaces::msg::ParameterValue& v) {
+    switch (v.type) {
+        case rcl_interfaces::msg::ParameterType::PARAMETER_NOT_SET:
+            return Result<dmw::ParameterValue>::success(dmw::ParameterValue{});
+        case rcl_interfaces::msg::ParameterType::PARAMETER_BOOL:
+            return Result<dmw::ParameterValue>::success(
+                dmw::ParameterValue::make_bool(v.bool_value));
+        case rcl_interfaces::msg::ParameterType::PARAMETER_INTEGER:
+            return Result<dmw::ParameterValue>::success(
+                dmw::ParameterValue::make_integer(v.integer_value));
+        case rcl_interfaces::msg::ParameterType::PARAMETER_DOUBLE:
+            return Result<dmw::ParameterValue>::success(
+                dmw::ParameterValue::make_double(v.double_value));
+        case rcl_interfaces::msg::ParameterType::PARAMETER_STRING:
+            return Result<dmw::ParameterValue>::success(
+                dmw::ParameterValue::make_string(v.string_value));
+        case rcl_interfaces::msg::ParameterType::PARAMETER_BYTE_ARRAY:
+            return Result<dmw::ParameterValue>::success(
+                dmw::ParameterValue::make_byte_array(v.byte_array_value));
+        case rcl_interfaces::msg::ParameterType::PARAMETER_BOOL_ARRAY: {
+            dmw::ParameterValue::BoolArray arr(
+                v.bool_array_value.begin(), v.bool_array_value.end());
+            return Result<dmw::ParameterValue>::success(
+                dmw::ParameterValue::make_bool_array(std::move(arr)));
+        }
+        case rcl_interfaces::msg::ParameterType::PARAMETER_INTEGER_ARRAY:
+            return Result<dmw::ParameterValue>::success(
+                dmw::ParameterValue::make_integer_array(v.integer_array_value));
+        case rcl_interfaces::msg::ParameterType::PARAMETER_DOUBLE_ARRAY:
+            return Result<dmw::ParameterValue>::success(
+                dmw::ParameterValue::make_double_array(v.double_array_value));
+        case rcl_interfaces::msg::ParameterType::PARAMETER_STRING_ARRAY:
+            return Result<dmw::ParameterValue>::success(
+                dmw::ParameterValue::make_string_array(v.string_array_value));
+        default:
+            return Result<dmw::ParameterValue>::failure(
+                Error(ErrorCode::InvalidArgument, "Unknown rcl_interfaces ParameterType value"));
+    }
+}
+
+rcl_interfaces::msg::Parameter to_ros_param(const Parameter& p) {
+    rcl_interfaces::msg::Parameter out{};
+    out.name = p.name;
+    out.value = to_ros_param_value(p.value);
+    return out;
+}
+
+rcl_interfaces::msg::ParameterDescriptor to_ros_descriptor(
+    const std::string& name, dmw::ParameterType type, const ParameterDescriptor& d) {
+    rcl_interfaces::msg::ParameterDescriptor out{};
+    out.name = name;
+    out.type = static_cast<std::uint8_t>(type);
+    out.description = d.description;
+    out.additional_constraints = d.additional_constraints;
+    out.read_only = d.read_only;
+    out.dynamic_typing = d.dynamic_typing;
+    for (const auto& r : d.integer_ranges) {
+        rcl_interfaces::msg::IntegerRange ir{};
+        ir.from_value = r.from_value;
+        ir.to_value = r.to_value;
+        ir.step = r.step;
+        out.integer_range.push_back(ir);
+    }
+    for (const auto& r : d.floating_point_ranges) {
+        rcl_interfaces::msg::FloatingPointRange fr{};
+        fr.from_value = r.from_value;
+        fr.to_value = r.to_value;
+        fr.step = r.step;
+        out.floating_point_range.push_back(fr);
+    }
+    return out;
+}
+
+template <typename Resp>
+Result<std::shared_ptr<Entity>> make_param_client_entity(
+    Node& node, const dmw::ServiceType& st, const std::string& service_name) {
+    auto backing = api_private::node_create_client_backing(
+        node, st, service_name, Qos::ros2_parameters(),
+        [](dmw::Client& dmw_cli, dmw::RequestId& rid,
+           std::shared_ptr<const void>& out) -> Result<bool> {
+            auto scratch = std::make_shared<Resp>();
+            auto r = dmw_cli.read_response(scratch.get(), rid);
+            if (!r || !r.value()) return r;
+            out = std::move(scratch);
+            return Result<bool>::success(true);
+        });
+    if (!backing) {
+        return Result<std::shared_ptr<Entity>>::failure(std::move(backing.error()));
+    }
+    auto ent = std::make_shared<InternalEntity>();
+    EntityAccess::set(*ent, std::static_pointer_cast<EntityBacking>(backing.value()));
+    return Result<std::shared_ptr<Entity>>::success(std::move(ent));
+}
+
+template <typename Req, typename Resp, typename Handler>
+Result<std::shared_ptr<Entity>> make_param_service_entity(
+    Node& node, const dmw::ServiceType& st, const std::string& service_name, Handler&& handler) {
+    auto backing = api_private::node_create_service_backing(
+        node, st, service_name, Qos::ros2_parameters(), dmw::ServerOptions{},
+        [fn = std::forward<Handler>(handler)](dmw::Server& srv) {
+            for (int i = 0; i < 16; ++i) {
+                Req req{};
+                dmw::RequestId rid{};
+                auto taken = srv.read_request(&req, rid);
+                if (!taken || !taken.value()) break;
+                Resp resp{};
+                fn(req, resp);
+                (void)srv.write_response(rid, &resp);
+            }
+        });
+    if (!backing) {
+        return Result<std::shared_ptr<Entity>>::failure(std::move(backing.error()));
+    }
+    auto ent = std::make_shared<InternalEntity>();
+    EntityAccess::set(*ent, std::static_pointer_cast<EntityBacking>(backing.value()));
+    return Result<std::shared_ptr<Entity>>::success(std::move(ent));
+}
+
+template <typename Req, typename Resp>
+Result<Future<Resp>> send_param_rpc(
+    const Entity& client_entity,
+    const Req& req,
+    const std::function<Result<std::size_t>(const void*)>& measure_fn,
+    WaitTimeout timeout) {
+    std::size_t bytes = sizeof(Req);
+    if (measure_fn) {
+        auto m = measure_fn(&req);
+        if (!m) return Result<Future<Resp>>::failure(std::move(m.error()));
+        bytes = m.value();
+    }
+    auto [fut, base] = api_private::FutureAccess::create<Resp>();
+    auto sent = api_private::client_send_async_raw(
+        client_entity, &req, bytes, timeout, base,
+        [](const std::shared_ptr<api_private::FutureStateBase>& fs,
+           Result<std::shared_ptr<const void>> raw) {
+            if (!raw) {
+                api_private::FutureAccess::commit<Resp>(
+                    fs, Result<std::shared_ptr<const Resp>>::failure(std::move(raw.error())));
+                return;
+            }
+            api_private::FutureAccess::commit<Resp>(
+                fs, Result<std::shared_ptr<const Resp>>::success(
+                        std::static_pointer_cast<const Resp>(std::move(raw.value()))));
+        });
+    if (!sent) return Result<Future<Resp>>::failure(std::move(sent.error()));
+    return Result<Future<Resp>>::success(std::move(fut));
+}
+
+struct AsyncParametersClientPayload {
+    api_private::ParameterTypeSupportProvider provider;
+    std::shared_ptr<Entity> get_parameters;
+    std::shared_ptr<Entity> get_parameter_types;
+    std::shared_ptr<Entity> describe_parameters;
+    std::shared_ptr<Entity> list_parameters;
+    std::shared_ptr<Entity> set_parameters;
+    std::shared_ptr<Entity> set_parameters_atomically;
+};
+
+}  // namespace
+
+Result<void> wire_node_parameter_extensions(const std::shared_ptr<Node>& node) {
+    auto nb = NodeAccess::backing(*node);
+    if (!nb || !nb->dmw_node) {
+        return Result<void>::failure(Error(ErrorCode::ParentDestroyed, "Node is closed"));
+    }
+    auto prov_res = resolve_parameter_provider();
+    if (!prov_res) {
+        return Result<void>::failure(std::move(prov_res.error()));
+    }
+    const auto provider = std::move(prov_res.value());
+    const std::string prefix = normalize_remote_node_prefix(nb->fqn);
+    std::weak_ptr<Node> weak_node = node;
+
+    if (nb->options.enable_parameter_events) {
+        auto ev_type = provider.parameter_event();
+        if (!ev_type) return Result<void>::failure(std::move(ev_type.error()));
+        auto pub_backing = api_private::node_create_publisher_backing(
+            *node, ev_type.value(), "/parameter_events", Qos::ros2_parameter_events());
+        if (!pub_backing) return Result<void>::failure(std::move(pub_backing.error()));
+        auto pub_ent = std::make_shared<InternalEntity>();
+        EntityAccess::set(*pub_ent, std::static_pointer_cast<EntityBacking>(pub_backing.value()));
+        std::weak_ptr<Entity> weak_pub = pub_ent;
+        std::weak_ptr<NodeBacking> weak_nb = nb;
+        auto measure_ev = provider.measure_parameter_event;
+        {
+            std::lock_guard<std::mutex> lock(nb->mutex);
+            nb->owned_extension_entities.push_back(pub_ent);
+            nb->parameter_event_publish_fn =
+                [weak_pub, weak_nb, measure_ev](const dmw::ParameterChangeSet& changes) {
+                    auto pe = weak_pub.lock();
+                    auto n = weak_nb.lock();
+                    if (!pe || pe->is_closed() || !n) return;
+                    rcl_interfaces::msg::ParameterEvent ev{};
+                    if (n->default_clock) {
+                        auto now = n->default_clock->now();
+                        if (now) {
+                            const std::int64_t ns = now.value().nanoseconds;
+                            ev.stamp.sec = static_cast<std::int32_t>(ns / 1000000000LL);
+                            ev.stamp.nanosec = static_cast<std::uint32_t>(ns % 1000000000LL);
+                        }
+                    }
+                    ev.node = n->fqn;
+                    for (const auto& p : changes.new_parameters) {
+                        ev.new_parameters.push_back(to_ros_param(p));
+                    }
+                    for (const auto& p : changes.changed_parameters) {
+                        ev.changed_parameters.push_back(to_ros_param(p));
+                    }
+                    for (const auto& p : changes.deleted_parameters) {
+                        ev.deleted_parameters.push_back(to_ros_param(p));
+                    }
+                    std::size_t bytes = sizeof(ev);
+                    if (measure_ev) {
+                        if (auto m = measure_ev(&ev)) bytes = m.value();
+                    }
+                    (void)api_private::publisher_publish_raw(*pe, &ev, bytes);
+                };
+        }
+    }
+
+    if (nb->options.enable_parameter_services) {
+        auto st_list = provider.list_parameters();
+        if (!st_list) return Result<void>::failure(std::move(st_list.error()));
+        auto st_get = provider.get_parameters();
+        if (!st_get) return Result<void>::failure(std::move(st_get.error()));
+        auto st_types = provider.get_parameter_types();
+        if (!st_types) return Result<void>::failure(std::move(st_types.error()));
+        auto st_desc = provider.describe_parameters();
+        if (!st_desc) return Result<void>::failure(std::move(st_desc.error()));
+        auto st_set = provider.set_parameters();
+        if (!st_set) return Result<void>::failure(std::move(st_set.error()));
+        auto st_set_atom = provider.set_parameters_atomically();
+        if (!st_set_atom) return Result<void>::failure(std::move(st_set_atom.error()));
+
+        auto s_list = make_param_service_entity<
+            rcl_interfaces::srv::ListParameters::Request,
+            rcl_interfaces::srv::ListParameters::Response>(
+            *node, st_list.value(), prefix + "/list_parameters",
+            [weak_node](const rcl_interfaces::srv::ListParameters::Request& req,
+                        rcl_interfaces::srv::ListParameters::Response& resp) {
+                auto n = weak_node.lock();
+                if (!n || n->is_closed()) return;
+                auto res = n->list_parameters(req.prefixes, req.depth);
+                if (res) {
+                    resp.result.names = std::move(res.value().names);
+                    resp.result.prefixes = std::move(res.value().prefixes);
+                }
+            });
+        if (!s_list) return Result<void>::failure(std::move(s_list.error()));
+
+        auto s_get = make_param_service_entity<
+            rcl_interfaces::srv::GetParameters::Request,
+            rcl_interfaces::srv::GetParameters::Response>(
+            *node, st_get.value(), prefix + "/get_parameters",
+            [weak_node](const rcl_interfaces::srv::GetParameters::Request& req,
+                        rcl_interfaces::srv::GetParameters::Response& resp) {
+                auto n = weak_node.lock();
+                if (!n || n->is_closed()) return;
+                auto nb_local = NodeAccess::backing(*n);
+                if (!nb_local || !nb_local->dmw_node) return;
+                auto items = nb_local->dmw_node->query_parameters(req.names);
+                if (!items) return;
+                resp.values.reserve(items.value().size());
+                for (const auto& it : items.value()) {
+                    resp.values.push_back(to_ros_param_value(it.value));
+                }
+            });
+        if (!s_get) return Result<void>::failure(std::move(s_get.error()));
+
+        auto s_types = make_param_service_entity<
+            rcl_interfaces::srv::GetParameterTypes::Request,
+            rcl_interfaces::srv::GetParameterTypes::Response>(
+            *node, st_types.value(), prefix + "/get_parameter_types",
+            [weak_node](const rcl_interfaces::srv::GetParameterTypes::Request& req,
+                        rcl_interfaces::srv::GetParameterTypes::Response& resp) {
+                auto n = weak_node.lock();
+                if (!n || n->is_closed()) return;
+                auto nb_local = NodeAccess::backing(*n);
+                if (!nb_local || !nb_local->dmw_node) return;
+                auto items = nb_local->dmw_node->query_parameters(req.names);
+                if (!items) return;
+                resp.types.reserve(items.value().size());
+                for (const auto& it : items.value()) {
+                    resp.types.push_back(static_cast<std::uint8_t>(it.value.type()));
+                }
+            });
+        if (!s_types) return Result<void>::failure(std::move(s_types.error()));
+
+        auto s_desc = make_param_service_entity<
+            rcl_interfaces::srv::DescribeParameters::Request,
+            rcl_interfaces::srv::DescribeParameters::Response>(
+            *node, st_desc.value(), prefix + "/describe_parameters",
+            [weak_node](const rcl_interfaces::srv::DescribeParameters::Request& req,
+                        rcl_interfaces::srv::DescribeParameters::Response& resp) {
+                auto n = weak_node.lock();
+                if (!n || n->is_closed()) return;
+                auto nb_local = NodeAccess::backing(*n);
+                if (!nb_local || !nb_local->dmw_node) return;
+                auto items = nb_local->dmw_node->query_parameters(req.names);
+                if (!items) return;
+                resp.descriptors.reserve(items.value().size());
+                for (const auto& it : items.value()) {
+                    resp.descriptors.push_back(
+                        to_ros_descriptor(it.name, it.value.type(), it.descriptor));
+                }
+            });
+        if (!s_desc) return Result<void>::failure(std::move(s_desc.error()));
+
+        auto s_set = make_param_service_entity<
+            rcl_interfaces::srv::SetParameters::Request,
+            rcl_interfaces::srv::SetParameters::Response>(
+            *node, st_set.value(), prefix + "/set_parameters",
+            [weak_node](const rcl_interfaces::srv::SetParameters::Request& req,
+                        rcl_interfaces::srv::SetParameters::Response& resp) {
+                auto n = weak_node.lock();
+                if (!n || n->is_closed()) return;
+                resp.results.reserve(req.parameters.size());
+                for (const auto& rp : req.parameters) {
+                    auto pv = from_ros_param_value(rp.value);
+                    rcl_interfaces::msg::SetParametersResult sr{};
+                    if (!pv) {
+                        sr.successful = false;
+                        sr.reason = std::string(pv.error().message());
+                        resp.results.push_back(std::move(sr));
+                        continue;
+                    }
+                    auto res = n->set_parameters({Parameter{rp.name, std::move(pv.value())}});
+                    if (!res) {
+                        sr.successful = false;
+                        sr.reason = std::string(res.error().message());
+                    } else if (!res.value().empty()) {
+                        sr.successful = res.value().front().successful;
+                        sr.reason = res.value().front().reason;
+                    }
+                    resp.results.push_back(std::move(sr));
+                }
+            });
+        if (!s_set) return Result<void>::failure(std::move(s_set.error()));
+
+        auto s_set_atom = make_param_service_entity<
+            rcl_interfaces::srv::SetParametersAtomically::Request,
+            rcl_interfaces::srv::SetParametersAtomically::Response>(
+            *node, st_set_atom.value(), prefix + "/set_parameters_atomically",
+            [weak_node](const rcl_interfaces::srv::SetParametersAtomically::Request& req,
+                        rcl_interfaces::srv::SetParametersAtomically::Response& resp) {
+                auto n = weak_node.lock();
+                if (!n || n->is_closed()) {
+                    resp.result.successful = false;
+                    resp.result.reason = "Node is closed";
+                    return;
+                }
+                std::vector<Parameter> converted;
+                converted.reserve(req.parameters.size());
+                for (const auto& rp : req.parameters) {
+                    auto pv = from_ros_param_value(rp.value);
+                    if (!pv) {
+                        resp.result.successful = false;
+                        resp.result.reason = std::string(pv.error().message());
+                        return;
+                    }
+                    converted.push_back(Parameter{rp.name, std::move(pv.value())});
+                }
+                auto res = n->set_parameters_atomically(converted);
+                if (!res) {
+                    resp.result.successful = false;
+                    resp.result.reason = std::string(res.error().message());
+                } else {
+                    resp.result.successful = res.value().successful;
+                    resp.result.reason = res.value().reason;
+                }
+            });
+        if (!s_set_atom) return Result<void>::failure(std::move(s_set_atom.error()));
+
+        std::lock_guard<std::mutex> lock(nb->mutex);
+        nb->owned_extension_entities.push_back(std::move(s_list.value()));
+        nb->owned_extension_entities.push_back(std::move(s_get.value()));
+        nb->owned_extension_entities.push_back(std::move(s_types.value()));
+        nb->owned_extension_entities.push_back(std::move(s_desc.value()));
+        nb->owned_extension_entities.push_back(std::move(s_set.value()));
+        nb->owned_extension_entities.push_back(std::move(s_set_atom.value()));
+    }
+    return Result<void>::success();
+}
+
+// ---------------- AsyncParametersClient (6 real typed ROS 2 clients) ----------------
 
 Result<std::shared_ptr<AsyncParametersClient>> AsyncParametersClient::create(
     std::shared_ptr<Node> node, std::string_view remote_node_name) {
@@ -606,63 +1131,234 @@ Result<std::shared_ptr<AsyncParametersClient>> AsyncParametersClient::create(
         return Result<std::shared_ptr<AsyncParametersClient>>::failure(
             Error(ErrorCode::InvalidName, "remote_node_name must not be empty"));
     }
+    auto prov_res = resolve_parameter_provider();
+    if (!prov_res) {
+        return Result<std::shared_ptr<AsyncParametersClient>>::failure(std::move(prov_res.error()));
+    }
+    const auto provider = std::move(prov_res.value());
+
+    auto st_get = provider.get_parameters();
+    if (!st_get) return Result<std::shared_ptr<AsyncParametersClient>>::failure(std::move(st_get.error()));
+    auto st_types = provider.get_parameter_types();
+    if (!st_types) return Result<std::shared_ptr<AsyncParametersClient>>::failure(std::move(st_types.error()));
+    auto st_desc = provider.describe_parameters();
+    if (!st_desc) return Result<std::shared_ptr<AsyncParametersClient>>::failure(std::move(st_desc.error()));
+    auto st_list = provider.list_parameters();
+    if (!st_list) return Result<std::shared_ptr<AsyncParametersClient>>::failure(std::move(st_list.error()));
+    auto st_set = provider.set_parameters();
+    if (!st_set) return Result<std::shared_ptr<AsyncParametersClient>>::failure(std::move(st_set.error()));
+    auto st_set_atom = provider.set_parameters_atomically();
+    if (!st_set_atom) return Result<std::shared_ptr<AsyncParametersClient>>::failure(std::move(st_set_atom.error()));
+
+    const std::string prefix = normalize_remote_node_prefix(remote_node_name);
+    auto payload = std::make_shared<AsyncParametersClientPayload>();
+    payload->provider = provider;
+
+    auto c_get = make_param_client_entity<rcl_interfaces::srv::GetParameters::Response>(
+        *node, st_get.value(), prefix + "/get_parameters");
+    if (!c_get) return Result<std::shared_ptr<AsyncParametersClient>>::failure(std::move(c_get.error()));
+    payload->get_parameters = std::move(c_get.value());
+
+    auto c_types = make_param_client_entity<rcl_interfaces::srv::GetParameterTypes::Response>(
+        *node, st_types.value(), prefix + "/get_parameter_types");
+    if (!c_types) return Result<std::shared_ptr<AsyncParametersClient>>::failure(std::move(c_types.error()));
+    payload->get_parameter_types = std::move(c_types.value());
+
+    auto c_desc = make_param_client_entity<rcl_interfaces::srv::DescribeParameters::Response>(
+        *node, st_desc.value(), prefix + "/describe_parameters");
+    if (!c_desc) return Result<std::shared_ptr<AsyncParametersClient>>::failure(std::move(c_desc.error()));
+    payload->describe_parameters = std::move(c_desc.value());
+
+    auto c_list = make_param_client_entity<rcl_interfaces::srv::ListParameters::Response>(
+        *node, st_list.value(), prefix + "/list_parameters");
+    if (!c_list) return Result<std::shared_ptr<AsyncParametersClient>>::failure(std::move(c_list.error()));
+    payload->list_parameters = std::move(c_list.value());
+
+    auto c_set = make_param_client_entity<rcl_interfaces::srv::SetParameters::Response>(
+        *node, st_set.value(), prefix + "/set_parameters");
+    if (!c_set) return Result<std::shared_ptr<AsyncParametersClient>>::failure(std::move(c_set.error()));
+    payload->set_parameters = std::move(c_set.value());
+
+    auto c_set_atom = make_param_client_entity<rcl_interfaces::srv::SetParametersAtomically::Response>(
+        *node, st_set_atom.value(), prefix + "/set_parameters_atomically");
+    if (!c_set_atom) return Result<std::shared_ptr<AsyncParametersClient>>::failure(std::move(c_set_atom.error()));
+    payload->set_parameters_atomically = std::move(c_set_atom.value());
+
     auto nb = NodeAccess::backing(*node);
     auto eb = std::make_shared<EntityBacking>();
     eb->context = nb->context;
+    eb->payload = payload;
     nb->context->register_entity(eb);
     nb->register_child(eb);
+    eb->on_close = [payload]() {
+        if (payload->get_parameters) (void)payload->get_parameters->close();
+        if (payload->get_parameter_types) (void)payload->get_parameter_types->close();
+        if (payload->describe_parameters) (void)payload->describe_parameters->close();
+        if (payload->list_parameters) (void)payload->list_parameters->close();
+        if (payload->set_parameters) (void)payload->set_parameters->close();
+        if (payload->set_parameters_atomically) (void)payload->set_parameters_atomically->close();
+    };
+
     auto facade = std::shared_ptr<AsyncParametersClient>(new AsyncParametersClient());
     EntityAccess::set(*facade, std::move(eb));
     return Result<std::shared_ptr<AsyncParametersClient>>::success(std::move(facade));
 }
 
-Result<bool> AsyncParametersClient::wait_for_service(WaitTimeout) const {
-    if (is_closed()) {
+Result<bool> AsyncParametersClient::wait_for_service(WaitTimeout timeout) const {
+    auto p = payload_of<AsyncParametersClientPayload>(*this);
+    if (!p || is_closed()) {
         return Result<bool>::failure(
             Error(ErrorCode::ParentDestroyed, "AsyncParametersClient is closed"));
     }
-    return Result<bool>::success(false);
+    const std::shared_ptr<Entity> clients[6] = {
+        p->get_parameters, p->get_parameter_types, p->describe_parameters,
+        p->list_parameters, p->set_parameters, p->set_parameters_atomically};
+
+    if (timeout.kind() == WaitTimeout::Kind::Poll) {
+        for (const auto& c : clients) {
+            auto r = api_private::client_service_is_ready(*c);
+            if (!r) return r;
+            if (!r.value()) return Result<bool>::success(false);
+        }
+        return Result<bool>::success(true);
+    }
+
+    if (timeout.kind() == WaitTimeout::Kind::Infinite) {
+        for (const auto& c : clients) {
+            auto r = api_private::client_wait_for_service(*c, WaitTimeout::infinite());
+            if (!r) return r;
+            if (!r.value()) return Result<bool>::success(false);
+        }
+        return Result<bool>::success(true);
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + timeout.duration();
+    for (const auto& c : clients) {
+        const auto now = std::chrono::steady_clock::now();
+        WaitTimeout rem = WaitTimeout::poll();
+        if (now < deadline) {
+            auto f = WaitTimeout::finite(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now));
+            if (f) rem = f.value();
+        }
+        auto r = api_private::client_wait_for_service(*c, rem);
+        if (!r) return r;
+        if (!r.value()) return Result<bool>::success(false);
+    }
+    return Result<bool>::success(true);
 }
 
 Result<Future<rcl_interfaces::srv::GetParameters::Response>>
-AsyncParametersClient::get_parameters(const std::vector<std::string>&, WaitTimeout) {
-    return Result<Future<rcl_interfaces::srv::GetParameters::Response>>::failure(
-        Error(ErrorCode::Unsupported, "rcl_interfaces provider not attached"));
+AsyncParametersClient::get_parameters(const std::vector<std::string>& names, WaitTimeout timeout) {
+    auto p = payload_of<AsyncParametersClientPayload>(*this);
+    if (!p || is_closed()) {
+        return Result<Future<rcl_interfaces::srv::GetParameters::Response>>::failure(
+            Error(ErrorCode::ParentDestroyed, "AsyncParametersClient is closed"));
+    }
+    rcl_interfaces::srv::GetParameters::Request req{};
+    req.names = names;
+    return send_param_rpc<
+        rcl_interfaces::srv::GetParameters::Request,
+        rcl_interfaces::srv::GetParameters::Response>(
+        *p->get_parameters, req, p->provider.measure_get_parameters_req, timeout);
 }
 
 Result<Future<rcl_interfaces::srv::GetParameterTypes::Response>>
-AsyncParametersClient::get_parameter_types(const std::vector<std::string>&, WaitTimeout) {
-    return Result<Future<rcl_interfaces::srv::GetParameterTypes::Response>>::failure(
-        Error(ErrorCode::Unsupported, "rcl_interfaces provider not attached"));
+AsyncParametersClient::get_parameter_types(
+    const std::vector<std::string>& names, WaitTimeout timeout) {
+    auto p = payload_of<AsyncParametersClientPayload>(*this);
+    if (!p || is_closed()) {
+        return Result<Future<rcl_interfaces::srv::GetParameterTypes::Response>>::failure(
+            Error(ErrorCode::ParentDestroyed, "AsyncParametersClient is closed"));
+    }
+    rcl_interfaces::srv::GetParameterTypes::Request req{};
+    req.names = names;
+    return send_param_rpc<
+        rcl_interfaces::srv::GetParameterTypes::Request,
+        rcl_interfaces::srv::GetParameterTypes::Response>(
+        *p->get_parameter_types, req, p->provider.measure_get_parameter_types_req, timeout);
 }
 
 Result<Future<rcl_interfaces::srv::DescribeParameters::Response>>
-AsyncParametersClient::describe_parameters(const std::vector<std::string>&, WaitTimeout) {
-    return Result<Future<rcl_interfaces::srv::DescribeParameters::Response>>::failure(
-        Error(ErrorCode::Unsupported, "rcl_interfaces provider not attached"));
+AsyncParametersClient::describe_parameters(
+    const std::vector<std::string>& names, WaitTimeout timeout) {
+    auto p = payload_of<AsyncParametersClientPayload>(*this);
+    if (!p || is_closed()) {
+        return Result<Future<rcl_interfaces::srv::DescribeParameters::Response>>::failure(
+            Error(ErrorCode::ParentDestroyed, "AsyncParametersClient is closed"));
+    }
+    rcl_interfaces::srv::DescribeParameters::Request req{};
+    req.names = names;
+    return send_param_rpc<
+        rcl_interfaces::srv::DescribeParameters::Request,
+        rcl_interfaces::srv::DescribeParameters::Response>(
+        *p->describe_parameters, req, p->provider.measure_describe_parameters_req, timeout);
 }
 
 Result<Future<rcl_interfaces::srv::ListParameters::Response>>
-AsyncParametersClient::list_parameters(const std::vector<std::string>&, std::uint64_t, WaitTimeout) {
-    return Result<Future<rcl_interfaces::srv::ListParameters::Response>>::failure(
-        Error(ErrorCode::Unsupported, "rcl_interfaces provider not attached"));
+AsyncParametersClient::list_parameters(
+    const std::vector<std::string>& prefixes, std::uint64_t depth, WaitTimeout timeout) {
+    auto p = payload_of<AsyncParametersClientPayload>(*this);
+    if (!p || is_closed()) {
+        return Result<Future<rcl_interfaces::srv::ListParameters::Response>>::failure(
+            Error(ErrorCode::ParentDestroyed, "AsyncParametersClient is closed"));
+    }
+    rcl_interfaces::srv::ListParameters::Request req{};
+    req.prefixes = prefixes;
+    req.depth = depth;
+    return send_param_rpc<
+        rcl_interfaces::srv::ListParameters::Request,
+        rcl_interfaces::srv::ListParameters::Response>(
+        *p->list_parameters, req, p->provider.measure_list_parameters_req, timeout);
 }
 
 Result<Future<rcl_interfaces::srv::SetParameters::Response>>
-AsyncParametersClient::set_parameters(const std::vector<Parameter>&, WaitTimeout) {
-    return Result<Future<rcl_interfaces::srv::SetParameters::Response>>::failure(
-        Error(ErrorCode::Unsupported, "rcl_interfaces provider not attached"));
+AsyncParametersClient::set_parameters(const std::vector<Parameter>& parameters, WaitTimeout timeout) {
+    auto p = payload_of<AsyncParametersClientPayload>(*this);
+    if (!p || is_closed()) {
+        return Result<Future<rcl_interfaces::srv::SetParameters::Response>>::failure(
+            Error(ErrorCode::ParentDestroyed, "AsyncParametersClient is closed"));
+    }
+    rcl_interfaces::srv::SetParameters::Request req{};
+    req.parameters.reserve(parameters.size());
+    for (const auto& param : parameters) {
+        req.parameters.push_back(to_ros_param(param));
+    }
+    return send_param_rpc<
+        rcl_interfaces::srv::SetParameters::Request,
+        rcl_interfaces::srv::SetParameters::Response>(
+        *p->set_parameters, req, p->provider.measure_set_parameters_req, timeout);
 }
 
 Result<Future<rcl_interfaces::srv::SetParametersAtomically::Response>>
-AsyncParametersClient::set_parameters_atomically(const std::vector<Parameter>&, WaitTimeout) {
-    return Result<Future<rcl_interfaces::srv::SetParametersAtomically::Response>>::failure(
-        Error(ErrorCode::Unsupported, "rcl_interfaces provider not attached"));
+AsyncParametersClient::set_parameters_atomically(
+    const std::vector<Parameter>& parameters, WaitTimeout timeout) {
+    auto p = payload_of<AsyncParametersClientPayload>(*this);
+    if (!p || is_closed()) {
+        return Result<Future<rcl_interfaces::srv::SetParametersAtomically::Response>>::failure(
+            Error(ErrorCode::ParentDestroyed, "AsyncParametersClient is closed"));
+    }
+    rcl_interfaces::srv::SetParametersAtomically::Request req{};
+    req.parameters.reserve(parameters.size());
+    for (const auto& param : parameters) {
+        req.parameters.push_back(to_ros_param(param));
+    }
+    return send_param_rpc<
+        rcl_interfaces::srv::SetParametersAtomically::Request,
+        rcl_interfaces::srv::SetParametersAtomically::Response>(
+        *p->set_parameters_atomically, req, p->provider.measure_set_parameters_atomically_req,
+        timeout);
 }
 
 // ---------------- api_private runtime bridge for templates ----------------
 
 namespace api_private {
+
+void register_parameter_type_support_provider(ParameterTypeSupportProvider provider) {
+    auto& reg = param_provider_registry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    reg.provider = std::move(provider);
+}
 
 void register_interface_provider(
     std::string canonical_name, int kind, std::string provider_id,

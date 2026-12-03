@@ -91,6 +91,110 @@ Result<std::shared_ptr<Clock>> Context::create_clock(dmw::ClockType type) {
         wrap_dmw_clock(backing_, std::move(clk.value())));
 }
 
+namespace {
+
+class ParameterMutationGuard {
+public:
+    ParameterMutationGuard() = default;
+    ~ParameterMutationGuard() noexcept { release(); }
+    ParameterMutationGuard(const ParameterMutationGuard&) = delete;
+    ParameterMutationGuard& operator=(const ParameterMutationGuard&) = delete;
+
+    Result<void> acquire(const std::shared_ptr<NodeBacking>& nb) {
+        std::lock_guard<std::mutex> lock(nb->mutex);
+        const auto self = std::this_thread::get_id();
+        if (nb->parameter_mutation_active) {
+            if (nb->parameter_mutation_owner == self) {
+                return Result<void>::failure(Error(
+                    ErrorCode::InvalidState,
+                    "Recursive parameter mutation inside a parameter callback is forbidden"));
+            }
+            return Result<void>::failure(Error(
+                ErrorCode::Busy,
+                "Concurrent parameter mutation is already in progress on this Node"));
+        }
+        nb->parameter_mutation_active = true;
+        nb->parameter_mutation_owner = self;
+        nb_ = nb;
+        return Result<void>::success();
+    }
+
+    void release() noexcept {
+        if (!nb_) return;
+        std::lock_guard<std::mutex> lock(nb_->mutex);
+        nb_->parameter_mutation_active = false;
+        nb_->parameter_mutation_owner = {};
+        nb_.reset();
+    }
+
+private:
+    std::shared_ptr<NodeBacking> nb_;
+};
+
+void dispatch_parameter_change(
+    const std::shared_ptr<NodeBacking>& nb, const dmw::ParameterChangeSet& changes) {
+    std::vector<ParameterEventCallback> post_cbs;
+    std::function<void(const dmw::ParameterChangeSet&)> event_pub;
+    {
+        std::lock_guard<std::mutex> lock(nb->mutex);
+        for (const auto& e : nb->post_set_callbacks) post_cbs.push_back(e.post_set);
+        event_pub = nb->parameter_event_publish_fn;
+    }
+    if (event_pub && (!changes.new_parameters.empty() || !changes.changed_parameters.empty() ||
+                      !changes.deleted_parameters.empty())) {
+        try {
+            event_pub(changes);
+        } catch (...) {
+        }
+    }
+    for (const auto& cb : post_cbs) {
+        if (cb) {
+            try {
+                cb(changes);
+            } catch (...) {
+            }
+        }
+    }
+}
+
+Result<SetParameterResult> set_parameters_atomically_guarded(
+    const std::shared_ptr<NodeBacking>& nb, const std::vector<Parameter>& parameters) {
+    auto validated = nb->dmw_node->validate_parameters(parameters);
+    if (!validated) {
+        return Result<SetParameterResult>::success(
+            SetParameterResult{false, std::string(validated.error().message())});
+    }
+    std::vector<ParameterCallback> on_cbs;
+    {
+        std::lock_guard<std::mutex> lock(nb->mutex);
+        for (const auto& e : nb->on_set_callbacks) on_cbs.push_back(e.on_set);
+    }
+    for (const auto& cb : on_cbs) {
+        if (!cb) continue;
+        try {
+            const auto r = cb(parameters);
+            if (!r.successful) {
+                return Result<SetParameterResult>::success(r);
+            }
+        } catch (const std::exception& e) {
+            return Result<SetParameterResult>::success(
+                SetParameterResult{false, std::string("Parameter callback exception: ") + e.what()});
+        } catch (...) {
+            return Result<SetParameterResult>::success(
+                SetParameterResult{false, "Unknown parameter callback exception"});
+        }
+    }
+    auto committed = nb->dmw_node->set_parameters_atomically(parameters);
+    if (!committed) {
+        return Result<SetParameterResult>::success(
+            SetParameterResult{false, std::string(committed.error().message())});
+    }
+    dispatch_parameter_change(nb, committed.value());
+    return Result<SetParameterResult>::success(SetParameterResult{true, ""});
+}
+
+}  // namespace
+
 Result<std::shared_ptr<Node>> Context::create_node(const NodeOptions& options) {
     if (!backing_ || !backing_->dmw_context || backing_->is_shutdown()) {
         return Result<std::shared_ptr<Node>>::failure(
@@ -119,6 +223,7 @@ Result<std::shared_ptr<Node>> Context::create_node(const NodeOptions& options) {
     eb->on_close = [nb]() {
         std::shared_ptr<ExecutorBacking> exec;
         std::vector<std::shared_ptr<EntityBacking>> children;
+        std::vector<std::shared_ptr<Entity>> owned_ext;
         {
             std::lock_guard<std::mutex> lock(nb->mutex);
             exec = nb->attached_executor.lock();
@@ -129,8 +234,14 @@ Result<std::shared_ptr<Node>> Context::create_node(const NodeOptions& options) {
             nb->waitables.clear();
             nb->on_set_callbacks.clear();
             nb->post_set_callbacks.clear();
+            nb->parameter_event_publish_fn = nullptr;
+            owned_ext.swap(nb->owned_extension_entities);
         }
         if (exec) (void)exec->remove_node(nb);
+        for (auto it = owned_ext.rbegin(); it != owned_ext.rend(); ++it) {
+            if (*it) (void)(*it)->close();
+        }
+        owned_ext.clear();
         for (auto it = children.rbegin(); it != children.rend(); ++it) {
             (void)(*it)->close();
         }
@@ -138,7 +249,16 @@ Result<std::shared_ptr<Node>> Context::create_node(const NodeOptions& options) {
         nb->dmw_node.reset();
     };
 
-    return Result<std::shared_ptr<Node>>::success(NodeAccess::make(std::move(eb)));
+    auto node = NodeAccess::make(std::move(eb));
+    if (backing_->options.runtime.runtime_mode == RuntimeMode::ROS2 &&
+        (options.enable_parameter_services || options.enable_parameter_events)) {
+        auto wired = wire_node_parameter_extensions(node);
+        if (!wired) {
+            (void)node->close();
+            return Result<std::shared_ptr<Node>>::failure(std::move(wired.error()));
+        }
+    }
+    return Result<std::shared_ptr<Node>>::success(std::move(node));
 }
 
 std::string_view Node::name() const noexcept {
@@ -171,23 +291,15 @@ Result<Parameter> Node::declare_parameter(
     if (!nb || is_closed() || !nb->dmw_node) {
         return Result<Parameter>::failure(Error(ErrorCode::ParentDestroyed, "Node is closed"));
     }
+    ParameterMutationGuard guard;
+    if (auto g = guard.acquire(nb); !g) {
+        return Result<Parameter>::failure(std::move(g.error()));
+    }
     dmw::ParameterChangeSet changes;
     auto res = nb->dmw_node->declare_parameter(parameter, descriptor, ignore_override, changes);
     if (!res) return res;
 
-    std::vector<ParameterEventCallback> post_cbs;
-    {
-        std::lock_guard<std::mutex> lock(nb->mutex);
-        for (const auto& e : nb->post_set_callbacks) post_cbs.push_back(e.post_set);
-    }
-    for (const auto& cb : post_cbs) {
-        if (cb) {
-            try {
-                cb(changes);
-            } catch (...) {
-            }
-        }
-    }
+    dispatch_parameter_change(nb, changes);
     return res;
 }
 
@@ -196,22 +308,14 @@ Result<void> Node::undeclare_parameter(std::string_view name) {
     if (!nb || is_closed() || !nb->dmw_node) {
         return Result<void>::failure(Error(ErrorCode::ParentDestroyed, "Node is closed"));
     }
+    ParameterMutationGuard guard;
+    if (auto g = guard.acquire(nb); !g) {
+        return Result<void>::failure(std::move(g.error()));
+    }
     dmw::ParameterChangeSet changes;
     auto res = nb->dmw_node->undeclare_parameter(std::string(name), changes);
     if (!res) return res;
-    std::vector<ParameterEventCallback> post_cbs;
-    {
-        std::lock_guard<std::mutex> lock(nb->mutex);
-        for (const auto& e : nb->post_set_callbacks) post_cbs.push_back(e.post_set);
-    }
-    for (const auto& cb : post_cbs) {
-        if (cb) {
-            try {
-                cb(changes);
-            } catch (...) {
-            }
-        }
-    }
+    dispatch_parameter_change(nb, changes);
     return Result<void>::success();
 }
 
@@ -259,47 +363,11 @@ Result<SetParameterResult> Node::set_parameters_atomically(
         return Result<SetParameterResult>::failure(
             Error(ErrorCode::ParentDestroyed, "Node is closed"));
     }
-    auto validated = nb->dmw_node->validate_parameters(parameters);
-    if (!validated) {
-        return Result<SetParameterResult>::success(
-            SetParameterResult{false, std::string(validated.error().message())});
+    ParameterMutationGuard guard;
+    if (auto g = guard.acquire(nb); !g) {
+        return Result<SetParameterResult>::failure(std::move(g.error()));
     }
-    std::vector<ParameterCallback> on_cbs;
-    std::vector<ParameterEventCallback> post_cbs;
-    {
-        std::lock_guard<std::mutex> lock(nb->mutex);
-        for (const auto& e : nb->on_set_callbacks) on_cbs.push_back(e.on_set);
-        for (const auto& e : nb->post_set_callbacks) post_cbs.push_back(e.post_set);
-    }
-    for (const auto& cb : on_cbs) {
-        if (!cb) continue;
-        try {
-            const auto r = cb(parameters);
-            if (!r.successful) {
-                return Result<SetParameterResult>::success(r);
-            }
-        } catch (const std::exception& e) {
-            return Result<SetParameterResult>::success(
-                SetParameterResult{false, std::string("Parameter callback exception: ") + e.what()});
-        } catch (...) {
-            return Result<SetParameterResult>::success(
-                SetParameterResult{false, "Unknown parameter callback exception"});
-        }
-    }
-    auto committed = nb->dmw_node->set_parameters_atomically(parameters);
-    if (!committed) {
-        return Result<SetParameterResult>::success(
-            SetParameterResult{false, std::string(committed.error().message())});
-    }
-    for (const auto& cb : post_cbs) {
-        if (cb) {
-            try {
-                cb(committed.value());
-            } catch (...) {
-            }
-        }
-    }
-    return Result<SetParameterResult>::success(SetParameterResult{true, ""});
+    return set_parameters_atomically_guarded(nb, parameters);
 }
 
 Result<std::vector<SetParameterResult>> Node::set_parameters(
@@ -309,10 +377,14 @@ Result<std::vector<SetParameterResult>> Node::set_parameters(
         return Result<std::vector<SetParameterResult>>::failure(
             Error(ErrorCode::ParentDestroyed, "Node is closed"));
     }
+    ParameterMutationGuard guard;
+    if (auto g = guard.acquire(nb); !g) {
+        return Result<std::vector<SetParameterResult>>::failure(std::move(g.error()));
+    }
     std::vector<SetParameterResult> results;
     results.reserve(parameters.size());
     for (const auto& p : parameters) {
-        auto r = set_parameters_atomically({p});
+        auto r = set_parameters_atomically_guarded(nb, {p});
         if (!r) return Result<std::vector<SetParameterResult>>::failure(std::move(r.error()));
         results.push_back(std::move(r.value()));
     }

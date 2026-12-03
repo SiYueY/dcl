@@ -1,5 +1,6 @@
 #include "internal.hpp"
 
+#include <cstdlib>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -154,11 +155,66 @@ Result<std::string> format_parameter_file(
     return Result<std::string>::success(oss.str());
 }
 
+namespace {
+
+bool arguments_non_empty(const dmw::Arguments& a) noexcept {
+    return !a.remaps().empty() || !a.parameter_overrides().empty() ||
+           !a.unparsed_arguments().empty() || !a.node_name_remap().empty() ||
+           !a.namespace_remap().empty();
+}
+
+Result<std::uint32_t> parse_ros_domain_id_env() {
+    const char* raw = std::getenv("ROS_DOMAIN_ID");
+    if (raw == nullptr || raw[0] == '\0') {
+        return Result<std::uint32_t>::success(0U);
+    }
+    std::string s = trim(raw);
+    if (s.empty()) {
+        return Result<std::uint32_t>::success(0U);
+    }
+    if (s[0] == '-' || s[0] == '+') {
+        return Result<std::uint32_t>::failure(
+            Error(ErrorCode::InvalidArgument, "ROS_DOMAIN_ID must be an unsigned integer in [0, 232]"));
+    }
+    try {
+        std::size_t pos = 0;
+        const unsigned long val = std::stoul(s, &pos, 10);
+        if (pos != s.size() || val > 232UL) {
+            return Result<std::uint32_t>::failure(
+                Error(ErrorCode::InvalidArgument, "ROS_DOMAIN_ID must be an integer in [0, 232]"));
+        }
+        return Result<std::uint32_t>::success(static_cast<std::uint32_t>(val));
+    } catch (...) {
+        return Result<std::uint32_t>::failure(
+            Error(ErrorCode::InvalidArgument, "ROS_DOMAIN_ID is not a valid integer"));
+    }
+}
+
+}  // namespace
+
 Result<void> init(int argc, char* const* argv) {
-    return init(argc, argv, ContextOptions{});
+    auto dom = parse_ros_domain_id_env();
+    if (!dom) return Result<void>::failure(std::move(dom.error()));
+    ContextOptions opts;
+    opts.runtime.domain_id = dom.value();
+    return init(argc, argv, opts);
 }
 
 Result<void> init(int argc, char* const* argv, const ContextOptions& options) {
+    if (argc < 0) {
+        return Result<void>::failure(
+            Error(ErrorCode::InvalidArgument, "argc must be non-negative"));
+    }
+    if (argc > 1 && argv == nullptr) {
+        return Result<void>::failure(
+            Error(ErrorCode::InvalidArgument, "argv must not be null when argc > 1"));
+    }
+    if (argc > 1 && arguments_non_empty(options.runtime.arguments)) {
+        return Result<void>::failure(Error(
+            ErrorCode::InvalidArgument,
+            "Ambiguous arguments: ContextOptions::runtime.arguments and argc/argv cannot both be set"));
+    }
+
     auto& s = app_state();
     std::lock_guard<std::mutex> lock(s.mutex);
     if (s.context && !s.context->is_shutdown()) {
@@ -178,25 +234,39 @@ Result<void> init(int argc, char* const* argv, const ContextOptions& options) {
     }
     auto ctx = Context::create(opts);
     if (!ctx) return Result<void>::failure(std::move(ctx.error()));
+    auto exec = SingleThreadedExecutor::create(ctx.value());
+    if (!exec) {
+        (void)ctx.value()->shutdown();
+        return Result<void>::failure(std::move(exec.error()));
+    }
     s.context = std::move(ctx.value());
-    s.executor.reset();
+    s.executor = std::move(exec.value());
     return Result<void>::success();
 }
 
 Result<std::shared_ptr<Node>> create_node(std::string_view name, const NodeOptions& options) {
     std::shared_ptr<Context> ctx;
+    std::shared_ptr<SingleThreadedExecutor> exec;
     {
         auto& s = app_state();
         std::lock_guard<std::mutex> lock(s.mutex);
         ctx = s.context;
+        exec = s.executor;
     }
-    if (!ctx || ctx->is_shutdown()) {
+    if (!ctx || ctx->is_shutdown() || !exec) {
         return Result<std::shared_ptr<Node>>::failure(
             Error(ErrorCode::InvalidState, "Global default dclcpp Context is not initialized"));
     }
     NodeOptions opts = options;
     opts.runtime.node_name = std::string(name);
-    return ctx->create_node(opts);
+    auto node = ctx->create_node(opts);
+    if (!node) return node;
+    auto added = exec->add_node(node.value());
+    if (!added) {
+        (void)node.value()->close();
+        return Result<std::shared_ptr<Node>>::failure(std::move(added.error()));
+    }
+    return node;
 }
 
 bool ok() noexcept {
@@ -221,21 +291,31 @@ Result<std::shared_ptr<SingleThreadedExecutor>> get_or_create_app_executor(
         ctx = s.context;
         exec = s.executor;
     }
-    if (!ctx || ctx->is_shutdown()) {
+    if (!ctx || ctx->is_shutdown() || !exec) {
         return Result<std::shared_ptr<SingleThreadedExecutor>>::failure(
             Error(ErrorCode::ContextShutdown, "Global default Context is not active"));
     }
-    if (!exec) {
-        auto created = SingleThreadedExecutor::create(ctx);
-        if (!created) return created;
-        auto& s = app_state();
-        std::lock_guard<std::mutex> lock(s.mutex);
-        if (!s.executor) s.executor = created.value();
-        exec = s.executor;
+    auto nb = NodeAccess::backing(*node);
+    if (!nb || node->is_closed()) {
+        return Result<std::shared_ptr<SingleThreadedExecutor>>::failure(
+            Error(ErrorCode::ParentDestroyed, "Node is closed"));
     }
     auto added = exec->add_node(node);
-    if (!added && added.error().code() != ErrorCode::Busy) {
-        return Result<std::shared_ptr<SingleThreadedExecutor>>::failure(std::move(added.error()));
+    if (!added) {
+        // Already attached to the default executor is expected (create_node auto-attaches).
+        // Distinguish "attached to THIS executor" vs "attached to a DIFFERENT executor".
+        bool already_on_default = false;
+        if (added.error().code() == ErrorCode::Busy) {
+            std::lock_guard<std::mutex> lock(nb->mutex);
+            if (auto cur = nb->attached_executor.lock()) {
+                // Verify by checking whether add_node returned Busy because it's already ours:
+                // We can check attached_nodes membership on exec cleanly by checking node's context.
+                already_on_default = (cur->context == nb->context);
+            }
+        }
+        if (!already_on_default) {
+            return Result<std::shared_ptr<SingleThreadedExecutor>>::failure(std::move(added.error()));
+        }
     }
     return Result<std::shared_ptr<SingleThreadedExecutor>>::success(std::move(exec));
 }
