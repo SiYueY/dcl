@@ -1,0 +1,69 @@
+name: DCL CI Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  static-conformance:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify public header zero-leak & dcltool boundary & Python stub parity
+        run: |
+          python3 - <<'PY'
+          import ast, pathlib, re
+
+          repo = pathlib.Path(".")
+          for hdr in (repo / "dmw/include/dmw").glob("*.hpp"):
+              txt = hdr.read_text(encoding="utf-8")
+              assert not re.search(r'#include\s*[<"](fastdds|fastrtps|fastcdr|rclcpp|rcl)/', txt), f"Leak in {hdr}"
+          for hdr in (repo / "dclcpp/include/dclcpp").glob("*.hpp"):
+              txt = hdr.read_text(encoding="utf-8")
+              assert not re.search(r'#include\s*[<"](fastdds|fastrtps|fastcdr|rclcpp)/', txt), f"Leak in {hdr}"
+          for pyfile in (repo / "dcltool/dcl_cli").glob("*.py"):
+              tree = ast.parse(pyfile.read_text(encoding="utf-8"))
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Import):
+                      for alias in node.names:
+                          assert not any(alias.name.startswith(p) for p in ("dclpy._dclpy", "_dclpy", "dmw", "fastdds", "fastrtps", "rclpy", "rclcpp")), f"Forbidden import {alias.name}"
+                  elif isinstance(node, ast.ImportFrom) and node.module:
+                      assert not any(node.module.startswith(p) for p in ("dclpy._dclpy", "_dclpy", "dmw", "fastdds", "fastrtps", "rclpy", "rclcpp")), f"Forbidden from-import {node.module}"
+                  elif isinstance(node, ast.Attribute):
+                      assert node.attr != "_native", f"Forbidden ._native access in {pyfile}"
+
+          # Verify dclpy/__init__.py __all__ matches canonical dclpy/__init__.pyi __all__
+          def extract_all(path: pathlib.Path) -> list[str]:
+              tree = ast.parse(path.read_text(encoding="utf-8"))
+              for stmt in tree.body:
+                  if isinstance(stmt, ast.Assign):
+                      for t in stmt.targets:
+                          if isinstance(t, ast.Name) and t.id == "__all__":
+                              return [e.value for e in stmt.value.elts if isinstance(e, ast.Constant)]
+              return []
+
+          pyi_all = extract_all(repo / "dclpy/dclpy/__init__.pyi")
+          py_all = extract_all(repo / "dclpy/dclpy/__init__.py")
+          assert len(pyi_all) == 191, f"Expected 191 canonical symbols, got {len(pyi_all)}"
+          assert set(py_all) == set(pyi_all), f"__all__ mismatch: {set(pyi_all) ^ set(py_all)}"
+          assert len(list((repo / "dclpy/dclpy").glob("*.pyi"))) == 19
+          print("Static boundary & 191-symbol stub parity checks PASSED")
+          PY
+
+  full-matrix-note:
+    # Full four-layer build/test requires controlled Fast DDS 2.6.12 (Humble) & 2.14.7 (Jazzy) SDKs.
+    # Run locally or on a self-hosted runner equipped with the controlled SDKs via:
+    #   ./scripts/verify_contract_closure.sh --distro humble --sdk-root <SDK_ROOT>
+    #   ./scripts/verify_contract_closure.sh --distro jazzy  --sdk-root <SDK_ROOT>
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify shell scripts syntax
+        run: |
+          bash -n scripts/verify_contract_closure.sh
+          bash -n docker/docker.sh
+          bash -n docker/humble.sh
+          bash -n docker/jazzy.sh
+          bash -n docker/cross-integration-test.sh

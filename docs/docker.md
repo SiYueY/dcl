@@ -328,9 +328,7 @@ Humble Client    -> Jazzy Server
 Jazzy Client     -> Humble Server
 ```
 
-当前 cross script 只覆盖 Topic/Service。
-
-Action common runtime实现后，应在同一机制增加 ActionClient/ActionServer cross-version probe；在实现落地前文档不声称 cross Action 已验证。
+当前 `docker/cross-integration-test.sh` 作为轻量 Topic/Service 跨版本快速探针保留；完整 Topic/Service/Action/Remote Parameter/TimeSource/Graph 四组合跨容器 UDPv4 互操作矩阵及四层回归验证说明见 [docs/RELEASE_QUALIFICATION.md](RELEASE_QUALIFICATION.md) 与 `scripts/verify_contract_closure.sh`。
 
 ## 12. Primary / compatibility validation
 

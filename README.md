@@ -2,15 +2,15 @@
 
 DDS Client Libraries — 基于 Fast DDS 的轻量级 C++17 / Python 通信库与命令行工具，提供语言无关的通信运行时（DMW）及符合各语言习惯的公开客户端接口。
 
-支持 Topic、Service、Action、Graph、Clock/Timer、QoS、Parameter、WaitSet、RuntimeType / Generic Data、TypeArchive Format 1.0、Observability 统计门面与 MCAP 0.1 / G-MCAP 录制回放；已在 **Ubuntu 22.04 / ROS 2 Humble / 受控 Fast DDS 2.6.12** 与 **Ubuntu 24.04 / ROS 2 Jazzy / 受控 Fast DDS 2.14.7** 双构建线完成全量实现、跨容器 UDPv4 四组合互操作及 Sanitizer 资格验证。
+支持 Topic、Service、Action、Graph、Clock/Timer、QoS、Parameter（含 6 个标准远程参数服务与 `/parameter_events`）、WaitSet、RuntimeType / Generic Data、TypeArchive Format 1.0、Observability 统计门面与 MCAP 0.1 / G-MCAP 录制回放；已在 **x86_64 Ubuntu 22.04 / ROS 2 Humble / 受控 Fast DDS 2.6.12** 与 **x86_64 Ubuntu 24.04 / ROS 2 Jazzy / 受控 Fast DDS 2.14.7** 双构建线完成四层实现、公开 API 合同收口、跨容器 UDPv4 四组合互操作及 Sanitizer 验证（`arm64` 实机、外部 `2.6.9` 现场对端及用户 G-API Final Sign-off 见 [发布资格报告](docs/RELEASE_QUALIFICATION.md) §6）。
 
 ## 模块
 
 | 模块 | 目录 | 职责 |
 | --- | --- | --- |
 | **DMW** | `dmw/` | C++17 通信运行时（`dmw::dmw`, `libdmw.so.1.0.0`）、协议状态机、TypeRegistry、TypeArchive、Observability 与原生资源安全边界 |
-| **DCLCPP** | `dclcpp/` | 零 Fast DDS / `rclcpp` 泄露的 C++17 客户端库（`dclcpp::dclcpp`, `libdclcpp.so.1.0.0`），提供类型安全 Topic/Service/Action/Executor/Future 与扩展门面 |
-| **DCLPY** | `dclpy/` | CPython 3.10–3.12 客户端库（`_dclpy` + 7 个标准 ROSIDL V1 ABI Provider 包），提供 `SingleThreadedExecutor`、`AsyncIOExecutor`、`AsyncParametersClient` 与公开 CDR / Generic 扩展门面 |
+| **DCLCPP** | `dclcpp/` | 零 Fast DDS / Fast CDR / `rclcpp` 泄露的 C++17 客户端库（`dclcpp::dclcpp`, `libdclcpp.so.1.0.0`）+ 7 个官方 ROSIDL C++ Provider（`dclcpp::*_dcl`），提供类型安全 Topic/Service/Action/Remote Parameter/Executor/Future 与扩展门面 |
+| **DCLPY** | `dclpy/` | CPython 3.10–3.12 客户端库（`dclpy 1.0.0` + 19 个规范 `.pyi` 类型存根 + 7 个标准 ROSIDL V1 ABI Provider 包），提供冻结的 191 符号公开 API、`SingleThreadedExecutor`、`AsyncIOExecutor`、`AsyncParametersClient` 与公开 CDR / Generic 扩展门面 |
 | **DCL Tool** | `dcltool/` | 严格仅依赖 `dclpy` 公开 API 的官方 `dcl` CLI（`node` / `topic` / `service` / `action` / `param` / `interface` / `doctor` / `record` / `replay`） |
 
 ## 权威设计与交付文档
@@ -23,16 +23,18 @@ DDS Client Libraries — 基于 Fast DDS 的轻量级 C++17 / Python 通信库�
 
 ## 公开 API 快速示例
 
-### C++17 (`dclcpp::dclcpp`)
+### C++17 (`dclcpp::dclcpp` + `dclcpp::std_msgs_dcl`)
 
 ```cpp
 #include <dclcpp/dclcpp.hpp>
+#include <std_msgs_dcl/msg/string.hpp>
 
 dclcpp::ContextOptions opts{};
 opts.runtime.domain_id = 0;
 opts.runtime.runtime_mode = dclcpp::RuntimeMode::ROS2;
 auto ctx = dclcpp::value_or_throw(dclcpp::Context::create(opts));
 auto node = dclcpp::value_or_throw(ctx->create_node("example_cpp_node"));
+auto pub = dclcpp::value_or_throw(node->create_publisher<std_msgs::msg::String>("/chatter", 10));
 auto exec = dclcpp::value_or_throw(dclcpp::SingleThreadedExecutor::create(ctx));
 dclcpp::value_or_throw(exec->add_node(node));
 ```
@@ -43,13 +45,11 @@ dclcpp::value_or_throw(exec->add_node(node));
 import dclpy
 from std_msgs_dclpy.msg import String
 
-ctx = dclpy.Context(domain_id=0, runtime_mode=dclpy.RuntimeMode.ROS2)
-node = dclpy.Node("example_py_node", context=ctx)
-pub = node.create_publisher(String, "/chatter", dclpy.QoSProfile(depth=10))
-pub.publish(String(data="hello dcl"))
-pub.close()
-node.close()
-ctx.shutdown(timeout=5.0)
+with dclpy.Context(domain_id=0, runtime_mode=dclpy.RuntimeMode.ROS2) as ctx:
+    node = ctx.create_node("example_py_node")
+    pub = node.create_publisher(String, "/chatter", dclpy.Qos.keep_last(10))
+    pub.publish(String(data="hello dcl"))
+    pub.close()
 ```
 
 ### CLI (`dcl`)
@@ -65,7 +65,7 @@ python3 -m dcl_cli replay capture.mcap --rate 1.0
 
 ## 构建与测试
 
-仓库提供 Ubuntu 22.04 / Humble 与 Ubuntu 24.04 / Jazzy 的 Docker 开发环境：
+### 1. DMW 单层快速开发脚本（仅构建/测试 `dmw/`）
 
 ```bash
 ./docker/humble.sh build
@@ -74,7 +74,16 @@ python3 -m dcl_cli replay capture.mcap --rate 1.0
 ./docker/jazzy.sh test
 ```
 
-完整四层组件（DMW / DCLCPP / DCLPY / DCL Tool）在受控 SDK 下的精确构建、安装与验证清单见 [docs/RELEASE_QUALIFICATION.md](docs/RELEASE_QUALIFICATION.md)。
+### 2. 四层完整合同回归验证（DMW + DCLCPP + DCLPY + DCL Tool）
+
+在已准备好受控 Fast DDS SDK（Humble `2.6.12` / Jazzy `2.14.7`）的环境中执行：
+
+```bash
+./scripts/verify_contract_closure.sh --distro humble --sdk-root <SDK_ROOT>
+./scripts/verify_contract_closure.sh --distro jazzy  --sdk-root <SDK_ROOT>
+```
+
+详细依赖清单、门禁状态与剩余外部验证项见 [docs/RELEASE_QUALIFICATION.md](docs/RELEASE_QUALIFICATION.md)。
 
 ## License
 
