@@ -3,113 +3,24 @@
 #include <algorithm>
 #include <fstream>
 #include <iterator>
+#include <limits>
+#include <map>
 #include <mutex>
+#include <new>
 #include <vector>
 
 #include <openssl/sha.h>
 #include <tinyxml2.h>
-#include <fastrtps/config.h>
-#include <fastrtps/xmlparser/XMLParser.h>
-#include <fastrtps/xmlparser/XMLTree.h>
-#include <fastdds/rtps/transport/UDPv4TransportDescriptor.h>
-#include <fastdds/rtps/transport/UDPv6TransportDescriptor.h>
-#include <fastdds/rtps/transport/TCPv4TransportDescriptor.h>
-#include <fastdds/rtps/transport/TCPv6TransportDescriptor.h>
-#include <fastdds/rtps/transport/shared_mem/SharedMemTransportDescriptor.h>
+#include <fastdds/dds/domain/DomainParticipantFactory.hpp>
 
 namespace dmw::impl {
 namespace {
 
-namespace xml = eprosima::fastrtps::xmlparser;
-namespace rtps = eprosima::fastdds::rtps;
-using Transport = std::shared_ptr<rtps::TransportDescriptorInterface>;
 using Element = tinyxml2::XMLElement;
+using eprosima::fastdds::dds::DomainParticipantFactory;
+using eprosima::fastrtps::types::ReturnCode_t;
 
 Error invalid_profile(const char* message) { return Error(ErrorCode::InvalidArgument, message); }
-
-// Only the descriptor-filling exported parser functions are used here. The
-// upstream parseXMLTransportData function also inserts into a global registry.
-class DescriptorParser : private xml::XMLParser {
-public:
-    static Result<Transport> parse(Element& element) {
-#if FASTRTPS_VERSION_MINOR >= 14
-        if (validateXMLTransportElements(element) != xml::XMLP_ret::XML_OK) {
-            return Result<Transport>::failure(invalid_profile("Invalid XML transport element"));
-        }
-#endif
-        auto* type = element.FirstChildElement("type");
-        if (type == nullptr || type->GetText() == nullptr) {
-            return Result<Transport>::failure(invalid_profile("Missing XML transport type"));
-        }
-
-        const std::string kind(type->GetText());
-        Transport descriptor;
-        xml::XMLP_ret result = xml::XMLP_ret::XML_OK;
-        if (kind == "UDPv4" || kind == "UDPv6") {
-            std::shared_ptr<rtps::UDPTransportDescriptor> udp;
-            if (kind == "UDPv4")
-                udp = std::make_shared<rtps::UDPv4TransportDescriptor>();
-            else
-                udp = std::make_shared<rtps::UDPv6TransportDescriptor>();
-            descriptor = udp;
-            if (auto* port = element.FirstChildElement("output_port")) {
-                int value = 0;
-                if (getXMLInt(port, &value, 0) != xml::XMLP_ret::XML_OK || value < 0 ||
-                    value > 65535) {
-                    return Result<Transport>::failure(
-                        invalid_profile("Invalid XML UDP output port"));
-                }
-                udp->m_output_udp_socket = static_cast<std::uint16_t>(value);
-            }
-            if (auto* nonblocking = element.FirstChildElement("non_blocking_send")) {
-                result = getXMLBool(nonblocking, &udp->non_blocking_send, 0);
-            }
-        } else if (kind == "SHM") {
-            descriptor = std::make_shared<rtps::SharedMemTransportDescriptor>();
-            result = parseXMLCommonSharedMemTransportData(&element, descriptor);
-        } else if (kind == "TCPv4" || kind == "TCPv6") {
-            if (kind == "TCPv4")
-                descriptor = std::make_shared<rtps::TCPv4TransportDescriptor>();
-            else
-                descriptor = std::make_shared<rtps::TCPv6TransportDescriptor>();
-            result = parseXMLCommonTCPTransportData(&element, descriptor);
-            if (result == xml::XMLP_ret::XML_OK && kind == "TCPv4") {
-                if (auto* wan = element.FirstChildElement("wan_addr")) {
-                    std::string address;
-                    result = getXMLString(wan, &address, 0);
-                    if (result == xml::XMLP_ret::XML_OK) {
-                        std::static_pointer_cast<rtps::TCPv4TransportDescriptor>(descriptor)
-                            ->set_WAN_address(address);
-                    }
-                }
-            }
-        } else {
-            return Result<Transport>::failure(invalid_profile("Unknown XML transport type"));
-        }
-#if FASTRTPS_VERSION_MINOR >= 14
-        if (result == xml::XMLP_ret::XML_OK) {
-            result = parseXMLCommonTransportData(&element, descriptor);
-        }
-        if (result == xml::XMLP_ret::XML_OK) {
-            result = parseXMLPortBasedTransportData(
-                &element,
-                std::dynamic_pointer_cast<rtps::PortBasedTransportDescriptor>(descriptor));
-        }
-        if (result == xml::XMLP_ret::XML_OK && kind != "SHM") {
-            result = parseXMLSocketTransportData(
-                &element, std::dynamic_pointer_cast<rtps::SocketTransportDescriptor>(descriptor));
-        }
-#else
-        if (result == xml::XMLP_ret::XML_OK && kind != "SHM") {
-            result = parseXMLCommonTransportData(&element, descriptor);
-        }
-#endif
-        if (result != xml::XMLP_ret::XML_OK) {
-            return Result<Transport>::failure(invalid_profile("Invalid XML transport descriptor"));
-        }
-        return Result<Transport>::success(std::move(descriptor));
-    }
-};
 
 std::vector<Element*> profile_groups(tinyxml2::XMLDocument& document) {
     std::vector<Element*> groups;
@@ -142,96 +53,6 @@ Result<Element*> select_participant(const std::vector<Element*>& groups, const s
     return Result<Element*>::success(selected);
 }
 
-Result<std::vector<Transport>> load_transports(
-    const std::vector<Element*>& groups, Element& selected) {
-    std::vector<Transport> transports;
-    auto* rtps = selected.FirstChildElement("rtps");
-    auto* references = rtps ? rtps->FirstChildElement("userTransports") : nullptr;
-    if (!references) return Result<std::vector<Transport>>::success(std::move(transports));
-    for (auto* reference = references->FirstChildElement("transport_id"); reference;
-         reference = reference->NextSiblingElement("transport_id")) {
-        const auto* id = reference->GetText();
-        if (!id)
-            return Result<std::vector<Transport>>::failure(
-                invalid_profile("Empty transport reference"));
-        Element* selected_descriptor = nullptr;
-        for (auto* group : groups) {
-            for (auto* list = group->FirstChildElement("transport_descriptors"); list;
-                 list = list->NextSiblingElement("transport_descriptors")) {
-                for (auto* entry = list->FirstChildElement("transport_descriptor"); entry;
-                     entry = entry->NextSiblingElement("transport_descriptor")) {
-                    auto* entry_id = entry->FirstChildElement("transport_id");
-                    if (!entry_id || !entry_id->GetText() ||
-                        std::string_view(id) != entry_id->GetText())
-                        continue;
-                    if (selected_descriptor) {
-                        return Result<std::vector<Transport>>::failure(
-                            invalid_profile("Ambiguous transport reference"));
-                    }
-                    selected_descriptor = entry;
-                }
-            }
-        }
-        if (!selected_descriptor) {
-            return Result<std::vector<Transport>>::failure(
-                invalid_profile("Transport reference was not found in this file"));
-        }
-        auto transport = DescriptorParser::parse(*selected_descriptor);
-        if (!transport)
-            return Result<std::vector<Transport>>::failure(std::move(transport.error()));
-        transports.push_back(std::move(transport.value()));
-    }
-    return Result<std::vector<Transport>>::success(std::move(transports));
-}
-
-eprosima::fastdds::dds::DomainParticipantQos project_attributes(
-    const eprosima::fastrtps::rtps::RTPSParticipantAttributes& source) {
-    eprosima::fastdds::dds::DomainParticipantQos qos;
-    qos.user_data().setValue(source.userData);
-    qos.allocation() = source.allocation;
-    auto& wire = qos.wire_protocol();
-    wire.prefix = source.prefix;
-    wire.participant_id = source.participantID;
-    wire.builtin = source.builtin;
-    wire.port = source.port;
-    wire.throughput_controller = source.throughputController;
-    wire.default_unicast_locator_list = source.defaultUnicastLocatorList;
-    wire.default_multicast_locator_list = source.defaultMulticastLocatorList;
-    auto& transport = qos.transport();
-    transport.user_transports = source.userTransports;
-    transport.use_builtin_transports = source.useBuiltinTransports;
-    transport.send_socket_buffer_size = source.sendSocketBufferSize;
-    transport.listen_socket_buffer_size = source.listenSocketBufferSize;
-    qos.name() = source.getName();
-    qos.flow_controllers() = source.flow_controllers;
-    // Preserve native constructor defaults (including Statistics physical-data
-    // properties) while applying explicit profile property values.
-    auto& properties = qos.properties().properties();
-    for (const auto& property : source.properties.properties()) {
-        const auto found = std::find_if(
-            properties.begin(), properties.end(),
-            [&](const auto& item) { return item.name() == property.name(); });
-        if (found == properties.end())
-            properties.push_back(property);
-        else
-            found->value() = property.value();
-    }
-    qos.properties().binary_properties() = source.properties.binary_properties();
-#if FASTRTPS_VERSION_MINOR >= 14
-    wire.default_external_unicast_locators = source.default_external_unicast_locators;
-    wire.ignore_non_matching_locators = source.ignore_non_matching_locators;
-    transport.max_msg_size_no_frag = source.max_msg_size_no_frag;
-    transport.netmask_filter = source.netmaskFilter;
-    qos.builtin_controllers_sender_thread() = source.builtin_controllers_sender_thread;
-    qos.timed_events_thread() = source.timed_events_thread;
-    qos.discovery_server_thread() = source.discovery_server_thread;
-#if HAVE_SECURITY
-    qos.security_log_thread() = source.security_log_thread;
-#endif
-#endif
-    return qos;
-}
-
 Result<std::string> content_digest(const std::string& content) {
     unsigned char digest[SHA256_DIGEST_LENGTH];
     if (!SHA256(reinterpret_cast<const unsigned char*>(content.data()), content.size(), digest)) {
@@ -250,7 +71,7 @@ Result<std::string> content_digest(const std::string& content) {
 
 }  // namespace
 
-Result<ParticipantProfile> load_participant_profile(const FastDdsProfileRef& profile) {
+Result<ParticipantProfile> load_participant_profile(const FastDdsProfileRef& profile) try {
     if (profile.xml_path.empty() || profile.participant_profile.empty() ||
         profile.xml_path.find('\0') != std::string::npos ||
         profile.participant_profile.find('\0') != std::string::npos) {
@@ -276,21 +97,15 @@ Result<ParticipantProfile> load_participant_profile(const FastDdsProfileRef& pro
     const auto groups = profile_groups(document);
     auto selected = select_participant(groups, profile.participant_profile);
     if (!selected) return Result<ParticipantProfile>::failure(std::move(selected.error()));
-    // Serialize exported parser helpers, without native entity creation or
-    // global profile loading. All returned descriptors are privately owned.
-    static std::mutex parser_mutex;
-    std::lock_guard lock(parser_mutex);
-    auto transports = load_transports(groups, *selected.value());
-    if (!transports) return Result<ParticipantProfile>::failure(std::move(transports.error()));
-    tinyxml2::XMLDocument isolated;
-    auto* group = isolated.NewElement("profiles");
-    isolated.InsertEndChild(group);
-    auto* participant = selected.value()->DeepClone(&isolated)->ToElement();
-    group->InsertEndChild(participant);
+    auto digest = content_digest(content);
+    if (!digest) return Result<ParticipantProfile>::failure(std::move(digest.error()));
+    if (content.size() > std::numeric_limits<unsigned>::max()) {
+        return Result<ParticipantProfile>::failure(
+            invalid_profile("Profile snapshot is too large"));
+    }
+
     ParticipantProfile result;
-    if (auto* rtps = participant->FirstChildElement("rtps")) {
-        if (auto* references = rtps->FirstChildElement("userTransports"))
-            rtps->DeleteChild(references);
+    if (auto* rtps = selected.value()->FirstChildElement("rtps")) {
         if (auto* builtin = rtps->FirstChildElement("builtin")) {
             result.explicit_reader_history =
                 builtin->FirstChildElement("readerHistoryMemoryPolicy") != nullptr;
@@ -298,23 +113,78 @@ Result<ParticipantProfile> load_participant_profile(const FastDdsProfileRef& pro
                 builtin->FirstChildElement("writerHistoryMemoryPolicy") != nullptr;
         }
     }
-    xml::up_base_node_t parsed;
-    if (xml::XMLParser::loadXML(isolated, parsed) != xml::XMLP_ret::XML_OK || !parsed ||
-        parsed->getChildren().size() != 1) {
-        return Result<ParticipantProfile>::failure(invalid_profile("Invalid participant profile"));
+
+    // Only track DCL load provenance, never native QoS/transport semantics.
+    // Failed loads remain poisoned: the factory offers no global rollback.
+    struct LoadRecord {
+        std::string digest;
+        bool ready{false};
+    };
+    static std::mutex load_mutex;
+    static std::map<std::string, LoadRecord> loads;
+    std::lock_guard lock(load_mutex);
+    auto* factory = DomainParticipantFactory::get_instance();
+    std::vector<std::string> names;
+    for (auto* group : groups) {
+        for (auto* entry = group->FirstChildElement("participant"); entry;
+             entry = entry->NextSiblingElement("participant")) {
+            const auto* name = entry->Attribute("profile_name");
+            if (!name || !*name || std::find(names.begin(), names.end(), name) != names.end()) {
+                return Result<ParticipantProfile>::failure(
+                    invalid_profile("Missing or duplicate participant profile name"));
+            }
+            names.emplace_back(name);
+            const auto known = loads.find(name);
+            if (known != loads.end()) {
+                if (known->second.digest != digest.value()) {
+                    return Result<ParticipantProfile>::failure(
+                        invalid_profile("Participant profile name has a different snapshot"));
+                }
+                if (!known->second.ready) {
+                    return Result<ParticipantProfile>::failure(Error(
+                        ErrorCode::InvalidState,
+                        "Previous native profile load failed; global side effects may remain"));
+                }
+            } else {
+                eprosima::fastdds::dds::DomainParticipantQos existing;
+                if (factory->get_participant_qos_from_profile(name, existing) ==
+                    ReturnCode_t::RETCODE_OK) {
+                    return Result<ParticipantProfile>::failure(
+                        invalid_profile("Participant profile name is already externally loaded"));
+                }
+            }
+        }
     }
-    auto* node = dynamic_cast<xml::DataNode<eprosima::fastrtps::ParticipantAttributes>*>(
-        parsed->getChildren().front().get());
-    if (!node)
+
+    const bool reuse = loads.find(profile.participant_profile) != loads.end();
+    if (!reuse) {
+        // Reserve all provenance before the first call that can mutate native
+        // global state. The caller must serialize external factory mutations.
+        for (const auto& name : names) loads.emplace(name, LoadRecord{digest.value(), false});
+        if (factory->load_XML_profiles_string(
+                content.data(), static_cast<unsigned>(content.size())) !=
+            ReturnCode_t::RETCODE_OK) {
+            return Result<ParticipantProfile>::failure(
+                invalid_profile("Native XML load failed; global side effects may remain; snapshot "
+                                "will not be retried"));
+        }
+    }
+    if (factory->get_participant_qos_from_profile(profile.participant_profile, result.qos) !=
+        ReturnCode_t::RETCODE_OK) {
+        for (const auto& name : names) loads.at(name).ready = false;
         return Result<ParticipantProfile>::failure(
-            invalid_profile("Invalid participant profile node"));
-    auto attributes = node->getData();
-    result.qos = project_attributes(attributes->rtps);
-    result.qos.transport().user_transports = std::move(transports.value());
-    auto digest = content_digest(content);
-    if (!digest) return Result<ParticipantProfile>::failure(std::move(digest.error()));
+            invalid_profile("Native profile query failed; global side effects may remain"));
+    }
+    for (const auto& name : names) loads.at(name).ready = true;
     result.digest = std::move(digest.value());
     return Result<ParticipantProfile>::success(std::move(result));
+} catch (const std::bad_alloc&) {
+    return Result<ParticipantProfile>::failure(
+        Error(ErrorCode::ResourceExhausted, "Cannot allocate participant profile snapshot"));
+} catch (...) {
+    return Result<ParticipantProfile>::failure(Error(
+        ErrorCode::InvalidState,
+        "Unexpected profile failure; native global side effects may remain"));
 }
 
 }  // namespace dmw::impl

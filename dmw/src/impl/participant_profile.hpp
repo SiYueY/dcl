@@ -15,8 +15,10 @@ struct ParticipantProfile {
     bool explicit_writer_history{false};
 };
 
-/// Parse an explicitly selected profile into private owned state. Never calls
-/// the global XMLProfileManager loader or changes native factory defaults.
+/// Load an explicit immutable snapshot through the official factory API.
+/// Serializes DCL load/query calls and rejects observable name conflicts.
+/// External users must avoid conflicting names/IDs and concurrent mutation;
+/// native global side effects cannot be rolled back.
 Result<ParticipantProfile> load_participant_profile(const FastDdsProfileRef& profile);
 
 }  // namespace dmw::impl

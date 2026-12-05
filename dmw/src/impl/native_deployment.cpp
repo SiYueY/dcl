@@ -107,6 +107,13 @@ Result<void> configure_transport(const DeploymentOptions& options, PreparedDeplo
         transport.user_transports.push_back(std::make_shared<rtps::UDPv4TransportDescriptor>());
         transport.user_transports.push_back(std::make_shared<rtps::SharedMemTransportDescriptor>());
     }
+    // Factory QoS copies share descriptor pointers. Clone before applying any
+    // local overrides so later Contexts still see the original snapshot.
+    for (auto& descriptor : transport.user_transports) {
+        if (auto udp = std::dynamic_pointer_cast<rtps::UDPv4TransportDescriptor>(descriptor)) {
+            descriptor = std::make_shared<rtps::UDPv4TransportDescriptor>(*udp);
+        }
+    }
     if (options.interface_allowlist) {
         auto interfaces = resolve_interfaces(*options.interface_allowlist);
         if (!interfaces) return Result<void>::failure(std::move(interfaces.error()));
@@ -224,6 +231,10 @@ Result<PreparedDeployment> prepare_deployment(
         auto profile = load_participant_profile(*options.profile);
         if (!profile) return Result<PreparedDeployment>::failure(std::move(profile.error()));
         const auto& builtin = profile.value().qos.wire_protocol().builtin;
+        if (builtin.typelookup_config.use_client || builtin.typelookup_config.use_server) {
+            return Result<PreparedDeployment>::failure(
+                invalid("Profile requests unsupported active TypeLookup"));
+        }
         const auto memory = eprosima::fastrtps::rtps::PREALLOCATED_WITH_REALLOC_MEMORY_MODE;
         if (mode == RuntimeMode::ROS2 && ((profile.value().explicit_reader_history &&
                                            builtin.readerHistoryMemoryPolicy != memory) ||

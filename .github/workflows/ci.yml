@@ -70,8 +70,7 @@ jobs:
         run: |
           source /opt/ros/$ROS_DISTRO/setup.bash
           export ROS_DOMAIN_ID=188 RMW_IMPLEMENTATION=rmw_fastrtps_cpp FASTDDS_BUILTIN_TRANSPORTS=UDPv4
-          gid=24; if [[ "$ROS_DISTRO" == jazzy ]]; then gid=16; fi
-          cmake -S dmw -B build/stock -G Ninja -DCMAKE_BUILD_TYPE=Release -DDMW_ENABLE_DDS_INTEGRATION_TESTS=ON -DDMW_RMW_GID_SIZE=$gid
+          cmake -S dmw -B build/stock -G Ninja -DCMAKE_BUILD_TYPE=Release -DDMW_ENABLE_DDS_INTEGRATION_TESTS=ON -DDMW_ROS_PROFILE=$ROS_DISTRO
           cmake --build build/stock --parallel 2 --target dmw_ros2_topic_interop_test dmw_ros2_service_interop_test dmw_ros2_action_interop_test dmw_ros2_graph_interop_test dmw_ros2_graph_native_observer_test dmw_native_sample_test dmw_deployment_test dmw_context_shutdown_test dmw_endpoint_creation_fault_test
           ctest --test-dir build/stock -R '^dmw\.(ros2_(topic|service|action|graph)_interop|ros2_graph_native_observer|native_sample|deployment|context_shutdown|native_creation_fault\.)' --output-on-failure
           bash -n scripts/verify_contract_closure.sh

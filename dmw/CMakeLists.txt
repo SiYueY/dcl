@@ -45,34 +45,48 @@ if(DMW_ENABLE_TSAN)
         $<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:-no-pie>)
 endif()
 
-find_package(fastrtps 2.6.10 CONFIG REQUIRED)
+find_package(fastrtps 2.6 CONFIG REQUIRED)
+find_package(fastcdr CONFIG REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(DMW_TINYXML2 REQUIRED IMPORTED_TARGET tinyxml2)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
-# rmw_dds_common changed the Gid wire layout between ROS 2 generations: Humble
-# carries char[24] while Rolling/Jazzy carry char[16].  DMW cannot link a ROS 2
-# runtime package, so the graph metadata layout is selected from the Fast DDS
-# generation that ships with the target ROS 2 distribution.  A single DMW build
-# speaks one layout; mixing ROS 2 generations in one domain is not supported
-# (the same limitation applies to ROS 2 itself).
-set(
-    DMW_RMW_GID_SIZE
-    ""
-    CACHE STRING
-    "rmw_dds_common Gid octets (16 for Rolling/Jazzy, 24 for Humble); empty selects from the Fast DDS version"
-)
-if(DMW_RMW_GID_SIZE STREQUAL "")
-    if(fastrtps_VERSION VERSION_LESS "2.13")
-        set(DMW_RMW_GID_SIZE 24)
-    else()
-        set(DMW_RMW_GID_SIZE 16)
-    endif()
+# ROS metadata layout is a deployment choice, independent of the SDK version.
+set(DMW_ROS_PROFILE "none" CACHE STRING "ROS metadata profile: humble, jazzy, or none (DDS only)")
+set_property(CACHE DMW_ROS_PROFILE PROPERTY STRINGS humble jazzy none)
+if(DEFINED DMW_RMW_GID_SIZE)
+    message(FATAL_ERROR "DMW_RMW_GID_SIZE was removed; select DMW_ROS_PROFILE")
 endif()
-if(NOT DMW_RMW_GID_SIZE STREQUAL "16" AND NOT DMW_RMW_GID_SIZE STREQUAL "24")
-    message(FATAL_ERROR "DMW_RMW_GID_SIZE must be 16 or 24")
+if(DMW_ROS_PROFILE STREQUAL "humble")
+    set(dmw_rmw_gid_size 24)
+elseif(DMW_ROS_PROFILE STREQUAL "jazzy" OR DMW_ROS_PROFILE STREQUAL "none")
+    set(dmw_rmw_gid_size 16)
+else()
+    message(FATAL_ERROR "DMW_ROS_PROFILE must be humble, jazzy, or none")
 endif()
-message(STATUS "DMW graph metadata rmw Gid size: ${DMW_RMW_GID_SIZE}")
+set(dmw_ros2_enabled 1)
+if(DMW_ROS_PROFILE STREQUAL "none")
+    set(dmw_ros2_enabled 0)
+endif()
+message(STATUS "DMW ROS profile: ${DMW_ROS_PROFILE}")
+
+# Verify the public factory surface rather than pinning an arbitrary patch.
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_LIBRARIES fastrtps fastcdr)
+check_cxx_source_compiles("
+#include <fastdds/dds/domain/DomainParticipantFactory.hpp>
+int main() {
+    auto* factory = eprosima::fastdds::dds::DomainParticipantFactory::get_instance();
+    eprosima::fastdds::dds::DomainParticipantQos qos;
+    factory->load_XML_profiles_string(\"<profiles/>\", 11);
+    factory->get_participant_qos_from_profile(\"probe\", qos);
+    auto* participant = factory->create_participant(0, qos);
+    factory->delete_participant(participant);
+}" DMW_HAS_PUBLIC_FACTORY_PROFILE_API)
+unset(CMAKE_REQUIRED_LIBRARIES)
+if(NOT DMW_HAS_PUBLIC_FACTORY_PROFILE_API)
+    message(FATAL_ERROR "Official Fast DDS factory profile API is required")
+endif()
 
 add_library(dmw SHARED
     src/context.cpp
@@ -143,8 +157,8 @@ add_library(fastdds_binding INTERFACE)
 add_library(dmw::fastdds_binding ALIAS fastdds_binding)
 
 target_compile_features(dmw PUBLIC cxx_std_17)
-target_compile_definitions(dmw PRIVATE DMW_BUILDING_LIBRARY)
-target_compile_definitions(dmw PRIVATE DMW_RMW_GID_SIZE=${DMW_RMW_GID_SIZE})
+target_compile_definitions(dmw PRIVATE DMW_BUILDING_LIBRARY DMW_ROS2_ENABLED=${dmw_ros2_enabled})
+target_compile_definitions(dmw PRIVATE DMW_RMW_GID_SIZE=${dmw_rmw_gid_size})
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(dmw PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
@@ -156,7 +170,7 @@ target_include_directories(dmw
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_link_libraries(dmw PUBLIC fastrtps)
-target_link_libraries(dmw PRIVATE PkgConfig::DMW_TINYXML2 OpenSSL::Crypto)
+target_link_libraries(dmw PRIVATE fastcdr PkgConfig::DMW_TINYXML2 OpenSSL::Crypto)
 if(DMW_ENABLE_SANITIZERS)
     # Static DMW archives contain instrumented objects. Export the runtime
     # requirement so an installed consumer links them correctly as well.
@@ -172,7 +186,7 @@ target_include_directories(fastdds_binding
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
-target_link_libraries(fastdds_binding INTERFACE dmw fastrtps)
+target_link_libraries(fastdds_binding INTERFACE dmw fastrtps fastcdr)
 
 install(
     TARGETS dmw fastdds_binding
@@ -213,6 +227,12 @@ if(BUILD_TESTING)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         add_compile_options(-UNDEBUG)
     endif()
+    add_executable(dmw_ros_profile_test test/ros_profile_test.cpp)
+    target_compile_definitions(dmw_ros_profile_test PRIVATE DMW_TEST_ROS2_ENABLED=${dmw_ros2_enabled})
+    target_link_libraries(dmw_ros_profile_test PRIVATE dmw::dmw)
+    add_test(NAME dmw.ros_profile COMMAND dmw_ros_profile_test)
+    set_tests_properties(dmw.ros_profile PROPERTIES LABELS "unit;integration" TIMEOUT 30)
+
     add_executable(dmw_metadata_close_test test/metadata_close_test.cpp)
     target_include_directories(dmw_metadata_close_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(dmw_metadata_close_test PRIVATE dmw::dmw)
@@ -276,7 +296,7 @@ if(BUILD_TESTING)
     set_tests_properties(dmw.native_sample PROPERTIES LABELS "unit;integration" TIMEOUT 30)
     add_executable(dmw_graph_metadata_codec_test test/graph_metadata_codec_test.cpp)
     target_include_directories(dmw_graph_metadata_codec_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_compile_definitions(dmw_graph_metadata_codec_test PRIVATE DMW_RMW_GID_SIZE=${DMW_RMW_GID_SIZE})
+    target_compile_definitions(dmw_graph_metadata_codec_test PRIVATE DMW_RMW_GID_SIZE=${dmw_rmw_gid_size})
     target_link_libraries(dmw_graph_metadata_codec_test PRIVATE dmw::dmw fastcdr)
     add_test(NAME dmw.graph_metadata_codec COMMAND dmw_graph_metadata_codec_test)
     set_tests_properties(dmw.graph_metadata_codec PROPERTIES LABELS "unit" TIMEOUT 30)
@@ -534,6 +554,7 @@ if(BUILD_TESTING)
     )
 
     add_executable(dmw_graph_revision_test test/graph_revision_test.cpp)
+    target_compile_definitions(dmw_graph_revision_test PRIVATE DMW_RMW_GID_SIZE=${dmw_rmw_gid_size})
     target_include_directories(dmw_graph_revision_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(dmw_graph_revision_test PRIVATE dmw::dmw)
     add_test(NAME dmw.graph_revision COMMAND dmw_graph_revision_test)

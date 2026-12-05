@@ -1055,6 +1055,12 @@ Result<std::unique_ptr<Context>> Context::Impl::create(const ContextOptions& opt
         return Result<std::unique_ptr<Context>>::failure(
             Error(ErrorCode::InvalidArgument, "Invalid RuntimeMode"));
     }
+#if !DMW_ROS2_ENABLED
+    if (options.runtime_mode == RuntimeMode::ROS2) {
+        return Result<std::unique_ptr<Context>>::failure(
+            Error(ErrorCode::Unsupported, "ROS2 runtime requires a humble or jazzy DMW_ROS_PROFILE"));
+    }
+#endif
     auto ext_policy_valid = impl::validate_extension_resource_policy(options.extension_resources);
     if (!ext_policy_valid) {
         return Result<std::unique_ptr<Context>>::failure(std::move(ext_policy_valid.error()));

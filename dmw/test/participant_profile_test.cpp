@@ -5,7 +5,6 @@
 #include <cstdlib>
 #include <unistd.h>
 
-#include <fastrtps/xmlparser/XMLProfileManager.h>
 #include <fastdds/dds/domain/DomainParticipantFactory.hpp>
 #include <fastdds/rtps/transport/UDPv4TransportDescriptor.h>
 
@@ -109,28 +108,27 @@ int main() {
     assert(server->guidPrefix.value[0] == 0x44 && server->guidPrefix.value[2] == 1);
 
     ProfileFile first(profile("alpha", 21)), second(profile("beta", 42));
+    auto a = dmw::impl::load_participant_profile({first.path, "dmw_private_profile"});
+    assert(a);
     auto left = std::async(std::launch::async, [&] {
         return dmw::impl::load_participant_profile({first.path, "dmw_private_profile"});
     });
     auto right = std::async(std::launch::async, [&] {
         return dmw::impl::load_participant_profile({second.path, "dmw_private_profile"});
     });
-    auto a = left.get();
+    auto same = left.get();
     auto b = right.get();
-    assert(a && b);
-    assert(a.value().qos.name() == "alpha" && b.value().qos.name() == "beta");
+    assert(same && !b && b.error().code() == dmw::ErrorCode::InvalidArgument);
+    assert(a.value().qos.name() == "alpha");
     assert(a.value().explicit_reader_history && !a.value().explicit_writer_history);
     assert(!a.value().qos.transport().use_builtin_transports);
     assert(a.value().qos.transport().user_transports.size() == 1);
     auto udp_a = std::dynamic_pointer_cast<eprosima::fastdds::rtps::UDPv4TransportDescriptor>(
         a.value().qos.transport().user_transports.front());
-    auto udp_b = std::dynamic_pointer_cast<eprosima::fastdds::rtps::UDPv4TransportDescriptor>(
-        b.value().qos.transport().user_transports.front());
-    assert(udp_a && udp_b && udp_a != udp_b);
-    assert(udp_a->TTL == 21 && udp_b->TTL == 42);
+    assert(udp_a && udp_a->TTL == 21);
     assert(udp_a->maxMessageSize == 12000);
     assert(udp_a->interfaceWhiteList == std::vector<std::string>{"127.0.0.1"});
-    assert(a.value().digest.size() == 64 && a.value().digest != b.value().digest);
+    assert(a.value().digest.size() == 64);
     ProfileFile duplicate(profile("alpha", 21));
     auto same_content =
         dmw::impl::load_participant_profile({duplicate.path, "dmw_private_profile"});
@@ -153,30 +151,63 @@ int main() {
     std::string conflict = profile("conflict", 21);
     const auto position = conflict.find("PREALLOCATED_WITH_REALLOC");
     conflict.replace(position, std::string("PREALLOCATED_WITH_REALLOC").size(), "PREALLOCATED");
+    // Use new native names so this exercises the ROS QoS constraint rather
+    // than the already-tested snapshot-name conflict.
+    for (std::size_t pos = 0;
+         (pos = conflict.find("dmw_private_profile", pos)) != std::string::npos;) {
+        conflict.replace(pos, std::string("dmw_private_profile").size(), "dmw_history_conflict");
+        pos += std::string("dmw_history_conflict").size();
+    }
     ProfileFile incompatible(conflict);
-    options.deployment.profile->xml_path = incompatible.path;
+    options.deployment.profile = dmw::FastDdsProfileRef{incompatible.path, "dmw_history_conflict"};
     auto rejected = dmw::impl::prepare_deployment(options.deployment, {}, dmw::RuntimeMode::ROS2);
     assert(!rejected && rejected.error().code() == dmw::ErrorCode::InvalidArgument);
-    namespace xml = eprosima::fastrtps::xmlparser;
-    eprosima::fastrtps::ParticipantAttributes global;
-    assert(
-        xml::XMLProfileManager::fillParticipantAttributes("dmw_private_profile", global) !=
-        xml::XMLP_ret::XML_OK);
-    assert(!xml::XMLProfileManager::getTransportById("dmw_private_profile_transport"));
-    // Test-only oracle: after proving private loading left global state alone,
-    // compare with this installed version's full native loader and conversion.
     auto* factory = eprosima::fastdds::dds::DomainParticipantFactory::get_instance();
     using ReturnCode = eprosima::fastrtps::types::ReturnCode_t;
-    assert(factory->load_XML_profiles_file(first.path) == ReturnCode::RETCODE_OK);
     eprosima::fastdds::dds::DomainParticipantQos native;
     assert(
         factory->get_participant_qos_from_profile("dmw_private_profile", native) ==
         ReturnCode::RETCODE_OK);
     compare_qos(native, a.value().qos);
-    auto after_global_load =
-        dmw::impl::load_participant_profile({second.path, "dmw_private_profile"});
-    assert(after_global_load);
-    compare_qos(after_global_load.value().qos, b.value().qos);
+
+    // A local interface override must not mutate the factory's shared descriptor.
+    options.deployment.profile = dmw::FastDdsProfileRef{first.path, "dmw_private_profile"};
+    options.deployment.transport.reset();
+    options.deployment.interface_allowlist = std::vector<std::string>{};
+    auto local = dmw::impl::prepare_deployment(options.deployment, {}, dmw::RuntimeMode::DDS);
+    assert(local && local.value().effective.interface_allowlist.empty());
+    options.deployment.interface_allowlist.reset();
+    auto original = dmw::impl::prepare_deployment(options.deployment, {}, dmw::RuntimeMode::DDS);
+    assert(
+        original &&
+        original.value().effective.interface_allowlist == std::vector<std::string>{"127.0.0.1"});
+
+    const std::string external_xml =
+        R"(<profiles><participant profile_name="external_profile"/></profiles>)";
+    assert(
+        factory->load_XML_profiles_string(external_xml.data(), external_xml.size()) ==
+        ReturnCode::RETCODE_OK);
+    ProfileFile external(external_xml);
+    auto external_conflict =
+        dmw::impl::load_participant_profile({external.path, "external_profile"});
+    assert(
+        !external_conflict && external_conflict.error().code() == dmw::ErrorCode::InvalidArgument);
+
+    ProfileFile active_lookup(R"(<profiles><participant profile_name="active_lookup"><rtps>
+<builtin><typelookup_config><use_client>true</use_client></typelookup_config></builtin>
+</rtps></participant></profiles>)");
+    dmw::DeploymentOptions lookup_options;
+    lookup_options.profile = dmw::FastDdsProfileRef{active_lookup.path, "active_lookup"};
+    auto lookup = dmw::impl::prepare_deployment(lookup_options, {}, dmw::RuntimeMode::DDS);
+    assert(!lookup && lookup.error().code() == dmw::ErrorCode::InvalidArgument);
+
+    ProfileFile broken(R"(<profiles><participant profile_name="broken_profile"><rtps>
+<userTransports><transport_id>missing_descriptor</transport_id></userTransports>
+</rtps></participant></profiles>)");
+    auto failed_load = dmw::impl::load_participant_profile({broken.path, "broken_profile"});
+    assert(!failed_load);
+    auto repeated_load = dmw::impl::load_participant_profile({broken.path, "broken_profile"});
+    assert(!repeated_load && repeated_load.error().code() == dmw::ErrorCode::InvalidState);
     expect_failure("not xml");
     expect_failure(R"(<profiles><participant profile_name="other"/></profiles>)");
     expect_failure(R"(<profiles><participant profile_name="dmw_private_profile"/>

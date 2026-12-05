@@ -743,6 +743,7 @@ configure_dmw() {
         -B "${BUILD_DIR}" \
         -G "Ninja" \
         -DBUILD_TESTING=ON \
+        -DDMW_ROS_PROFILE="${ROS_DISTRO}" \
         -DDMW_ENABLE_DDS_INTEGRATION_TESTS=OFF
 }
 
@@ -804,6 +805,7 @@ configure_dmw_integration() {
         -B "${INTEGRATION_BUILD_DIR}" \
         -G "Ninja" \
         -DBUILD_TESTING=ON \
+        -DDMW_ROS_PROFILE="${ROS_DISTRO}" \
         -DDMW_ENABLE_DDS_INTEGRATION_TESTS=ON
 }
 

@@ -74,6 +74,18 @@ python3 -m dcl_cli replay capture.mcap --rate 1.0
 ./docker/jazzy.sh test
 ```
 
+DMW 的 ROS metadata 布局在构建时显式选择：`-DDMW_ROS_PROFILE=humble`
+使用 24 字节 GID，`jazzy` 使用 16 字节；默认 `none` 仅允许 DDS runtime，
+创建 ROS2 Context 返回 `Unsupported`。布局独立于 Fast DDS 版本，旧 GID override 已移除。
+安装包通过 `dmw_ROS_PROFILE` 提供所选 profile。Fast DDS 与 Fast CDR 必须来自匹配的官方 SDK，
+当前依赖检查接受 2.6 系列起并检查公开 factory API；实际支持范围以资格报告的运行证据为准。
+
+显式 XML profile 按文件内容快照加载，digest 记录到 `effective_deployment()`。
+官方 factory 解析 native QoS，DCL options 覆盖 profile，最后应用强制兼容约束。
+DCL 串行自己的 load/query：同名同 digest 可复用，同名不同 digest 或已可观察的外部同名 profile 拒绝。
+加载失败可能留下 native 全局副作用，相关名称不重试。进程内应使用不冲突的 profile 名和 transport descriptor ID，
+并避免其他库并发修改相同 native 配置；DCL 不提供全局隔离或 rollback。未指定 profile 时不主动加载用户文件。
+
 ### 2. 官方 SDK 核心回归验证
 
 使用普通 ROS 2 Humble / Jazzy Docker 开发环境，不再构建或安装定制 Fast DDS SDK：

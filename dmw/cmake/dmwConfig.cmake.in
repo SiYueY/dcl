@@ -3,6 +3,8 @@
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
-find_dependency(fastrtps 2.6.10 CONFIG)
+find_dependency(fastrtps 2.6 CONFIG)
+find_dependency(fastcdr CONFIG)
+set(dmw_ROS_PROFILE "@DMW_ROS_PROFILE@")
 
 include("${CMAKE_CURRENT_LIST_DIR}/dmwTargets.cmake")

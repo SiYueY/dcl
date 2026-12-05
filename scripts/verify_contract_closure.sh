@@ -8,14 +8,12 @@ if [[ $# != 2 || "$1" != --distro || ( "$2" != humble && "$2" != jazzy ) ]]; the
 fi
 distro="$2"
 domain=188
-gid_size=24
-if [[ "$distro" == jazzy ]]; then domain=189; gid_size=16; fi
+if [[ "$distro" == jazzy ]]; then domain=189; fi
 
 docker run --rm --entrypoint /bin/bash \
     --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e ROS_DOMAIN_ID="$domain" -e ROS_LOG_DIR=/tmp/dcl_ros_log \
     -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp -e FASTDDS_BUILTIN_TRANSPORTS=UDPv4 \
-    -e DCL_GID_SIZE="$gid_size" \
     -v "$repo:/workspace/dcl" -w /workspace/dcl "dcl:$distro" -c '
         set -eo pipefail
         source "/opt/ros/$ROS_DISTRO/setup.bash"
@@ -28,7 +26,7 @@ docker run --rm --entrypoint /bin/bash \
         dpkg-query -W "ros-$ROS_DISTRO-fastrtps" "ros-$ROS_DISTRO-fastcdr"
         cmake -S dmw -B "$root/dmw" -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_FLAGS_RELEASE="-O3 -UNDEBUG" -DBUILD_TESTING=ON \
-            -DDMW_ENABLE_DDS_INTEGRATION_TESTS=ON -DDMW_RMW_GID_SIZE="$DCL_GID_SIZE" \
+            -DDMW_ENABLE_DDS_INTEGRATION_TESTS=ON -DDMW_ROS_PROFILE="$ROS_DISTRO" \
             -Dfastrtps_DIR="/opt/ros/$ROS_DISTRO/share/fastrtps/cmake" \
             -DCMAKE_INSTALL_PREFIX="$dmw_install"
         cmake --build "$root/dmw" --parallel "$jobs" --target dmw_ros2_topic_interop_test \

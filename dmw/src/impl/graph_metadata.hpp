@@ -43,12 +43,10 @@ inline constexpr const char* kGraphMetadataTypeName =
 ///
 /// The wire layout changed between ROS 2 generations: Humble uses `char[24]`
 /// while Rolling/Jazzy use `char[16]`.  DMW cannot link a ROS 2 runtime package
-/// to detect the peer, so the size is selected at build time from the Fast DDS
-/// generation that ships with the target ROS 2 distribution (see
-/// `DMW_RMW_GID_SIZE` in CMakeLists.txt).  The leading 16 octets always hold the
-/// DDS GUID for a Fast DDS implementation, so GUID extraction is layout-neutral.
+/// to detect the peer. DMW_ROS_PROFILE explicitly selects the layout; the
+/// leading 16 octets hold the DDS GUID for a Fast DDS implementation.
 #ifndef DMW_RMW_GID_SIZE
-#define DMW_RMW_GID_SIZE 16
+#error "Graph metadata requires the configured ROS profile layout"
 #endif
 inline constexpr std::size_t kRmwGidSize = DMW_RMW_GID_SIZE;
 inline constexpr std::size_t kDdsGuidSize = 16;
