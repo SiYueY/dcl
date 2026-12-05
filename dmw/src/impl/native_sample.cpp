@@ -75,6 +75,8 @@ public:
       max_serialized_bytes_(max_serialized_bytes),
       relations_(std::move(relations)),
       facts_(std::move(facts)) {
+        auto_fill_type_object(false);
+        auto_fill_type_information(false);
         if (const auto id = type_identifier()) type_identifier(*id);
         if (const auto info = type_information()) type_information(*info);
         if (const auto object = type_object()) type_object(*object);

@@ -64,6 +64,8 @@ public:
         m_typeSize = kMetadataPayloadSize;
         m_isGetKeyDefined = false;
         setName(kGraphMetadataTypeName);
+        auto_fill_type_object(false);
+        auto_fill_type_information(false);
     }
 
     bool serialize(void* data, eprosima::fastrtps::rtps::SerializedPayload_t* payload) override {
