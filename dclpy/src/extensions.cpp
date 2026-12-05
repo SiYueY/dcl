@@ -827,11 +827,6 @@ void bind_extensions(py::module_& module) {
         .def_readwrite("allocated_samples", &dmw::NativeResourceLimits::allocated_samples)
         .def_readwrite("extra_samples", &dmw::NativeResourceLimits::extra_samples)
         .def_readwrite("max_serialized_bytes", &dmw::NativeResourceLimits::max_serialized_bytes)
-        .def_readwrite(
-            "max_history_payload_bytes", &dmw::NativeResourceLimits::max_history_payload_bytes)
-        .def_readwrite(
-            "max_context_history_payload_bytes",
-            &dmw::NativeResourceLimits::max_context_history_payload_bytes)
         .def_readwrite("max_nodes", &dmw::NativeResourceLimits::max_nodes)
         .def_readwrite("max_endpoints", &dmw::NativeResourceLimits::max_endpoints)
         .def_readwrite(

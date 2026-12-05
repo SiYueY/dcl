@@ -220,8 +220,6 @@ class NativeResourceLimits:
     extra_samples: int = 1
     max_blocking_time: int = 100000000
     max_serialized_bytes: int = 16777216
-    max_history_payload_bytes: int = 134217728
-    max_context_history_payload_bytes: int = 536870912
     max_nodes: int = 256
     max_endpoints: int = 4096
     max_discovered_participants: int = 1024

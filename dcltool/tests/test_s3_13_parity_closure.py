@@ -19,9 +19,9 @@ from dcl_cli.main import main as cli_main
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 DISTRO = os.environ.get("ROS_DISTRO", "humble")
-DMW_INSTALL = REPO_ROOT / "build" / "docker" / DISTRO / "s2-native-profile" / "install"
-DCLCPP_INSTALL = REPO_ROOT / "build" / "docker" / DISTRO / "dclcpp" / "install"
-DCLPY_INSTALL = REPO_ROOT / "build" / "docker" / DISTRO / "dclpy" / "install"
+DMW_INSTALL = pathlib.Path(os.environ.get("DCL_DMW_INSTALL", REPO_ROOT / "build" / "docker" / DISTRO / "stock" / "dmw" / "install"))
+DCLCPP_INSTALL = pathlib.Path(os.environ.get("DCL_CPP_INSTALL", REPO_ROOT / "build" / "docker" / DISTRO / "stock" / "dclcpp" / "install"))
+DCLPY_INSTALL = pathlib.Path(os.environ.get("DCL_PY_INSTALL", REPO_ROOT / "build" / "docker" / DISTRO / "stock" / "dclpy" / "install"))
 
 
 def _readelf_dynamic(so_path: pathlib.Path) -> tuple[str | None, list[str]]:
@@ -202,8 +202,7 @@ int main(int argc, char** argv) {
         encoding="utf-8",
     )
     build_dir = tmp_path / "build"
-    sdk_dir = f"/workspace/sdk/gnr-install-{DISTRO}"
-    prefix_path = f"{sdk_dir};{DMW_INSTALL};{DCLCPP_INSTALL};/opt/ros/{DISTRO}"
+    prefix_path = f"{DMW_INSTALL};{DCLCPP_INSTALL};/opt/ros/{DISTRO}"
     subprocess.run(
         [
             "cmake",
@@ -253,7 +252,7 @@ int main(int argc, char** argv) {
     try:
         env = os.environ.copy()
         env["LD_LIBRARY_PATH"] = (
-            f"{DCLCPP_INSTALL / 'lib'}:{DMW_INSTALL / 'lib'}:{sdk_dir}/lib:"
+            f"{DCLCPP_INSTALL / 'lib'}:{DMW_INSTALL / 'lib'}:"
             + env.get("LD_LIBRARY_PATH", "")
         )
         res = subprocess.run(

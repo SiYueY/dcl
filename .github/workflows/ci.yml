@@ -52,18 +52,26 @@ jobs:
           print("Static boundary & 191-symbol stub parity checks PASSED")
           PY
 
-  full-matrix-note:
-    # Full four-layer build/test requires controlled Fast DDS 2.6.12 (Humble) & 2.14.7 (Jazzy) SDKs.
-    # Run locally or on a self-hosted runner equipped with the controlled SDKs via:
-    #   ./scripts/verify_contract_closure.sh --distro humble --sdk-root <SDK_ROOT>
-    #   ./scripts/verify_contract_closure.sh --distro jazzy  --sdk-root <SDK_ROOT>
+  stock-dmw-core:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [humble, jazzy]
+    container: ros:${{ matrix.distro }}-ros-base
     steps:
       - uses: actions/checkout@v4
-      - name: Verify shell scripts syntax
+      - name: Install official dependencies
         run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential cmake ninja-build pkg-config libssl-dev libtinyxml2-dev ros-$ROS_DISTRO-fastrtps ros-$ROS_DISTRO-rmw-fastrtps-cpp ros-$ROS_DISTRO-example-interfaces ros-$ROS_DISTRO-rclcpp-action ros-$ROS_DISTRO-std-msgs ros-$ROS_DISTRO-rosidl-typesupport-fastrtps-cpp
+      - name: Compile and exercise stock SDK core
+        shell: bash
+        run: |
+          source /opt/ros/$ROS_DISTRO/setup.bash
+          export ROS_DOMAIN_ID=188 RMW_IMPLEMENTATION=rmw_fastrtps_cpp FASTDDS_BUILTIN_TRANSPORTS=UDPv4
+          gid=24; if [[ "$ROS_DISTRO" == jazzy ]]; then gid=16; fi
+          cmake -S dmw -B build/stock -G Ninja -DCMAKE_BUILD_TYPE=Release -DDMW_ENABLE_DDS_INTEGRATION_TESTS=ON -DDMW_RMW_GID_SIZE=$gid
+          cmake --build build/stock --parallel 2 --target dmw_ros2_topic_interop_test dmw_ros2_service_interop_test dmw_ros2_action_interop_test dmw_ros2_graph_interop_test dmw_ros2_graph_native_observer_test dmw_native_sample_test dmw_deployment_test dmw_context_shutdown_test dmw_endpoint_creation_fault_test
+          ctest --test-dir build/stock -R '^dmw\.(ros2_(topic|service|action|graph)_interop|ros2_graph_native_observer|native_sample|deployment|context_shutdown|native_creation_fault\.)' --output-on-failure
           bash -n scripts/verify_contract_closure.sh
-          bash -n docker/docker.sh
-          bash -n docker/humble.sh
-          bash -n docker/jazzy.sh
-          bash -n docker/cross-integration-test.sh

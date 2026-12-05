@@ -34,7 +34,6 @@
 #include "dmw/type_archive.hpp"
 #include "dmw/type_schema.hpp"
 #include "dmw/wait_set.hpp"
-#include "impl/native_type_registry_coordinator.hpp"
 #include "impl/type_archive_codec.hpp"
 #include <openssl/evp.h>
 
@@ -447,94 +446,14 @@ int run_cold_restore_child(const std::string& archive_path, std::uint32_t domain
     auto ctx = dmw::Context::create(opts).value();
 
     auto rt_res = ctx->import_type_archive(arch_res.value());
-    if (!dmw::impl::NativeTypeRegistryCoordinator::instance().preventive_admission_available()) {
-        // Unpatched system Fast DDS must fail closed with Unsupported!
-        if (!rt_res.has_value() && rt_res.error().code() == dmw::ErrorCode::Unsupported) {
-            auto diag = ctx->extension_diagnostics();
-            assert(diag.type_archive_reject_count >= 1);
-            (void)ctx->shutdown();
-            return 0;
-        }
-        std::cerr << "cold_restore: expected Unsupported on unpatched Fast DDS!\n";
-        return 6;
+    if (!rt_res.has_value() && rt_res.error().code() == dmw::ErrorCode::Unsupported) {
+        auto diag = ctx->extension_diagnostics();
+        assert(diag.type_archive_reject_count >= 1);
+        (void)ctx->shutdown();
+        return 0;
     }
-
-    if (!rt_res.has_value()) {
-        std::cerr << "cold_restore: import_type_archive failed: " << rt_res.error().message() << "\n";
-        return 7;
-    }
-    const auto rt = std::move(rt_res.value());
-    assert(rt.identity().wire_type_name() == "DclArchOuter");
-    assert(rt.identity().level() == dmw::TypeIdentityLevel::CompleteAndMinimal);
-
-    // Idempotent second import succeeds cleanly
-    auto rt2 = ctx->import_type_archive(arch_res.value());
-    assert(rt2.has_value());
-    assert(ctx->extension_diagnostics().type_archive_import_bytes == raw.size());
-
-    // Introspect IDL & members from cold-restored RuntimeType
-    auto idl = rt.schema(dmw::SchemaFormat::OmgIdl);
-    assert(idl.has_value());
-    assert(idl.value().text.find("struct DclArchOuter") != std::string::npos);
-    assert(idl.value().text.find("DclArchInner") != std::string::npos);
-    assert(rt.members().value().size() == 6);
-
-    // Re-export from cold-restored RuntimeType and prove 100% byte-identical archive!
-    auto reexport = rt.export_archive().value();
-    auto rebytes = dmw::encode_type_archive(reexport).value();
-    if (rebytes != raw) {
-        std::cerr << "cold_restore: re-exported archive bytes differ from input!\n";
-        return 8;
-    }
-
-    // Build DynamicValue, encode, publish via GenericPublisher -> receive via GenericSubscriber -> decode!
-    auto node = ctx->create_node(dmw::NodeOptions{"cold_node", "/"}).value();
-    auto qos = dmw::Qos::keep_last(4).value();
-    assert(qos.set_reliability(dmw::ReliabilityKind::Reliable).has_value());
-    auto gpub = node->create_generic_publisher(rt, "/cold_topic", qos).value();
-    auto gsub = node->create_generic_subscriber(rt, "/cold_topic", qos).value();
-    auto ws = ctx->create_wait_set().value();
-    auto reg = ws->add(*gsub).value();
-
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (std::chrono::steady_clock::now() < deadline) {
-        if (gpub->matched_subscriber_count().value() >= 1) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-    assert(gpub->matched_subscriber_count().value() >= 1);
-
-    auto b = dmw::DynamicValueBuilder::create(rt).value();
-    assert(b.set_bool({MemberPathElement::member(0)}, true).has_value());
-    assert(b.set_int64({MemberPathElement::member(1)}, 2).has_value());  // BLUE
-    assert(b.set_int64({MemberPathElement::member(2), MemberPathElement::member(0)}, -321).has_value());
-    assert(b.set_double({MemberPathElement::member(2), MemberPathElement::member(1)}, 6.25).has_value());
-    assert(b.set_int64({MemberPathElement::member(3), MemberPathElement::index(0)}, -10).has_value());
-    assert(b.set_int64({MemberPathElement::member(3), MemberPathElement::index(1)}, 20).has_value());
-    assert(b.set_int64({MemberPathElement::member(3), MemberPathElement::index(2)}, -30).has_value());
-    assert(b.append_uint64({MemberPathElement::member(4)}, 1000).has_value());
-    assert(b.append_uint64({MemberPathElement::member(4)}, 2000).has_value());
-    assert(b.set_string({MemberPathElement::member(5)}, "cold_ok").has_value());
-
-    auto sample_out = dmw::encode(gpub->topic_identity(), rt, b.build().value()).value();
-    assert(gpub->write(sample_out).has_value());
-
-    auto wr = ws->wait(dmw::WaitTimeout::finite(std::chrono::seconds(5)).value()).value();
-    assert(wr.status() == dmw::WaitStatus::Ready);
-
-    dmw::SerializedSample sample_in;
-    assert(gsub->read(sample_in).value() == true);
-    auto dv = dmw::decode(rt, sample_in).value();
-    assert(dv.member("active").value().as_bool().value() == true);
-    assert(dv.member("color").value().as_int64().value() == 2);
-    assert(dv.member("inner").value().member("a").value().as_int64().value() == -321);
-    assert(std::fabs(dv.member("inner").value().member("b").value().as_double().value() - 6.25) < 1e-9);
-    assert(dv.member("fixed").value().element(2).value().as_int64().value() == -30);
-    assert(dv.member("items").value().element(1).value().as_uint64().value() == 2000);
-    assert(dv.member("tag").value().as_string().value() == "cold_ok");
-
-    assert(ws->remove(reg).has_value());
-    assert(ctx->shutdown().has_value());
-    return 0;
+    std::cerr << "cold_restore: expected Unsupported for native archive import\n";
+    return 6;
 }
 
 }  // namespace
@@ -574,11 +493,7 @@ int main(int argc, char** argv) {
     assert(waitpid(pid, &status, 0) == pid);
     std::remove(tmp_path.c_str());
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    const bool has_gnr =
-        dmw::impl::NativeTypeRegistryCoordinator::instance().preventive_admission_available();
-    std::cout << "  PASS (" << (has_gnr ? "cold restore + Generic E2E + byte-identical re-export"
-                                        : "unpatched fail-closed")
-              << ")\n";
+    std::cout << "  PASS (native archive import rejected)\n";
     std::cout << "ALL S2-12 TYPE ARCHIVE TESTS PASSED\n";
     return 0;
 }

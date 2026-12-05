@@ -1,132 +1,66 @@
 #!/usr/bin/env bash
-# Reproducible four-layer DCL verification runner (DMW + DCLCPP + DCLPY + DCL Tool)
-# Usage:
-#   ./scripts/verify_contract_closure.sh --distro humble [--sdk-root /path/to/sdk] [--mcap-vendor /path/to/vendor]
-#   ./scripts/verify_contract_closure.sh --distro jazzy  [--sdk-root /path/to/sdk] [--mcap-vendor /path/to/vendor]
+# Stock ROS SDK core verification during DI. Does not grant release qualification.
 set -euo pipefail
-
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DISTRO=""
-SDK_ROOT="${DCL_SDK_ROOT:-/home/siyuey/workspace/dcl/native-profile-recipe-20261201}"
-MCAP_VENDOR="${DCL_MCAP_VENDOR:-/home/siyuey/workspace/dcl/feasibility-validation-20261125/phase2/mcap/vendor}"
-
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --distro)
-            DISTRO="$2"
-            shift 2
-            ;;
-        --sdk-root)
-            SDK_ROOT="$2"
-            shift 2
-            ;;
-        --mcap-vendor)
-            MCAP_VENDOR="$2"
-            shift 2
-            ;;
-        *)
-            echo "Unknown argument: $1" >&2
-            exit 2
-            ;;
-    esac
-done
-
-if [[ "$DISTRO" != "humble" && "$DISTRO" != "jazzy" ]]; then
-    echo "Error: --distro must be 'humble' or 'jazzy'" >&2
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ $# != 2 || "$1" != --distro || ( "$2" != humble && "$2" != jazzy ) ]]; then
+    echo "Usage: $0 --distro {humble|jazzy}" >&2
     exit 2
 fi
+distro="$2"
+domain=188
+gid_size=24
+if [[ "$distro" == jazzy ]]; then domain=189; gid_size=16; fi
 
-if [[ ! -d "$SDK_ROOT/gnr-install-$DISTRO" ]]; then
-    echo "Error: controlled SDK directory not found: $SDK_ROOT/gnr-install-$DISTRO" >&2
-    exit 1
-fi
-
-DOMAIN_ID=188
-if [[ "$DISTRO" == "jazzy" ]]; then
-    DOMAIN_ID=189
-fi
-
-EXTRA_MOUNTS=()
-MCAP_PY_PATH=""
-if [[ -d "$MCAP_VENDOR" ]]; then
-    EXTRA_MOUNTS+=(-v "$MCAP_VENDOR:/workspace/mcap_vendor:ro")
-    MCAP_PY_PATH="/workspace/mcap_vendor:"
-fi
-
-echo "=== [DCL Verify] Running four-layer contract closure verification for $DISTRO ==="
-
-docker run --rm \
-    -e DCL_HOST_UID="$(id -u)" \
-    -e DCL_HOST_GID="$(id -g)" \
-    -e FASTDDS_BUILTIN_TRANSPORTS=UDPv4 \
-    -e ROS_LOG_DIR=/tmp/dcl_ros_log \
-    -e ROS_DOMAIN_ID="$DOMAIN_ID" \
-    -v "$REPO_ROOT:/workspace/dcl" \
-    -v "$SDK_ROOT:/workspace/sdk:ro" \
-    "${EXTRA_MOUNTS[@]}" \
-    "dcl:$DISTRO" bash -c "
-        set -e
-        source /opt/ros/$DISTRO/setup.bash
-        export CMAKE_PREFIX_PATH=\"/workspace/sdk/gnr-install-$DISTRO:/workspace/dcl/build/docker/$DISTRO/s2-native-profile/install:/workspace/dcl/build/docker/$DISTRO/dclcpp/install:\${CMAKE_PREFIX_PATH}\"
-        export LD_LIBRARY_PATH=\"/workspace/sdk/gnr-install-$DISTRO/lib:/workspace/dcl/build/docker/$DISTRO/s2-native-profile/install/lib:/workspace/dcl/build/docker/$DISTRO/dclcpp/install/lib:\${LD_LIBRARY_PATH:-}\"
-
-        echo '--- [1/5] Static layer boundary & zero-leak audit ---'
-        python3 - <<'PY'
-import ast, pathlib, re, subprocess, sys
-
-repo = pathlib.Path('/workspace/dcl')
-# 1. Public DMW headers: zero Fast DDS/Fast CDR/ROS includes
-for hdr in (repo / 'dmw/include/dmw').glob('*.hpp'):
-    txt = hdr.read_text(encoding='utf-8')
-    assert not re.search(r'#include\s*[<\"](fastdds|fastrtps|fastcdr|rclcpp|rcl)/', txt), f'Leak in {hdr}'
-
-# 2. Public DCLCPP headers & installed C++ provider headers: zero Fast DDS/Fast CDR/rclcpp includes
-for hdr in list((repo / 'dclcpp/include/dclcpp').glob('*.hpp')) + \
-           list(pathlib.Path('/workspace/dcl/build/docker/$DISTRO/dclcpp/install/include').glob('*_dcl/**/*.hpp')):
-    txt = hdr.read_text(encoding='utf-8')
-    assert not re.search(r'#include\s*[<\"](fastdds|fastrtps|fastcdr|rclcpp|rosidl_typesupport_fastrtps)/', txt), f'Leak in {hdr}'
-
-# 3. libdclcpp.so.1.0.0 DT_NEEDED audit
-needed = subprocess.check_output(
-    ['readelf', '-d', '/workspace/dcl/build/docker/$DISTRO/dclcpp/install/lib/libdclcpp.so.1.0.0'],
-    text=True
-)
-for forbidden in ('fastrtps', 'fastdds', 'fastcdr', 'rclcpp', 'rcl_interfaces_dcl'):
-    assert forbidden not in needed, f'Forbidden DT_NEEDED {forbidden} in libdclcpp.so.1.0.0'
-
-# 4. dcltool AST audit: zero private imports or ._native access
-for pyfile in (repo / 'dcltool/dcl_cli').glob('*.py'):
-    tree = ast.parse(pyfile.read_text(encoding='utf-8'))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert not any(alias.name.startswith(p) for p in ('dclpy._dclpy', '_dclpy', 'dmw', 'fastdds', 'fastrtps', 'rclpy', 'rclcpp')), f'Forbidden import in {pyfile}: {alias.name}'
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            assert not any(node.module.startswith(p) for p in ('dclpy._dclpy', '_dclpy', 'dmw', 'fastdds', 'fastrtps', 'rclpy', 'rclcpp')), f'Forbidden from-import in {pyfile}: {node.module}'
-        elif isinstance(node, ast.Attribute):
-            assert node.attr != '_native', f'Forbidden ._native access in {pyfile}'
-print('Static layer boundary & zero-leak audit PASSED')
-PY
-
-        echo '--- [2/5] DMW targeted tests (type_registry & generic) ---'
-        if [[ -w /workspace/dcl/build/docker/$DISTRO/s2-native-profile/Testing/Temporary ]]; then
-            ctest --test-dir /workspace/dcl/build/docker/$DISTRO/s2-native-profile -R 'type_registry|generic' --output-on-failure
-        else
-            /workspace/dcl/build/docker/$DISTRO/s2-native-profile/dmw_native_type_registry_test
-            /workspace/dcl/build/docker/$DISTRO/s2-native-profile/dmw_generic_runtime_test
+docker run --rm --entrypoint /bin/bash \
+    --user "$(id -u):$(id -g)" \
+    -e HOME=/tmp -e ROS_DOMAIN_ID="$domain" -e ROS_LOG_DIR=/tmp/dcl_ros_log \
+    -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp -e FASTDDS_BUILTIN_TRANSPORTS=UDPv4 \
+    -e DCL_GID_SIZE="$gid_size" \
+    -v "$repo:/workspace/dcl" -w /workspace/dcl "dcl:$distro" -c '
+        set -eo pipefail
+        source "/opt/ros/$ROS_DISTRO/setup.bash"
+        unset LD_PRELOAD
+        root="$PWD/build/docker/$ROS_DISTRO/stock"
+        dmw_install="$root/dmw/install"
+        cpp_install="$root/dclcpp/install"
+        py_install="$root/dclpy/install"
+        jobs="${DCL_BUILD_JOBS:-4}"
+        dpkg-query -W "ros-$ROS_DISTRO-fastrtps" "ros-$ROS_DISTRO-fastcdr"
+        cmake -S dmw -B "$root/dmw" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O3 -UNDEBUG" -DBUILD_TESTING=ON \
+            -DDMW_ENABLE_DDS_INTEGRATION_TESTS=ON -DDMW_RMW_GID_SIZE="$DCL_GID_SIZE" \
+            -Dfastrtps_DIR="/opt/ros/$ROS_DISTRO/share/fastrtps/cmake" \
+            -DCMAKE_INSTALL_PREFIX="$dmw_install"
+        cmake --build "$root/dmw" --parallel "$jobs" --target dmw_ros2_topic_interop_test \
+            dmw_ros2_service_interop_test dmw_ros2_action_interop_test dmw_ros2_graph_interop_test dmw_ros2_graph_native_observer_test \
+            dmw_native_sample_test dmw_deployment_test dmw_context_shutdown_test dmw_endpoint_creation_fault_test
+        cmake --install "$root/dmw"
+        ldd "$dmw_install/lib/libdmw.so" | grep -E "libfastrtps|libfastcdr"
+        ldd "$dmw_install/lib/libdmw.so" | grep -E "libfastrtps.so.* => /opt/ros/$ROS_DISTRO/lib/"
+        ldd "$dmw_install/lib/libdmw.so" | grep -E "libfastcdr.so.* => /opt/ros/$ROS_DISTRO/lib/"
+        if nm -D "$dmw_install/lib/libdmw.so" | grep -F dcl_fastdds_; then
+            echo "Unexpected DCL private Fast DDS symbol" >&2; exit 1
         fi
-
-        echo '--- [3/5] DCLCPP full CTest (8 suites incl. install_consumer & contract_closure) ---'
-        ctest --test-dir /workspace/dcl/build/docker/$DISTRO/dclcpp --output-on-failure
-
-        echo '--- [4/5] DCLPY native CTest ---'
-        ctest --test-dir /workspace/dcl/build/docker/$DISTRO/dclpy --output-on-failure
-
-        echo '--- [5/5] DCLPY + DCL Tool full pytest (incl. 191-symbol .pyi oracle & MCAP) ---'
-        export PYTHONPATH=\"/workspace/dcl/build/docker/$DISTRO/dclpy/install:/workspace/dcl/dcltool:${MCAP_PY_PATH}\${PYTHONPATH:-}\"
-        python3 -m pytest -q -o cache_dir=/tmp/pytest_cache \
-            --ignore=/workspace/dcl/dclpy/tests/unit/test_action_client.py \
-            --ignore=/workspace/dcl/dclpy/tests/unit/test_asyncio_executor.py \
-            --ignore=/workspace/dcl/dclpy/tests/unit/test_interface.py \
-            /workspace/dcl/dclpy/tests/unit /workspace/dcl/dcltool/tests
-    "
+        ctest --test-dir "$root/dmw" -R "^dmw\.(ros2_(topic|service|action|graph)_interop|ros2_graph_native_observer|native_sample|deployment|context_shutdown|native_creation_fault\.)" --output-on-failure
+        export CMAKE_PREFIX_PATH="$dmw_install:${CMAKE_PREFIX_PATH:-}"
+        export LD_LIBRARY_PATH="$dmw_install/lib:${LD_LIBRARY_PATH:-}"
+        cmake -S dclcpp -B "$root/dclcpp" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O3 -UNDEBUG" -DBUILD_TESTING=ON \
+            -DCMAKE_INSTALL_PREFIX="$cpp_install"
+        cmake --build "$root/dclcpp" --parallel "$jobs"
+        cmake --install "$root/dclcpp"
+        ctest --test-dir "$root/dclcpp" -R "^dclcpp\.(core|future_executor|typed_comm|ros2_peer_smoke|install_consumer|contract_closure|unsupported_trait_negative)$" --output-on-failure
+        cmake -S dclpy -B "$root/dclpy" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O3 -UNDEBUG" -DDCLPY_BUILD_TESTS=ON \
+            -DDCLPY_ENABLE_DDS_TESTS=ON -DDCLPY_BUILD_STANDARD_INTERFACES=ON \
+            -DDCLPY_ROS_PROFILE="$ROS_DISTRO" -DCMAKE_INSTALL_PREFIX="$py_install"
+        cmake --build "$root/dclpy" --parallel "$jobs"
+        cmake --install "$root/dclpy"
+        ctest --test-dir "$root/dclpy" --output-on-failure
+        export PYTHONPATH="$py_install:$PWD/dcltool:${PYTHONPATH:-}"
+        export DCL_DMW_INSTALL="$dmw_install" DCL_CPP_INSTALL="$cpp_install" DCL_PY_INSTALL="$py_install"
+        export LD_LIBRARY_PATH="$cpp_install/lib:$LD_LIBRARY_PATH"
+        python3 -m pytest -q -o cache_dir=/tmp/dcl_pytest \
+            dclpy/tests/unit/test_s3_05_provider_abi.py dcltool/tests/test_s3_13_parity_closure.py
+        echo "Stock core verification complete; full release qualification remains separate."
+    '

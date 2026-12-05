@@ -81,8 +81,7 @@ Result<void> validate_native_limits(const NativeResourceLimits& limits) {
         return invalid("Native history slot count exceeds its limit");
     }
     for (const auto count :
-         {limits.max_serialized_bytes, limits.max_history_payload_bytes,
-          limits.max_context_history_payload_bytes, limits.max_nodes, limits.max_endpoints,
+         {limits.max_serialized_bytes, limits.max_nodes, limits.max_endpoints,
           limits.max_discovered_participants, limits.max_discovered_endpoints,
           limits.max_metadata_bytes}) {
         if (count == 0) return invalid("Native resource limits must be positive");

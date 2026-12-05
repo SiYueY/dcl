@@ -1,5 +1,4 @@
 #include "impl/graph_metadata.hpp"
-#include "impl/native_profile.hpp"
 #include "impl/native_payload_operation.hpp"
 #include "impl/graph_metadata_codec.hpp"
 #include "impl/graph_names.hpp"
@@ -343,13 +342,8 @@ Result<std::shared_ptr<GraphMetadataTransport>> GraphMetadataTransport::create(
     }
     transport->local_participant_guid_ = participant_guid;
 
-    auto writer_pool =
-        prepare_payload_pool(context, device_writer_qos.value().resource_limits(), metadata_limit);
-    auto reader_pool =
-        prepare_payload_pool(context, device_reader_qos.value().resource_limits(), metadata_limit);
     auto* writer = create_native_endpoint(context, [&] {
-        return create_native_writer(
-            context, transport->topic_.get(), device_writer_qos.value(), writer_pool);
+        return context.publisher()->create_datawriter(transport->topic_.get(), device_writer_qos.value());
     });
     if (writer == nullptr) {
         return Result<std::shared_ptr<GraphMetadataTransport>>::failure(
@@ -357,8 +351,7 @@ Result<std::shared_ptr<GraphMetadataTransport>> GraphMetadataTransport::create(
     }
     transport->writer_ = writer;
     auto* reader = create_native_endpoint(context, [&] {
-        return create_native_reader(
-            context, transport->topic_.get(), device_reader_qos.value(), reader_pool);
+        return context.subscriber()->create_datareader(transport->topic_.get(), device_reader_qos.value());
     });
     if (reader == nullptr) {
         return Result<std::shared_ptr<GraphMetadataTransport>>::failure(

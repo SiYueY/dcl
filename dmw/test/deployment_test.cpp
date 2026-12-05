@@ -25,7 +25,7 @@ int main() {
     limits.max_blocking_time = std::chrono::nanoseconds(-1);
     assert(!dmw::impl::validate_native_limits(limits));
     limits = {};
-    limits.max_context_history_payload_bytes = 0;
+    limits.max_serialized_bytes = 0;
     assert(!dmw::impl::validate_native_limits(limits));
 
     dmw::DeploymentOptions options;

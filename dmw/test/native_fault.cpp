@@ -47,7 +47,7 @@ DomainParticipant* DomainParticipantFactory::create_participant(
     return result;
 }
 
-#if FASTRTPS_VERSION_MINOR >= 14 || DMW_USE_CONTROLLED_NATIVE_PROFILE
+#if FASTRTPS_VERSION_MINOR >= 14
 DataWriter* Publisher::create_datawriter(
     Topic* topic, const DataWriterQos& qos, DataWriterListener* listener, const StatusMask& mask,
     std::shared_ptr<eprosima::fastrtps::rtps::IPayloadPool> pool) {
@@ -73,7 +73,7 @@ DataWriter* Publisher::create_datawriter(
     return result;
 }
 
-#if FASTRTPS_VERSION_MINOR >= 14 || DMW_USE_CONTROLLED_NATIVE_PROFILE
+#if FASTRTPS_VERSION_MINOR >= 14
 DataReader* Subscriber::create_datareader(
     TopicDescription* topic, const DataReaderQos& qos, DataReaderListener* listener,
     const StatusMask& mask, std::shared_ptr<eprosima::fastrtps::rtps::IPayloadPool> pool) {

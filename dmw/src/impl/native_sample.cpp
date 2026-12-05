@@ -5,7 +5,6 @@
 #include <string>
 
 #include "impl/message_type_access.hpp"
-#include "impl/native_profile.hpp"
 #include "impl/runtime_type_access.hpp"
 #include "impl/type_identity.hpp"
 
@@ -40,12 +39,10 @@ bool deserialize_raw_payload(
     std::size_t max_serialized_bytes) noexcept {
     if (payload && payload->length > max_serialized_bytes) {
         sample.failure = NativeSample::Failure::Resource;
-        report_native_key_failure(true);
         return false;
     }
     if (!payload || payload->length < 4 || payload->length > payload->max_size || !payload->data) {
         sample.failure = NativeSample::Failure::Codec;
-        report_native_key_failure(true);
         return false;
     }
     try {
@@ -56,10 +53,8 @@ bool deserialize_raw_payload(
         return true;
     } catch (const std::bad_alloc&) {
         sample.failure = NativeSample::Failure::Allocation;
-        report_native_key_failure(false);
     } catch (...) {
         sample.failure = NativeSample::Failure::Codec;
-        report_native_key_failure(true);
     }
     return false;
 }
@@ -126,28 +121,23 @@ public:
         }
         if (payload && payload->length > max_serialized_bytes_) {
             sample->failure = NativeSample::Failure::Resource;
-            report_native_key_failure(true);
             return false;
         }
         if (!payload || payload->length < 4 || payload->length > payload->max_size ||
             !payload->data) {
-            report_native_key_failure(true);
             return fail(*sample);
         }
         try {
             const auto& codec = dmw::impl::MessageTypeAccess::codec(*sample->type);
             sample->valid = codec->deserialize(payload, const_cast<void*>(sample->data));
             if (!sample->valid) {
-                report_native_key_failure(true);
                 return fail(*sample);
             }
             return true;
         } catch (const std::bad_alloc&) {
             sample->failure = NativeSample::Failure::Allocation;
-            report_native_key_failure(false);
         } catch (...) {
             sample->failure = NativeSample::Failure::Codec;
-            report_native_key_failure(true);
         }
         return false;
     }
@@ -213,13 +203,11 @@ public:
             if (dmw::impl::MessageTypeAccess::codec(*sample->type)
                     ->getKey(const_cast<void*>(sample->data), handle, force_md5))
                 return true;
-            report_native_key_failure(true);
         } catch (const std::bad_alloc&) {
             sample->failure = NativeSample::Failure::Allocation;
-            report_native_key_failure(false);
         } catch (...) {
             sample->failure = NativeSample::Failure::Codec;
-            report_native_key_failure(true);
+
         }
         *handle = eprosima::fastrtps::rtps::InstanceHandle_t{};
         return false;
@@ -355,13 +343,13 @@ public:
         if (sample->kind == NativeSample::Kind::TypedOutput && sample->type.has_value()) {
             if (payload && payload->length > max_serialized_bytes_) {
                 sample->failure = NativeSample::Failure::Resource;
-                report_native_key_failure(true);
+
                 return false;
             }
             if (!payload || payload->length < 4 || payload->length > payload->max_size ||
                 !payload->data) {
                 sample->failure = NativeSample::Failure::Codec;
-                report_native_key_failure(true);
+
                 return false;
             }
             try {
@@ -369,16 +357,15 @@ public:
                 sample->valid = codec->deserialize(payload, const_cast<void*>(sample->data));
                 if (!sample->valid) {
                     sample->failure = NativeSample::Failure::Codec;
-                    report_native_key_failure(true);
+
                     return false;
                 }
                 return true;
             } catch (const std::bad_alloc&) {
                 sample->failure = NativeSample::Failure::Allocation;
-                report_native_key_failure(false);
             } catch (...) {
                 sample->failure = NativeSample::Failure::Codec;
-                report_native_key_failure(true);
+
             }
         }
         return false;

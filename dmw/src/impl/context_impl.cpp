@@ -33,7 +33,6 @@
 #include "impl/parameter_store.hpp"
 #include "impl/runtime_type_access.hpp"
 #include "impl/type_identity.hpp"
-#include "impl/native_profile.hpp"
 #include "impl/timer_impl.hpp"
 #include "impl/realtime_monitor.hpp"
 
@@ -180,9 +179,6 @@ Context::Context(
         observability_runtime_ = std::make_shared<ObservabilityRuntime>(
             0, ObservabilityOptions{}, runtime_mode_, extension_runtime_, discovery_graph_);
     }
-    if (native_profile_enabled())
-        history_payload_budget_ = std::make_shared<HistoryPayloadBudget>(
-            deployment_.native_limits.max_context_history_payload_bytes);
 }
 
 Context::~Context() noexcept {
@@ -411,22 +407,15 @@ Result<eprosima::fastdds::dds::DataWriterQos> Context::writer_qos(
     const MessageType& type, const Qos& requested) const {
     auto qos = to_writer_qos(requested, runtime_mode_, writer_qos_baseline_);
     if (!qos) return qos;
-    // A generated getKey callback alone does not establish the effective
-    // recursive key profile. S2-10 must qualify it before native publication.
+    // V1 supports unkeyed communication only.
     if (dmw::impl::MessageTypeAccess::codec(type)->m_isGetKeyDefined)
         return decltype(qos)::failure(
-            Error(ErrorCode::Unsupported, "Native keyed publication has not been qualified"));
+            Error(ErrorCode::Unsupported, "Keyed publication is outside V1"));
     auto result = apply_history_count_limits(
         qos.value(), deployment_.native_limits,
         dmw::impl::MessageTypeAccess::codec(type)->m_isGetKeyDefined,
         requested.max_blocking_time());
     if (!result) return decltype(qos)::failure(std::move(result.error()));
-    if (native_profile_enabled()) {
-        qos.value().endpoint().history_memory_policy =
-            eprosima::fastrtps::rtps::DYNAMIC_RESERVE_MEMORY_MODE;
-        qos.value().data_sharing().off();
-        qos.value().publish_mode().kind = eprosima::fastdds::dds::SYNCHRONOUS_PUBLISH_MODE;
-    }
     return qos;
 }
 
@@ -434,21 +423,15 @@ Result<eprosima::fastdds::dds::DataReaderQos> Context::reader_qos(
     const MessageType& type, const Qos& requested) const {
     auto qos = to_reader_qos(requested, runtime_mode_, reader_qos_baseline_);
     if (!qos) return qos;
-    // Native keyed history recovery still requires its controlled dependency
-    // qualification. Do not enable receive merely because a codec has getKey.
+    // V1 supports unkeyed communication only.
     if (dmw::impl::MessageTypeAccess::codec(type)->m_isGetKeyDefined)
         return decltype(qos)::failure(
-            Error(ErrorCode::Unsupported, "Native keyed receive has not been qualified"));
+            Error(ErrorCode::Unsupported, "Keyed receive is outside V1"));
     auto result = apply_history_count_limits(
         qos.value(), deployment_.native_limits,
         dmw::impl::MessageTypeAccess::codec(type)->m_isGetKeyDefined,
         requested.max_blocking_time());
     if (!result) return decltype(qos)::failure(std::move(result.error()));
-    if (native_profile_enabled()) {
-        qos.value().endpoint().history_memory_policy =
-            eprosima::fastrtps::rtps::DYNAMIC_RESERVE_MEMORY_MODE;
-        qos.value().data_sharing().off();
-    }
     return qos;
 }
 
@@ -463,17 +446,11 @@ Result<eprosima::fastdds::dds::DataWriterQos> Context::generic_writer_qos(
     if (!qos) return qos;
     if (model->has_key_members()) {
         return decltype(qos)::failure(
-            Error(ErrorCode::Unsupported, "Native keyed publication has not been qualified"));
+            Error(ErrorCode::Unsupported, "Keyed publication is outside V1"));
     }
     auto result = apply_history_count_limits(
         qos.value(), deployment_.native_limits, false, requested.max_blocking_time());
     if (!result) return decltype(qos)::failure(std::move(result.error()));
-    if (native_profile_enabled()) {
-        qos.value().endpoint().history_memory_policy =
-            eprosima::fastrtps::rtps::DYNAMIC_RESERVE_MEMORY_MODE;
-        qos.value().data_sharing().off();
-        qos.value().publish_mode().kind = eprosima::fastdds::dds::SYNCHRONOUS_PUBLISH_MODE;
-    }
     return qos;
 }
 
@@ -488,16 +465,11 @@ Result<eprosima::fastdds::dds::DataReaderQos> Context::generic_reader_qos(
     if (!qos) return qos;
     if (model->has_key_members()) {
         return decltype(qos)::failure(
-            Error(ErrorCode::Unsupported, "Native keyed receive has not been qualified"));
+            Error(ErrorCode::Unsupported, "Keyed receive is outside V1"));
     }
     auto result = apply_history_count_limits(
         qos.value(), deployment_.native_limits, false, requested.max_blocking_time());
     if (!result) return decltype(qos)::failure(std::move(result.error()));
-    if (native_profile_enabled()) {
-        qos.value().endpoint().history_memory_policy =
-            eprosima::fastrtps::rtps::DYNAMIC_RESERVE_MEMORY_MODE;
-        qos.value().data_sharing().off();
-    }
     return qos;
 }
 
@@ -1079,9 +1051,6 @@ void Context::release_type(std::string type_name) noexcept {
 }  // namespace impl
 
 Result<std::unique_ptr<Context>> Context::Impl::create(const ContextOptions& options) {
-    if (impl::native_profile_enabled() && !impl::native_profile_available())
-        return Result<std::unique_ptr<Context>>::failure(
-            Error(ErrorCode::Unsupported, "Loaded Fast DDS lacks the required controlled profile"));
     if (options.runtime_mode != RuntimeMode::DDS && options.runtime_mode != RuntimeMode::ROS2) {
         return Result<std::unique_ptr<Context>>::failure(
             Error(ErrorCode::InvalidArgument, "Invalid RuntimeMode"));
@@ -1103,16 +1072,12 @@ Result<std::unique_ptr<Context>> Context::Impl::create(const ContextOptions& opt
         impl::prepare_deployment(options.deployment, options.native_limits, options.runtime_mode);
     if (!deployment)
         return Result<std::unique_ptr<Context>>::failure(std::move(deployment.error()));
-    if (impl::native_profile_enabled() &&
-        options.native_limits.max_serialized_bytes > std::numeric_limits<std::uint32_t>::max() - 7U)
-        return Result<std::unique_ptr<Context>>::failure(Error(
-            ErrorCode::InvalidArgument, "Native fragment capacity cannot represent payload limit"));
     auto& qos = deployment.value().qos;
     if (!options.participant_name.empty()) {
         qos.name(options.participant_name);
     }
-    qos.wire_protocol().builtin.typelookup_config.use_client = true;
-    qos.wire_protocol().builtin.typelookup_config.use_server = true;
+    qos.wire_protocol().builtin.typelookup_config.use_client = false;
+    qos.wire_protocol().builtin.typelookup_config.use_server = false;
     impl::apply_local_statistics_qos(qos, options.observability);
 
     static std::atomic<std::uint64_t> next_context_id{1};
@@ -1404,7 +1369,7 @@ Result<RuntimeType> Context::Impl::resolve_runtime_type(
     auto token = context_->type_registry()->prepare_resolution();
     if (!token) return Result<RuntimeType>::failure(std::move(token.error()));
     return context_->type_registry()->resolve_runtime_type(
-        context_->participant(), identity, timeout, &token.value());
+        identity, timeout, &token.value());
 }
 
 Result<RuntimeType> Context::Impl::resolve_runtime_type(
@@ -1415,7 +1380,7 @@ Result<RuntimeType> Context::Impl::resolve_runtime_type(
             Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
     return context_->type_registry()->resolve_runtime_type(
-        context_->participant(), identity, timeout, &token);
+        identity, timeout, &token);
 }
 
 Result<RuntimeType> Context::Impl::resolve_topic_type(
@@ -1428,8 +1393,7 @@ Result<RuntimeType> Context::Impl::resolve_topic_type(
     auto token = context_->type_registry()->prepare_resolution();
     if (!token) return Result<RuntimeType>::failure(std::move(token.error()));
     return context_->type_registry()->resolve_topic_type(
-        *context_->discovery_graph(), context_->runtime_mode(), context_->participant(),
-        topic_name, timeout, &token.value());
+        *context_->discovery_graph(), context_->runtime_mode(), topic_name, timeout, &token.value());
 }
 
 Result<RuntimeType> Context::Impl::resolve_topic_type(
@@ -1440,8 +1404,7 @@ Result<RuntimeType> Context::Impl::resolve_topic_type(
             Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
     return context_->type_registry()->resolve_topic_type(
-        *context_->discovery_graph(), context_->runtime_mode(), context_->participant(),
-        topic_name, timeout, &token);
+        *context_->discovery_graph(), context_->runtime_mode(), topic_name, timeout, &token);
 }
 
 Result<void> Context::Impl::interrupt_type_resolution(const TypeResolutionToken& token) {

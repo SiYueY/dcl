@@ -41,7 +41,6 @@
 #include "dmw/topic_identity.hpp"
 #include "dmw/type_schema.hpp"
 #include "dmw/wait_set.hpp"
-#include "impl/native_type_registry_coordinator.hpp"
 
 namespace {
 
@@ -706,83 +705,12 @@ int run_remote_generic_peer(std::uint32_t domain_id) {
 
     auto rt_res = ctx->resolve_topic_type(
         "/remote_req", dmw::WaitTimeout::finite(std::chrono::seconds(10)).value());
-    if (!dmw::impl::NativeTypeRegistryCoordinator::instance().preventive_admission_available()) {
-        if (!rt_res.has_value() && rt_res.error().code() == dmw::ErrorCode::Unsupported) {
-            (void)ctx->shutdown();
-            return 0;
-        }
-        std::cerr << "remote_peer: expected Unsupported on unpatched Fast DDS!\n";
-        return 3;
+    if (!rt_res.has_value() && rt_res.error().code() == dmw::ErrorCode::Unsupported) {
+        (void)ctx->shutdown();
+        return 0;
     }
-
-    if (!rt_res.has_value()) {
-        std::cerr << "remote_peer: resolve_topic_type failed: " << rt_res.error().message() << "\n";
-        return 4;
-    }
-    const auto rt = std::move(rt_res.value());
-    auto idl = rt.schema(dmw::SchemaFormat::OmgIdl);
-    if (!idl.has_value() || idl.value().text.find("DclRichMsg") == std::string::npos) {
-        std::cerr << "remote_peer: invalid IDL schema\n";
-        return 5;
-    }
-
-    auto node = ctx->create_node(dmw::NodeOptions{"remote_generic_peer", "/"}).value();
-    auto qos = dmw::Qos::keep_last(8).value();
-    assert(qos.set_reliability(dmw::ReliabilityKind::Reliable).has_value());
-    auto gsub = node->create_generic_subscriber(rt, "/remote_req", qos).value();
-    auto gpub = node->create_generic_publisher(rt, "/remote_rep", qos).value();
-    auto sreg = ws->add(*gsub).value();
-
-    dmw::SerializedSample req_sample;
-    bool got_req = false;
-    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (std::chrono::steady_clock::now() < deadline) {
-        auto r = gsub->read(req_sample);
-        if (r.has_value() && r.value()) {
-            got_req = true;
-            break;
-        }
-        (void)ws->wait(dmw::WaitTimeout::finite(std::chrono::milliseconds(100)).value());
-    }
-    if (!got_req) {
-        std::cerr << "remote_peer: timed out waiting for /remote_req sample, gsub matched="
-                  << gsub->matched_publisher_count().value()
-                  << " gpub matched=" << gpub->matched_subscriber_count().value() << "\n";
-        return 6;
-    }
-
-    auto dv = dmw::decode(rt, req_sample).value();
-    if (dv.member("count").value().as_int64().value() != 2026 ||
-        dv.member("label").value().as_string().value() != "hello_remote") {
-        std::cerr << "remote_peer: unexpected decoded request values\n";
-        return 7;
-    }
-
-    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (std::chrono::steady_clock::now() < deadline) {
-        if (gpub->matched_subscriber_count().value() >= 1) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-
-    auto b = dmw::DynamicValueBuilder::create(rt).value();
-    assert(b.set_bool({MemberPathElement::member(0)}, true).has_value());
-    assert(b.set_int64({MemberPathElement::member(1)}, 4052).has_value());
-    assert(b.set_double({MemberPathElement::member(2)}, 9.75).has_value());
-    assert(b.set_string({MemberPathElement::member(3)}, "echo_from_no_provider").has_value());
-    assert(b.append_uint64({MemberPathElement::member(4)}, 7).has_value());
-    assert(b.append_uint64({MemberPathElement::member(4)}, 8).has_value());
-    assert(b.append_uint64({MemberPathElement::member(4)}, 9).has_value());
-    assert(b.set_int64({MemberPathElement::member(5), MemberPathElement::member(0)}, 101).has_value());
-    assert(b.set_int64({MemberPathElement::member(5), MemberPathElement::member(1)}, 202).has_value());
-
-    auto rep_sample = dmw::encode(gpub->topic_identity(), rt, b.build().value()).value();
-    assert(gpub->write(rep_sample).has_value());
-    (void)gpub->wait_for_all_acked(dmw::WaitTimeout::finite(std::chrono::seconds(5)).value());
-
-    assert(ws->remove(sreg).has_value());
-    assert(ws->remove(greg).has_value());
-    assert(ctx->shutdown().has_value());
-    return 0;
+    std::cerr << "remote_peer: expected Unsupported for remote type resolution\n";
+    return 3;
 }
 
 void test_cross_process_remote_typelookup(const char* self_exe, std::uint32_t domain_id) {
@@ -807,44 +735,11 @@ void test_cross_process_remote_typelookup(const char* self_exe, std::uint32_t do
         _exit(127);
     }
 
-    const bool has_gnr =
-        dmw::impl::NativeTypeRegistryCoordinator::instance().preventive_admission_available();
-    if (has_gnr) {
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (std::chrono::steady_clock::now() < deadline) {
-            if (pub->matched_subscriber_count().value() >= 1) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
-        assert(pub->matched_subscriber_count().value() >= 1);
-
-        RichMessage req{false, 2026, 2.5, "hello_remote", {1, 2}, 3, 4};
-        assert(pub->write(&req).has_value());
-
-        RichMessage rep{};
-        dmw::MessageInfo info{};
-        bool got_rep = false;
-        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (std::chrono::steady_clock::now() < deadline) {
-            auto r = sub->read(&rep, info);
-            assert(r.has_value());
-            if (r.value()) {
-                got_rep = true;
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
-        assert(got_rep);
-        assert(rep.flag == true && rep.count == 4052 && std::fabs(rep.score - 9.75) < 1e-9 &&
-               rep.label == "echo_from_no_provider" && rep.samples.size() == 3 &&
-               rep.samples[2] == 9 && rep.inner_x == 101 && rep.inner_y == 202);
-    }
-
     int status = 0;
     assert(waitpid(pid, &status, 0) == pid);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     assert(ctx->shutdown().has_value());
-    std::cout << "  PASS (" << (has_gnr ? "controlled G-NR TypeLookup" : "unpatched fail-closed")
-              << ")\n";
+    std::cout << "  PASS (remote resolution rejected)\n";
 }
 
 }  // namespace

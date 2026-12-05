@@ -11,7 +11,6 @@
 #include "impl/event_impl.hpp"
 #include "impl/identity.hpp"
 #include "impl/message_info.hpp"
-#include "impl/native_profile.hpp"
 #include "impl/process_lifetime.hpp"
 #include "impl/native_endpoint_cleanup.hpp"
 #include "impl/qos.hpp"
@@ -66,11 +65,9 @@ Result<bool> Subscriber::Impl::read(void* message, MessageInfo& info) {
         auto committed = receive_scratch_->commit_to(message);
         if (!committed) return Result<bool>::failure(std::move(committed.error()));
 
-        // The controlled native profile preserves absent InfoTS. Stock 2.x
-        // reports zero for both absence and an explicit zero timestamp; keep
-        // that ambiguous stock value conservatively unavailable.
-        const bool source_available = impl::native_profile_enabled() ||
-                                      sample_info.source_timestamp.seconds() != 0 ||
+        // Fast DDS 2.x can report zero for absent or explicit zero InfoTS.
+        // Treat that ambiguous value as unavailable.
+        const bool source_available = sample_info.source_timestamp.seconds() != 0 ||
                                       sample_info.source_timestamp.fraction() != 0;
         info = impl::to_message_info(
             sample_info, dmw::impl::MessageTypeAccess::codec(type_)->m_isGetKeyDefined,

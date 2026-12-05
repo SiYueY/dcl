@@ -206,7 +206,18 @@ int main() {
     auto small = dmw::fastdds::create_message_type<Codec<int>, int>();
     auto padded = dmw::fastdds::create_message_type<Codec<Padded>, Padded>();
     assert(small && padded);
-    auto native = dmw::impl::make_native_type_support(small.value());
+    auto auto_fill_codec = eprosima::fastdds::dds::TypeSupport(new Codec<int>());
+    auto_fill_codec->auto_fill_type_object(true);
+    auto_fill_codec->auto_fill_type_information(true);
+    auto auto_fill_type = dmw::fastdds::MessageTypeAdapter::create(
+        auto_fill_codec, typeid(Codec<int>),
+        &dmw::fastdds::detail::transactional_receive_commit<int>);
+    assert(auto_fill_type);
+    auto native = dmw::impl::make_native_type_support(auto_fill_type.value());
+    assert(!native->auto_fill_type_object());
+    assert(!native->auto_fill_type_information());
+    assert(native->type_identifier());
+    assert(native->type_object());
     assert(!native->is_plain());
     int input = 43;
     Padded output;

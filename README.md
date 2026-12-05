@@ -74,16 +74,16 @@ python3 -m dcl_cli replay capture.mcap --rate 1.0
 ./docker/jazzy.sh test
 ```
 
-### 2. 四层完整合同回归验证（DMW + DCLCPP + DCLPY + DCL Tool）
+### 2. 官方 SDK 核心回归验证
 
-在已准备好受控 Fast DDS SDK（Humble `2.6.12` / Jazzy `2.14.7`）的环境中执行：
+使用普通 ROS 2 Humble / Jazzy Docker 开发环境，不再构建或安装定制 Fast DDS SDK：
 
 ```bash
-./scripts/verify_contract_closure.sh --distro humble --sdk-root <SDK_ROOT>
-./scripts/verify_contract_closure.sh --distro jazzy  --sdk-root <SDK_ROOT>
+./scripts/verify_contract_closure.sh --distro humble
+./scripts/verify_contract_closure.sh --distro jazzy
 ```
 
-详细依赖清单、门禁状态与剩余外部验证项见 [docs/RELEASE_QUALIFICATION.md](docs/RELEASE_QUALIFICATION.md)。
+当前为 DI 整改阶段；原版 SDK 定向回归不等于完整发布资格。详见 [docs/RELEASE_QUALIFICATION.md](docs/RELEASE_QUALIFICATION.md)。
 
 ## License
 

@@ -12,7 +12,6 @@
 #include <unordered_map>
 #include <vector>
 
-#include <fastdds/dds/domain/DomainParticipant.hpp>
 #include <fastrtps/types/TypeObject.h>
 
 #include "dmw/message_type.hpp"
@@ -28,7 +27,7 @@
 
 namespace dmw::impl {
 
-class TypeRegistry : public std::enable_shared_from_this<TypeRegistry> {
+class TypeRegistry {
 public:
     TypeRegistry(
         std::uint64_t context_id,
@@ -49,7 +48,6 @@ public:
     void shutdown() noexcept;
 
     Result<RuntimeType> resolve_runtime_type(
-        eprosima::fastdds::dds::DomainParticipant* participant,
         const TypeIdentity& identity,
         WaitTimeout timeout,
         const TypeResolutionToken* token);
@@ -57,7 +55,6 @@ public:
     Result<RuntimeType> resolve_topic_type(
         const DiscoveryGraph& graph,
         RuntimeMode runtime_mode,
-        eprosima::fastdds::dds::DomainParticipant* participant,
         std::string_view logical_topic_name,
         WaitTimeout timeout,
         const TypeResolutionToken* token);
@@ -65,7 +62,7 @@ public:
     Result<RuntimeType> import_type_archive(const TypeArchive& archive);
 
 private:
-    enum class EntryState { NameOnly, Identified, Resolving, Resolved, Conflict };
+    enum class EntryState { NameOnly, Identified, Resolved, Conflict };
 
     struct Entry {
         TypeIdentity identity;
@@ -74,7 +71,6 @@ private:
         std::optional<eprosima::fastrtps::types::TypeObject> complete_object;
         std::optional<RuntimeType> resolved;
         EntryState state{EntryState::NameOnly};
-        std::optional<Error> last_error;
         std::uint64_t lookup_generation{0};
     };
 
@@ -88,14 +84,11 @@ private:
     std::shared_ptr<TypeIdentityRelations> relations_;
 
     std::shared_ptr<std::atomic<std::size_t>> active_waiters_;
-    std::atomic<std::uint64_t> next_alias_gen_{1};
 
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     bool shutdown_{false};
     std::uint64_t interrupt_generation_{0};
-    std::size_t inflight_lookups_{0};
-    std::vector<std::string> pending_alias_cleanups_;
     std::unordered_map<std::string, Entry> entries_;
 };
 

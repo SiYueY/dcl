@@ -8,13 +8,11 @@
 #include <utility>
 
 #include <fastdds/dds/topic/TypeSupport.hpp>
-#include <fastrtps/types/DynamicTypeBuilderFactory.h>
 #include <fastrtps/types/TypeObjectFactory.h>
 
 #include "dmw/error.hpp"
 #include "impl/message_type_access.hpp"
 #include "impl/native_type_identity.hpp"
-#include "impl/native_type_registry_coordinator.hpp"
 #include "impl/type_archive_codec.hpp"
 #include "impl/type_identity.hpp"
 #include "impl/type_model.hpp"
@@ -115,15 +113,6 @@ void TypeRegistry::observe_static_type(const MessageType& type) noexcept {
         if (const auto obj_opt = codec->type_object()) {
             if (obj_opt->m_type_object._d() == xt::EK_COMPLETE) {
                 complete_obj = obj_opt->m_type_object;
-            }
-        }
-        if (!complete_obj.has_value() && id.complete_identifier().valid()) {
-            xt::TypeIdentifier tid;
-            if (decode_hash_identifier(id.complete_identifier(), tid)) {
-                const auto* existing = xt::TypeObjectFactory::get_instance()->get_type_object(&tid);
-                if (existing && existing->_d() == xt::EK_COMPLETE) {
-                    complete_obj = *existing;
-                }
             }
         }
         std::optional<xt::TypeInformation> info_opt;
@@ -329,13 +318,12 @@ Result<RuntimeType> TypeRegistry::commit_resolved_locked(
     entry.complete_object = complete_obj;
     entry.resolved = rt;
     entry.state = EntryState::Resolved;
-    entry.last_error.reset();
     runtime_->note_resolution_success();
     return Result<RuntimeType>::success(std::move(rt));
 }
 
 Result<RuntimeType> TypeRegistry::resolve_runtime_type(
-    eprosima::fastdds::dds::DomainParticipant* participant, const TypeIdentity& identity,
+    const TypeIdentity& identity,
     WaitTimeout timeout, const TypeResolutionToken* token) {
     if (!identity.valid()) {
         return Result<RuntimeType>::failure(
@@ -411,18 +399,6 @@ Result<RuntimeType> TypeRegistry::resolve_runtime_type(
     const std::uint64_t base_gen = slot ? slot->generation : interrupt_generation_;
 
     while (true) {
-        if (!pending_alias_cleanups_.empty() && participant != nullptr && !shutdown_) {
-            std::vector<std::string> aliases;
-            aliases.swap(pending_alias_cleanups_);
-            lock.unlock();
-            for (const auto& a : aliases) {
-                try {
-                    participant->unregister_type(a);
-                } catch (...) {
-                }
-            }
-            lock.lock();
-        }
         if (auto err = is_cancelled(base_gen)) {
             return Result<RuntimeType>::failure(std::move(*err));
         }
@@ -482,137 +458,11 @@ Result<RuntimeType> TypeRegistry::resolve_runtime_type(
             }
         }
 
-        // Single-flight remote TypeLookup path (if Identified with TypeInformation).
-        if (entry->state == EntryState::Identified && entry->remote_info.has_value() &&
-            participant != nullptr) {
-            if (!NativeTypeRegistryCoordinator::instance().preventive_admission_available()) {
-                runtime_->note_resolution_failure();
-                return Result<RuntimeType>::failure(Error(
-                    ErrorCode::Unsupported,
-                    "Remote TypeLookup requires controlled preventive admission (G-NR)"));
-            }
-            if (inflight_lookups_ >= runtime_->policy().max_type_resolution_inflight) {
-                return Result<RuntimeType>::failure(Error(
-                    ErrorCode::ResourceExhausted,
-                    "Concurrent TypeLookup requests exceed max_type_resolution_inflight"));
-            }
-
-            const std::string entry_key = make_entry_key(entry->identity);
-            const xt::TypeInformation info_copy = *entry->remote_info;
-            const std::uint64_t gen = next_alias_gen_.fetch_add(1, std::memory_order_acq_rel);
-            const std::string alias = "dcl_lookup_" + std::to_string(context_id_) + "_" +
-                                      std::to_string(gen);
-
-            entry->state = EntryState::Resolving;
-            entry->lookup_generation = gen;
-            ++inflight_lookups_;
-            runtime_->note_resolution_inflight(1);
-
-            std::weak_ptr<TypeRegistry> weak_self = shared_from_this();
-            auto cb = [weak_self, entry_key, gen, alias](
-                          const std::string& /*name*/, const xt::DynamicType_ptr dyn_type) {
-                auto self = weak_self.lock();
-                if (!self) return;
-                std::lock_guard<std::mutex> lk(self->mutex_);
-                if (self->inflight_lookups_ > 0) --self->inflight_lookups_;
-                self->runtime_->note_resolution_inflight(-1);
-                self->pending_alias_cleanups_.push_back(alias);
-
-                auto it = self->entries_.find(entry_key);
-                if (it != self->entries_.end() && it->second.lookup_generation == gen &&
-                    it->second.state == EntryState::Resolving) {
-                    if (!self->shutdown_) {
-                        xt::TypeObject obj;
-                        bool have_complete = false;
-                        // Prefer the exact CompleteTypeObject already received into TypeObjectFactory.
-                        xt::TypeIdentifier tid;
-                        if (decode_hash_identifier(it->second.identity.complete_identifier(), tid)) {
-                            const auto* existing_obj =
-                                xt::TypeObjectFactory::get_instance()->get_type_object(&tid);
-                            if (existing_obj && existing_obj->_d() == xt::EK_COMPLETE) {
-                                obj = *existing_obj;
-                                have_complete = true;
-                            }
-                        }
-                        if (!have_complete && dyn_type != nullptr) {
-                            xt::DynamicTypeBuilderFactory::get_instance()->build_type_object(
-                                dyn_type, obj, true);
-                            have_complete = (obj._d() == xt::EK_COMPLETE);
-                        }
-                        if (have_complete) {
-                            auto committed = self->commit_resolved_locked(it->second, obj);
-                            if (!committed) {
-                                it->second.last_error = committed.error();
-                                if (it->second.state == EntryState::Resolving) {
-                                    it->second.state = EntryState::Identified;
-                                }
-                            }
-                        } else {
-                            it->second.last_error = Error(
-                                dyn_type == nullptr ? ErrorCode::DDSError
-                                                    : ErrorCode::ProtocolFault,
-                                "TypeLookup did not yield a Complete TypeObject");
-                            it->second.state = EntryState::Identified;
-                        }
-                    }
-                }
-                self->cv_.notify_all();
-            };
-
-            lock.unlock();
-            std::function<void(const std::string&, const xt::DynamicType_ptr)> fn(std::move(cb));
-            const auto rc = participant->register_remote_type(info_copy, alias, fn);
-            lock.lock();
-
-            if (rc == eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK) {
-                // Synchronous completion: callback will NOT be invoked by Fast DDS!
-                if (inflight_lookups_ > 0) --inflight_lookups_;
-                runtime_->note_resolution_inflight(-1);
-                auto it = entries_.find(entry_key);
-                if (it != entries_.end() && it->second.state == EntryState::Resolving) {
-                    xt::TypeIdentifier tid;
-                    const xt::TypeObject* obj = nullptr;
-                    if (decode_hash_identifier(it->second.identity.complete_identifier(), tid)) {
-                        obj = xt::TypeObjectFactory::get_instance()->get_type_object(&tid);
-                    }
-                    if (obj && obj->_d() == xt::EK_COMPLETE) {
-                        auto committed = commit_resolved_locked(it->second, *obj);
-                        cv_.notify_all();
-                        lock.unlock();
-                        try {
-                            participant->unregister_type(alias);
-                        } catch (...) {
-                        }
-                        return committed;
-                    }
-                    it->second.state = EntryState::Identified;
-                    it->second.last_error =
-                        Error(ErrorCode::DDSError, "TypeLookup succeeded without Complete object");
-                }
-                cv_.notify_all();
-                lock.unlock();
-                try {
-                    participant->unregister_type(alias);
-                } catch (...) {
-                }
-                lock.lock();
-                continue;
-            } else if (rc != eprosima::fastrtps::types::ReturnCode_t::RETCODE_NO_DATA) {
-                if (inflight_lookups_ > 0) --inflight_lookups_;
-                runtime_->note_resolution_inflight(-1);
-                auto it = entries_.find(entry_key);
-                if (it != entries_.end() && it->second.state == EntryState::Resolving) {
-                    it->second.state = EntryState::Identified;
-                }
-                runtime_->note_resolution_failure();
-                cv_.notify_all();
-                return Result<RuntimeType>::failure(Error(
-                    rc == eprosima::fastrtps::types::ReturnCode_t::RETCODE_PRECONDITION_NOT_MET
-                        ? ErrorCode::Unsupported
-                        : ErrorCode::DDSError,
-                    "Fast DDS register_remote_type failed"));
-            }
-            // rc == RETCODE_NO_DATA: asynchronous lookup in flight; fall through to wait!
+        // Remote resolution is not part of the stock-SDK V1 baseline.
+        if (entry->state == EntryState::Identified && entry->remote_info.has_value()) {
+            runtime_->note_resolution_failure();
+            return Result<RuntimeType>::failure(Error(
+                ErrorCode::Unsupported, "Remote TypeLookup is not enabled in V1"));
         }
 
         if (poll_only) {
@@ -636,7 +486,7 @@ Result<RuntimeType> TypeRegistry::resolve_runtime_type(
 
 Result<RuntimeType> TypeRegistry::resolve_topic_type(
     const DiscoveryGraph& graph, RuntimeMode runtime_mode,
-    eprosima::fastdds::dds::DomainParticipant* participant, std::string_view logical_topic_name,
+    std::string_view logical_topic_name,
     WaitTimeout timeout, const TypeResolutionToken* token) {
     if (logical_topic_name.empty()) {
         return Result<RuntimeType>::failure(
@@ -700,7 +550,7 @@ Result<RuntimeType> TypeRegistry::resolve_topic_type(
         }
     }
 
-    return resolve_runtime_type(participant, chosen, timeout, token);
+    return resolve_runtime_type(chosen, timeout, token);
 }
 
 Result<RuntimeType> TypeRegistry::import_type_archive(const TypeArchive& archive) {
@@ -781,120 +631,9 @@ Result<RuntimeType> TypeRegistry::import_type_archive(const TypeArchive& archive
         }
     }
 
-    // Fail-closed G-NR preventive admission gate before any process-global TypeObjectFactory mutation.
-    auto& coord = NativeTypeRegistryCoordinator::instance();
-    if (!coord.preventive_admission_available()) {
-        return reject(Error(
-            ErrorCode::Unsupported,
-            "TypeArchive import requires controlled preventive admission (G-NR)"));
-    }
-
-    // Pre-check existing process-global objects for conflicts before mutating anything!
-    auto* tof = xt::TypeObjectFactory::get_instance();
-    for (const auto& key : dec.topological_order) {
-        const auto& tid = dec.identifiers.at(key);
-        const auto& raw_obj = dec.raw_objects.at(key);
-        if (const auto* existing = tof->get_type_object(&tid)) {
-            auto existing_bytes = encode_type_object_compat(*existing, pol.max_type_object_bytes);
-            if (!existing_bytes || existing_bytes.value() != raw_obj) {
-                return reject(Error(
-                    ErrorCode::TypeMismatch,
-                    "Process-global TypeObjectFactory has a conflicting object for archive entry"));
-            }
-        }
-    }
-
-    // Reserve descriptor budget before Stage B native registration.
-    const std::size_t approx_bytes = 256U + model_res.value()->fields.size() * 128U;
-    auto desc_lease = BudgetPool::reserve(runtime_->descriptor_pool(), approx_bytes);
-    if (!desc_lease) return reject(desc_lease.error());
-
-    // Stage B (Native Monotonic Registration + Context Commit):
-    // Register bottom-up in topological order using private valid IDL names.
-    std::map<std::vector<std::uint8_t>, std::string> private_names;
-    for (const auto& key : dec.topological_order) {
-        const auto& tid = dec.identifiers.at(key);
-        const auto& obj = dec.objects.at(key);
-        const auto& raw_obj = dec.raw_objects.at(key);
-
-        if (const auto* existing = tof->get_type_object(&tid)) {
-            auto existing_bytes = encode_type_object_compat(*existing, pol.max_type_object_bytes);
-            if (!existing_bytes || existing_bytes.value() != raw_obj) {
-                return reject(Error(
-                    ErrorCode::TypeMismatch,
-                    "Process-global TypeObjectFactory conflict detected during Stage B"));
-            }
-            continue;
-        }
-
-        const std::uint64_t seq = next_alias_gen_.fetch_add(1, std::memory_order_acq_rel);
-        const std::string priv_name =
-            "DclArchive_" + std::to_string(context_id_) + "_" + std::to_string(seq);
-        auto admitted = coord.admit_object(priv_name, tid, obj);
-        if (!admitted) {
-            return reject(admitted.error());
-        }
-        private_names.emplace(key, priv_name);
-    }
-
-    // Pair Minimal/Complete counterpart identifiers on the same private name slot when present.
-    for (const auto& kv : dec.complete_to_minimal) {
-        auto it = private_names.find(kv.first);
-        if (it == private_names.end()) continue;
-        if (kv.second._d() != xt::EK_MINIMAL) continue;
-        auto admitted_id = coord.admit_identifier(it->second, kv.second);
-        if (!admitted_id && admitted_id.error().code() != ErrorCode::TypeMismatch) {
-            return reject(admitted_id.error());
-        }
-    }
-
-    // Commit into Context-local TypeRegistry.
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (shutdown_) {
-        return Result<RuntimeType>::failure(
-            Error(ErrorCode::ContextShutdown, "Context shut down during TypeArchive import"));
-    }
-    Entry* entry = find_matching_entry_locked(dec.root_identity);
-    if (!entry) {
-        if (entries_.size() >= pol.max_type_registry_entries) {
-            return reject(Error(
-                ErrorCode::ResourceExhausted, "TypeRegistry exceeds max_type_registry_entries"));
-        }
-        const std::string entry_key = make_entry_key(dec.root_identity);
-        auto [it, inserted] = entries_.emplace(entry_key, Entry{});
-        (void)inserted;
-        entry = &it->second;
-        entry->identity = dec.root_identity;
-        entry->facts = relations_->retain(dec.root_identity);
-        runtime_->note_registry_entries(entries_.size());
-    } else if (entry->facts) {
-        if (!relations_->learn(*entry->facts, dec.root_identity)) {
-            entry->state = EntryState::Conflict;
-            runtime_->note_type_conflict();
-            return reject(
-                Error(ErrorCode::TypeMismatch, "Imported TypeIdentity conflicts with existing entry"));
-        }
-        if (static_cast<int>(dec.root_identity.level()) > static_cast<int>(entry->identity.level())) {
-            entry->identity = dec.root_identity;
-        }
-    }
-
-    if (entry->state == EntryState::Resolved && entry->resolved.has_value()) {
-        return Result<RuntimeType>::success(*entry->resolved);
-    }
-
-    RuntimeType rt = detail::RuntimeTypeAccess::create(
-        entry->identity, std::move(model_res.value()), runtime_, relations_, entry->facts,
-        root_complete_obj, std::move(desc_lease.value()));
-    entry->complete_object = root_complete_obj;
-    entry->resolved = rt;
-    entry->state = EntryState::Resolved;
-    entry->last_error.reset();
-
-    runtime_->note_archive_import_bytes(estimate_archive_encoded_bytes(archive));
-    runtime_->note_resolution_success();
-    cv_.notify_all();
-    return Result<RuntimeType>::success(std::move(rt));
+    return reject(Error(
+        ErrorCode::Unsupported,
+        "Native TypeArchive import is outside the stock-SDK V1 baseline"));
 }
 
 }  // namespace dmw::impl

@@ -12,7 +12,6 @@ option(DMW_ENABLE_DDS_INTEGRATION_TESTS "Run tests that require Fast DDS transpo
 option(DMW_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(DMW_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 option(DMW_TSAN_LEGACY_CLOCK_FALLBACK "Use interceptable libstdc++ timed waits in legacy TSan tests" OFF)
-option(DMW_USE_CONTROLLED_NATIVE_PROFILE "Use the DCL controlled native payload profile" OFF)
 
 if(DMW_ENABLE_SANITIZERS AND DMW_ENABLE_TSAN)
     message(FATAL_ERROR "DMW_ENABLE_SANITIZERS and DMW_ENABLE_TSAN are mutually exclusive")
@@ -47,21 +46,6 @@ if(DMW_ENABLE_TSAN)
 endif()
 
 find_package(fastrtps 2.6.10 CONFIG REQUIRED)
-if(DMW_USE_CONTROLLED_NATIVE_PROFILE)
-    include(CheckCXXSourceCompiles)
-    include(CMakePushCheckState)
-    cmake_push_check_state(RESET)
-    set(CMAKE_REQUIRED_LIBRARIES fastrtps)
-    unset(DMW_HAS_CONTROLLED_NATIVE_PROFILE CACHE)
-    check_cxx_source_compiles("#include <cstdint>
-        extern \"C\" std::uint64_t dcl_fastdds_profile_v1() noexcept;
-        int main() { return dcl_fastdds_profile_v1() == 0; }"
-        DMW_HAS_CONTROLLED_NATIVE_PROFILE)
-    cmake_pop_check_state()
-    if(NOT DMW_HAS_CONTROLLED_NATIVE_PROFILE)
-        message(FATAL_ERROR "The selected Fast DDS library lacks the DCL controlled profile witness")
-    endif()
-endif()
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(DMW_TINYXML2 REQUIRED IMPORTED_TARGET tinyxml2)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
@@ -106,9 +90,7 @@ add_library(dmw SHARED
     src/impl/native_type_identity.cpp
     src/impl/type_identity_relations.cpp
     src/impl/native_sample.cpp
-    src/impl/bounded_payload_pool.cpp
-    src/impl/native_profile.cpp
-    src/impl/native_type_registry_coordinator.cpp
+    src/impl/payload_admission.cpp
     src/impl/extension_runtime.cpp
     src/impl/observability_runtime.cpp
     src/impl/type_archive_codec.cpp
@@ -174,9 +156,7 @@ target_include_directories(dmw
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_link_libraries(dmw PUBLIC fastrtps)
-target_compile_definitions(dmw PRIVATE
-    DMW_USE_CONTROLLED_NATIVE_PROFILE=$<BOOL:${DMW_USE_CONTROLLED_NATIVE_PROFILE}>)
-target_link_libraries(dmw PRIVATE PkgConfig::DMW_TINYXML2 OpenSSL::Crypto ${CMAKE_DL_LIBS})
+target_link_libraries(dmw PRIVATE PkgConfig::DMW_TINYXML2 OpenSSL::Crypto)
 if(DMW_ENABLE_SANITIZERS)
     # Static DMW archives contain instrumented objects. Export the runtime
     # requirement so an installed consumer links them correctly as well.
@@ -230,6 +210,9 @@ install(
 )
 
 if(BUILD_TESTING)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        add_compile_options(-UNDEBUG)
+    endif()
     add_executable(dmw_metadata_close_test test/metadata_close_test.cpp)
     target_include_directories(dmw_metadata_close_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(dmw_metadata_close_test PRIVATE dmw::dmw)
@@ -291,25 +274,12 @@ if(BUILD_TESTING)
     target_link_libraries(dmw_native_sample_test PRIVATE dmw::fastdds_binding)
     add_test(NAME dmw.native_sample COMMAND dmw_native_sample_test)
     set_tests_properties(dmw.native_sample PROPERTIES LABELS "unit;integration" TIMEOUT 30)
-    add_executable(dmw_bounded_payload_pool_test test/bounded_payload_pool_test.cpp)
-    target_include_directories(dmw_bounded_payload_pool_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(dmw_bounded_payload_pool_test PRIVATE dmw::dmw)
-    add_test(NAME dmw.bounded_payload_pool COMMAND dmw_bounded_payload_pool_test)
-    set_tests_properties(dmw.bounded_payload_pool PROPERTIES LABELS "unit" TIMEOUT 30)
     add_executable(dmw_graph_metadata_codec_test test/graph_metadata_codec_test.cpp)
     target_include_directories(dmw_graph_metadata_codec_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_compile_definitions(dmw_graph_metadata_codec_test PRIVATE DMW_RMW_GID_SIZE=${DMW_RMW_GID_SIZE})
     target_link_libraries(dmw_graph_metadata_codec_test PRIVATE dmw::dmw fastcdr)
     add_test(NAME dmw.graph_metadata_codec COMMAND dmw_graph_metadata_codec_test)
     set_tests_properties(dmw.graph_metadata_codec PROPERTIES LABELS "unit" TIMEOUT 30)
-    add_executable(dmw_native_type_registry_test test/native_type_registry_test.cpp)
-    target_include_directories(dmw_native_type_registry_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_compile_definitions(dmw_native_type_registry_test PRIVATE
-        DMW_USE_CONTROLLED_NATIVE_PROFILE=$<BOOL:${DMW_USE_CONTROLLED_NATIVE_PROFILE}>)
-    target_link_libraries(dmw_native_type_registry_test PRIVATE dmw::fastdds_binding)
-    add_test(NAME dmw.native_type_registry COMMAND dmw_native_type_registry_test)
-    set_tests_properties(dmw.native_type_registry PROPERTIES LABELS "unit;integration;native" TIMEOUT 30)
-
     add_executable(dmw_generic_runtime_test test/generic_runtime_test.cpp)
     target_include_directories(dmw_generic_runtime_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(dmw_generic_runtime_test PRIVATE dmw::fastdds_binding fastcdr)
@@ -337,37 +307,6 @@ if(BUILD_TESTING)
     set_tests_properties(dmw.observability PROPERTIES
         ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
         LABELS "unit;integration;observability" TIMEOUT 60)
-    if(DMW_USE_CONTROLLED_NATIVE_PROFILE)
-        add_executable(dmw_native_key_recovery_test test/native_key_recovery_test.cpp)
-        target_include_directories(dmw_native_key_recovery_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-        target_link_libraries(dmw_native_key_recovery_test PRIVATE dmw::fastdds_binding)
-        add_test(NAME dmw.native_key_recovery COMMAND dmw_native_key_recovery_test)
-        set_tests_properties(dmw.native_key_recovery PROPERTIES
-            ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
-            LABELS "integration;native" TIMEOUT 60)
-        add_executable(dmw_native_endpoint_listener_test test/native_endpoint_listener_test.cpp)
-        target_link_libraries(dmw_native_endpoint_listener_test PRIVATE fastrtps)
-        foreach(endpoint reader writer)
-            add_test(NAME dmw.native_endpoint_listener.${endpoint}
-                     COMMAND dmw_native_endpoint_listener_test ${endpoint})
-            set_tests_properties(dmw.native_endpoint_listener.${endpoint} PROPERTIES
-                LABELS "integration;native" TIMEOUT 30)
-        endforeach()
-        add_executable(dmw_native_listener_drain_test test/native_listener_drain_test.cpp)
-        target_link_libraries(dmw_native_listener_drain_test PRIVATE fastrtps)
-        add_test(NAME dmw.native_listener_drain COMMAND dmw_native_listener_drain_test)
-        set_tests_properties(dmw.native_listener_drain PROPERTIES LABELS "unit;integration" TIMEOUT 30)
-        add_executable(dmw_native_profile_test test/native_profile_test.cpp)
-        target_include_directories(dmw_native_profile_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-        target_link_libraries(dmw_native_profile_test PRIVATE dmw::fastdds_binding)
-        add_library(dmw_test_wrong_profile SHARED test/wrong_native_profile.cpp)
-        add_test(NAME dmw.native_profile COMMAND dmw_native_profile_test)
-        add_test(NAME dmw.native_profile_mismatch
-            COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:dmw_test_wrong_profile>"
-                $<TARGET_FILE:dmw_native_profile_test> mismatch)
-        set_tests_properties(dmw.native_profile dmw.native_profile_mismatch
-            PROPERTIES LABELS "unit;integration" TIMEOUT 30)
-    endif()
     target_link_libraries(dmw_message_type_test PRIVATE dmw::fastdds_binding)
     add_test(NAME dmw.message_type COMMAND dmw_message_type_test)
     set_tests_properties(dmw.message_type PROPERTIES LABELS "unit")
@@ -417,8 +356,6 @@ if(BUILD_TESTING)
     add_library(dmw_test_native_fault SHARED test/native_fault.cpp)
     target_link_libraries(dmw_test_native_fault PRIVATE dmw::fastdds_binding ${CMAKE_DL_LIBS})
     target_compile_options(dmw_test_native_fault PRIVATE -fPIC)
-    target_compile_definitions(dmw_test_native_fault PRIVATE
-        DMW_USE_CONTROLLED_NATIVE_PROFILE=$<BOOL:${DMW_USE_CONTROLLED_NATIVE_PROFILE}>)
     add_executable(dmw_endpoint_creation_fault_test test/entity_quota_test.cpp)
     target_compile_definitions(dmw_endpoint_creation_fault_test PRIVATE DMW_TEST_NATIVE_CREATION_FAULT)
     target_include_directories(dmw_endpoint_creation_fault_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -623,6 +560,21 @@ if(BUILD_TESTING)
     )
 
     if(DMW_ENABLE_DDS_INTEGRATION_TESTS)
+        # Independent stock-native lifecycle qualification probes.
+        # These are not part of the targeted core smoke gate.
+        add_executable(dmw_native_endpoint_listener_test test/native_endpoint_listener_test.cpp)
+        target_link_libraries(dmw_native_endpoint_listener_test PRIVATE fastrtps)
+        foreach(endpoint reader writer)
+            add_test(NAME dmw.native_endpoint_listener.${endpoint}
+                     COMMAND dmw_native_endpoint_listener_test ${endpoint})
+            set_tests_properties(dmw.native_endpoint_listener.${endpoint} PROPERTIES
+                LABELS "integration;native" TIMEOUT 30)
+        endforeach()
+        add_executable(dmw_native_listener_drain_test test/native_listener_drain_test.cpp)
+        target_link_libraries(dmw_native_listener_drain_test PRIVATE fastrtps)
+        add_test(NAME dmw.native_listener_drain COMMAND dmw_native_listener_drain_test)
+        set_tests_properties(dmw.native_listener_drain PROPERTIES
+            LABELS "integration;native" TIMEOUT 30)
         foreach(detach_fault RANGE 5 8)
             add_test(NAME dmw.wait_set_detach_fault.${detach_fault}
                      COMMAND dmw_wait_set_test ${detach_fault})
@@ -794,6 +746,16 @@ if(BUILD_TESTING)
                     std_msgs::std_msgs__rosidl_typesupport_fastrtps_cpp
             )
             add_test(NAME dmw.ros2_graph_interop COMMAND dmw_ros2_graph_interop_test)
+            add_executable(dmw_ros2_graph_native_observer_test
+                test/ros2_graph_native_observer_test.cpp)
+            target_compile_features(dmw_ros2_graph_native_observer_test PRIVATE cxx_std_17)
+            target_link_libraries(dmw_ros2_graph_native_observer_test PRIVATE fastrtps)
+            add_test(NAME dmw.ros2_graph_native_observer
+                COMMAND dmw_ros2_graph_native_observer_test
+                    $<TARGET_FILE:dmw_ros2_graph_interop_test>)
+            set_tests_properties(dmw.ros2_graph_native_observer PROPERTIES
+                ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
+                LABELS "integration;ros2" TIMEOUT 60)
             set_tests_properties(
                 dmw.ros2_graph_interop
                 PROPERTIES

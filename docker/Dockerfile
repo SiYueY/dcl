@@ -62,6 +62,11 @@ RUN apt-get update \
         libtinyxml2-dev \
         ninja-build \
         pkg-config \
+        pybind11-dev \
+        python3-dev \
+        python3-pytest \
+        python3-pytest-asyncio \
+        python3-yaml \
         procps \
         python3-colcon-common-extensions \
         python3-rosdep \

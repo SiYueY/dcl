@@ -20,7 +20,6 @@
 #include "impl/process_lifetime.hpp"
 #include "impl/native_endpoint_cleanup.hpp"
 #include "impl/native_endpoint_creation.hpp"
-#include "impl/native_profile.hpp"
 #include "impl/name.hpp"
 #include "impl/remap.hpp"
 #include "impl/client_impl.hpp"
@@ -332,11 +331,8 @@ Result<std::unique_ptr<Publisher>> Node::Impl::create_publisher(
     if (!topic) {
         return Result<std::unique_ptr<Publisher>>::failure(std::move(topic.error()));
     }
-    auto writer_pool =
-        impl::prepare_payload_pool(*impl_->context_, writer_qos.value().resource_limits());
     auto* writer = impl::create_native_endpoint(*impl_->context_, [&] {
-        return impl::create_native_writer(
-            *impl_->context_, topic.value().get(), writer_qos.value(), writer_pool);
+        return impl_->context_->publisher()->create_datawriter(topic.value().get(), writer_qos.value());
     });
     if (writer == nullptr) {
         return Result<std::unique_ptr<Publisher>>::failure(
@@ -386,11 +382,8 @@ Result<std::unique_ptr<Subscriber>> Node::Impl::create_subscriber(
     if (!topic) {
         return Result<std::unique_ptr<Subscriber>>::failure(std::move(topic.error()));
     }
-    auto reader_pool =
-        impl::prepare_payload_pool(*impl_->context_, reader_qos.value().resource_limits());
     auto* reader = impl::create_native_endpoint(*impl_->context_, [&] {
-        return impl::create_native_reader(
-            *impl_->context_, topic.value().get(), reader_qos.value(), reader_pool);
+        return impl_->context_->subscriber()->create_datareader(topic.value().get(), reader_qos.value());
     });
     if (reader == nullptr) {
         return Result<std::unique_ptr<Subscriber>>::failure(
@@ -440,11 +433,8 @@ Result<std::unique_ptr<GenericPublisher>> Node::Impl::create_generic_publisher(
     if (!topic) {
         return Result<std::unique_ptr<GenericPublisher>>::failure(std::move(topic.error()));
     }
-    auto writer_pool =
-        impl::prepare_payload_pool(*impl_->context_, writer_qos.value().resource_limits());
     auto* writer = impl::create_native_endpoint(*impl_->context_, [&] {
-        return impl::create_native_writer(
-            *impl_->context_, topic.value().get(), writer_qos.value(), writer_pool);
+        return impl_->context_->publisher()->create_datawriter(topic.value().get(), writer_qos.value());
     });
     if (writer == nullptr) {
         return Result<std::unique_ptr<GenericPublisher>>::failure(
@@ -498,11 +488,8 @@ Result<std::unique_ptr<GenericSubscriber>> Node::Impl::create_generic_subscriber
     if (!topic) {
         return Result<std::unique_ptr<GenericSubscriber>>::failure(std::move(topic.error()));
     }
-    auto reader_pool =
-        impl::prepare_payload_pool(*impl_->context_, reader_qos.value().resource_limits());
     auto* reader = impl::create_native_endpoint(*impl_->context_, [&] {
-        return impl::create_native_reader(
-            *impl_->context_, topic.value().get(), reader_qos.value(), reader_pool);
+        return impl_->context_->subscriber()->create_datareader(topic.value().get(), reader_qos.value());
     });
     if (reader == nullptr) {
         return Result<std::unique_ptr<GenericSubscriber>>::failure(
@@ -571,15 +558,10 @@ Result<std::unique_ptr<Client>> Node::Impl::create_client(
         std::make_unique<impl::RequestWriterListener>(std::weak_ptr(request_state));
     auto response_listener =
         std::make_unique<impl::ResponseReaderListener>(std::weak_ptr(request_state));
-    auto writer_pool =
-        impl::prepare_payload_pool(*impl_->context_, writer_qos.value().resource_limits());
-    auto reader_pool =
-        impl::prepare_payload_pool(*impl_->context_, reader_qos.value().resource_limits());
     auto* writer = impl::create_native_endpoint(
         *impl_->context_,
         [&] {
-            return impl::create_native_writer(
-                *impl_->context_, request_topic.value().get(), writer_qos.value(), writer_pool,
+            return impl_->context_->publisher()->create_datawriter(request_topic.value().get(), writer_qos.value(),
                 request_listener.get());
         },
         [&]() noexcept {
@@ -591,8 +573,7 @@ Result<std::unique_ptr<Client>> Node::Impl::create_client(
     auto* reader = impl::create_native_endpoint(
         *impl_->context_,
         [&] {
-            return impl::create_native_reader(
-                *impl_->context_, response_topic.value().get(), reader_qos.value(), reader_pool,
+            return impl_->context_->subscriber()->create_datareader(response_topic.value().get(), reader_qos.value(),
                 response_listener.get());
         },
         [&]() noexcept {
@@ -681,13 +662,8 @@ Result<std::unique_ptr<Server>> Node::Impl::create_server(
     }
     auto response_listener =
         std::make_unique<impl::ResponseWriterListener>(std::weak_ptr(response_state));
-    auto reader_pool =
-        impl::prepare_payload_pool(*impl_->context_, reader_qos.value().resource_limits());
-    auto writer_pool =
-        impl::prepare_payload_pool(*impl_->context_, writer_qos.value().resource_limits());
     auto* reader = impl::create_native_endpoint(*impl_->context_, [&] {
-        return impl::create_native_reader(
-            *impl_->context_, request_topic.value().get(), reader_qos.value(), reader_pool);
+        return impl_->context_->subscriber()->create_datareader(request_topic.value().get(), reader_qos.value());
     });
     if (reader == nullptr)
         return Result<std::unique_ptr<Server>>::failure(
@@ -695,8 +671,7 @@ Result<std::unique_ptr<Server>> Node::Impl::create_server(
     auto* writer = impl::create_native_endpoint(
         *impl_->context_,
         [&] {
-            return impl::create_native_writer(
-                *impl_->context_, response_topic.value().get(), writer_qos.value(), writer_pool,
+            return impl_->context_->publisher()->create_datawriter(response_topic.value().get(), writer_qos.value(),
                 response_listener.get());
         },
         [&]() noexcept {

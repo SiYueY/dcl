@@ -805,6 +805,7 @@ def generate(packages: list[str], prefixes: list[Path], destination: Path) -> No
             "    CXX_EXTENSIONS OFF",
             "    CXX_VISIBILITY_PRESET hidden",
             "    VISIBILITY_INLINES_HIDDEN ON",
+            '    INSTALL_RPATH "$ORIGIN"',
             ")",
             f"target_compile_definitions({tgt} PRIVATE DCLCPP_PROVIDER_BUILDING_{name.upper()})",
             f"target_include_directories({tgt} PUBLIC",

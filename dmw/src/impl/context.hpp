@@ -34,7 +34,6 @@
 #include "impl/topic.hpp"
 #include "impl/process_lifetime.hpp"
 #include "impl/native_sample.hpp"
-#include "impl/bounded_payload_pool.hpp"
 #include "impl/observability_runtime.hpp"
 #include "impl/type_registry.hpp"
 
@@ -108,9 +107,6 @@ public:
     std::uint32_t domain_id() const noexcept;
     RuntimeMode runtime_mode() const noexcept;
     const EffectiveDeployment& effective_deployment() const noexcept { return deployment_; }
-    const std::shared_ptr<HistoryPayloadBudget>& history_payload_budget() const noexcept {
-        return history_payload_budget_;
-    }
 
     const eprosima::fastdds::dds::DataWriterQos& writer_qos_baseline() const noexcept;
     const eprosima::fastdds::dds::DataReaderQos& reader_qos_baseline() const noexcept;
@@ -268,7 +264,6 @@ private:
     const std::uint32_t domain_id_;
     const RuntimeMode runtime_mode_;
     const EffectiveDeployment deployment_;
-    std::shared_ptr<HistoryPayloadBudget> history_payload_budget_;
     const eprosima::fastdds::dds::DataWriterQos writer_qos_baseline_;
     const eprosima::fastdds::dds::DataReaderQos reader_qos_baseline_;
     std::atomic<bool> shutdown_{false};

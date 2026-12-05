@@ -10,7 +10,6 @@
 #include "impl/generic_sample_access.hpp"
 #include "impl/message_info.hpp"
 #include "impl/native_endpoint_cleanup.hpp"
-#include "impl/native_profile.hpp"
 #include "impl/native_sample.hpp"
 #include "impl/qos.hpp"
 #include "impl/return_code.hpp"
@@ -82,8 +81,7 @@ Result<bool> GenericSubscriber::Impl::read(SerializedSample& output) {
             return Result<bool>::failure(impl::to_error(result, "Fast DDS generic take failed"));
         }
 
-        const bool source_available = impl::native_profile_enabled() ||
-                                      sample_info.source_timestamp.seconds() != 0 ||
+        const bool source_available = sample_info.source_timestamp.seconds() != 0 ||
                                       sample_info.source_timestamp.fraction() != 0;
         const MessageInfo msg_info = impl::to_message_info(sample_info, keyed, source_available);
 
