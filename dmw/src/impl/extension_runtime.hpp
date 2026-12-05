@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 
+#include "dmw/deployment_options.hpp"
 #include "dmw/extension_diagnostics.hpp"
 #include "dmw/extension_resource_policy.hpp"
 #include "dmw/result.hpp"
@@ -84,7 +85,8 @@ private:
 
 class ExtensionRuntime {
 public:
-    explicit ExtensionRuntime(const ExtensionResourcePolicy& policy);
+    explicit ExtensionRuntime(
+        const ExtensionResourcePolicy& policy, const NativeResourceLimits& limits = {});
 
     const ExtensionResourcePolicy& policy() const noexcept { return policy_; }
 

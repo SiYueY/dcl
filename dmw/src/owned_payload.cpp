@@ -62,19 +62,20 @@ public:
     Impl(
         std::vector<std::uint8_t> data, std::uint16_t id, std::uint16_t opts,
         DataRepresentation rep, CdrEndianness endian, impl::BudgetPool::Lease lease) noexcept
-    : data_(std::move(data)),
+    : lease_(std::move(lease)),
+      data_(std::move(data)),
       encap_id_(id),
       encap_opts_(opts),
       rep_(rep),
-      endian_(endian),
-      lease_(std::move(lease)) {}
+      endian_(endian) {}
 
+    // Release the reservation after the buffer is destroyed.
+    impl::BudgetPool::Lease lease_;
     std::vector<std::uint8_t> data_;
     std::uint16_t encap_id_{0};
     std::uint16_t encap_opts_{0};
     DataRepresentation rep_{DataRepresentation::Xcdr1};
     CdrEndianness endian_{CdrEndianness::Little};
-    impl::BudgetPool::Lease lease_;
 };
 
 bool OwnedPayload::valid() const noexcept { return impl_ != nullptr && impl_->data_.size() >= 4; }
@@ -129,20 +130,31 @@ Result<OwnedPayload> OwnedPayloadAccess::create(
 
 Result<OwnedPayload> OwnedPayloadAccess::create_from_vector(
     std::vector<std::uint8_t> bytes, const std::shared_ptr<dmw::impl::BudgetPool>& pool) {
-    ByteView view(bytes.data(), bytes.size());
+    auto lease = dmw::impl::BudgetPool::reserve(pool, bytes.capacity());
+    if (!lease) return Result<OwnedPayload>::failure(lease.error());
+    return create_from_reserved(std::move(bytes), std::move(lease.value()));
+}
+
+Result<OwnedPayload> OwnedPayloadAccess::create_from_reserved(
+    std::vector<std::uint8_t> bytes, dmw::impl::BudgetPool::Lease lease) {
+    // On every failure, free the buffer before returning its budget.
+    auto backing_lease = std::move(lease);
+    auto backing = std::move(bytes);
+    ByteView view(backing.data(), backing.size());
     std::uint16_t id = 0;
     std::uint16_t opts = 0;
     DataRepresentation rep = DataRepresentation::Xcdr1;
     CdrEndianness endian = CdrEndianness::Little;
     auto parsed = parse_encapsulation(view, id, opts, rep, endian);
     if (!parsed) return Result<OwnedPayload>::failure(parsed.error());
-
-    auto lease = dmw::impl::BudgetPool::reserve(pool, bytes.size());
-    if (!lease) return Result<OwnedPayload>::failure(lease.error());
+    if (backing_lease.bytes() < backing.capacity()) {
+        return Result<OwnedPayload>::failure(
+            Error(ErrorCode::ResourceExhausted, "CDR backing exceeds its reservation"));
+    }
 
     try {
         auto impl = std::make_shared<const OwnedPayload::Impl>(
-            std::move(bytes), id, opts, rep, endian, std::move(lease.value()));
+            std::move(backing), id, opts, rep, endian, std::move(backing_lease));
         return Result<OwnedPayload>::success(OwnedPayload(std::move(impl)));
     } catch (const std::bad_alloc&) {
         return Result<OwnedPayload>::failure(

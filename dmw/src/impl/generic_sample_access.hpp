@@ -23,6 +23,11 @@ public:
     static Result<OwnedPayload> create(
         ByteView bytes, const std::shared_ptr<dmw::impl::BudgetPool>& pool);
 
+    // The caller reserves before allocating the buffer. Ownership transfers
+    // together with the reservation, including failure cleanup.
+    static Result<OwnedPayload> create_from_reserved(
+        std::vector<std::uint8_t> bytes, dmw::impl::BudgetPool::Lease lease);
+
     static Result<OwnedPayload> create_from_vector(
         std::vector<std::uint8_t> bytes, const std::shared_ptr<dmw::impl::BudgetPool>& pool);
 };

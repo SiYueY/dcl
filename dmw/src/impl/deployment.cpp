@@ -86,6 +86,9 @@ Result<void> validate_native_limits(const NativeResourceLimits& limits) {
           limits.max_metadata_bytes}) {
         if (count == 0) return invalid("Native resource limits must be positive");
     }
+    if (limits.max_live_serialized_payload_bytes < limits.max_serialized_bytes) {
+        return invalid("Live serialized payload budget must cover the single payload limit");
+    }
     if (limits.max_serialized_bytes > std::numeric_limits<std::uint32_t>::max()) {
         return invalid("Serialized payload limit exceeds the native representation");
     }

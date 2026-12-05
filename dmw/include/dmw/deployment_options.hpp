@@ -40,6 +40,7 @@ struct NativeResourceLimits {
     std::size_t extra_samples{1};
     std::chrono::nanoseconds max_blocking_time{std::chrono::milliseconds(100)};
     std::size_t max_serialized_bytes{16777216};
+    std::size_t max_live_serialized_payload_bytes{134217728};
     std::size_t max_nodes{256};
     std::size_t max_endpoints{4096};
     std::size_t max_discovered_participants{1024};

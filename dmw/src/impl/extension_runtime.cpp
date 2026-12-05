@@ -87,14 +87,15 @@ BudgetPool::Stats BudgetPool::stats() const noexcept {
     return Stats{current_, high_watermark_, failures_};
 }
 
-ExtensionRuntime::ExtensionRuntime(const ExtensionResourcePolicy& policy)
+ExtensionRuntime::ExtensionRuntime(
+    const ExtensionResourcePolicy& policy, const NativeResourceLimits& limits)
 : policy_(policy),
-  payload_pool_(
-      std::make_shared<BudgetPool>(policy.max_generic_payload_bytes, policy.generic_payload_pool_bytes)),
-  key_pool_(
-      std::make_shared<BudgetPool>(policy.max_generic_key_bytes, policy.max_live_generic_key_bytes)),
-  dynamic_value_pool_(
-      std::make_shared<BudgetPool>(policy.max_dynamic_value_bytes, policy.max_live_dynamic_value_bytes)),
+  payload_pool_(std::make_shared<BudgetPool>(
+      limits.max_serialized_bytes, limits.max_live_serialized_payload_bytes)),
+  key_pool_(std::make_shared<BudgetPool>(
+      policy.max_generic_key_bytes, policy.max_live_generic_key_bytes)),
+  dynamic_value_pool_(std::make_shared<BudgetPool>(
+      policy.max_dynamic_value_bytes, policy.max_live_dynamic_value_bytes)),
   schema_cache_pool_(
       std::make_shared<BudgetPool>(policy.max_schema_bytes, policy.max_schema_cache_bytes)),
   descriptor_pool_(std::make_shared<BudgetPool>(

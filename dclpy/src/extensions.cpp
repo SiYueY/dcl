@@ -821,19 +821,36 @@ void bind_extensions(py::module_& module) {
     py::class_<dmw::NativeResourceLimits>(module, "NativeResourceLimits")
         .def(py::init<>())
         .def_readwrite("max_samples", &dmw::NativeResourceLimits::max_samples)
-        .def_readwrite("max_instances", &dmw::NativeResourceLimits::max_instances)
+        .def_readwrite("max_instances",
+                       &dmw::NativeResourceLimits::max_instances)
+        .def_readwrite("max_samples_per_instance",
+                       &dmw::NativeResourceLimits::max_samples_per_instance)
+        .def_readwrite("allocated_samples",
+                       &dmw::NativeResourceLimits::allocated_samples)
+        .def_readwrite("extra_samples",
+                       &dmw::NativeResourceLimits::extra_samples)
+        .def_property(
+            "max_blocking_time",
+            [](const dmw::NativeResourceLimits &value) {
+              return value.max_blocking_time.count();
+            },
+            [](dmw::NativeResourceLimits &value, std::int64_t nanoseconds) {
+              value.max_blocking_time = std::chrono::nanoseconds(nanoseconds);
+            })
+        .def_readwrite("max_serialized_bytes",
+                       &dmw::NativeResourceLimits::max_serialized_bytes)
         .def_readwrite(
-            "max_samples_per_instance", &dmw::NativeResourceLimits::max_samples_per_instance)
-        .def_readwrite("allocated_samples", &dmw::NativeResourceLimits::allocated_samples)
-        .def_readwrite("extra_samples", &dmw::NativeResourceLimits::extra_samples)
-        .def_readwrite("max_serialized_bytes", &dmw::NativeResourceLimits::max_serialized_bytes)
+            "max_live_serialized_payload_bytes",
+            &dmw::NativeResourceLimits::max_live_serialized_payload_bytes)
         .def_readwrite("max_nodes", &dmw::NativeResourceLimits::max_nodes)
-        .def_readwrite("max_endpoints", &dmw::NativeResourceLimits::max_endpoints)
-        .def_readwrite(
-            "max_discovered_participants", &dmw::NativeResourceLimits::max_discovered_participants)
-        .def_readwrite(
-            "max_discovered_endpoints", &dmw::NativeResourceLimits::max_discovered_endpoints)
-        .def_readwrite("max_metadata_bytes", &dmw::NativeResourceLimits::max_metadata_bytes);
+        .def_readwrite("max_endpoints",
+                       &dmw::NativeResourceLimits::max_endpoints)
+        .def_readwrite("max_discovered_participants",
+                       &dmw::NativeResourceLimits::max_discovered_participants)
+        .def_readwrite("max_discovered_endpoints",
+                       &dmw::NativeResourceLimits::max_discovered_endpoints)
+        .def_readwrite("max_metadata_bytes",
+                       &dmw::NativeResourceLimits::max_metadata_bytes);
 
     py::class_<dmw::EffectiveDeployment>(module, "EffectiveDeployment")
         .def_readonly("transport", &dmw::EffectiveDeployment::transport)

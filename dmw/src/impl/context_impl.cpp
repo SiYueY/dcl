@@ -164,7 +164,8 @@ Context::Context(
                          : std::make_shared<TypeIdentityRelations>()),
   extension_runtime_(
       extension_runtime ? std::move(extension_runtime)
-                        : std::make_shared<ExtensionRuntime>(ExtensionResourcePolicy{})),
+                        : std::make_shared<ExtensionRuntime>(
+                              ExtensionResourcePolicy{}, deployment_.native_limits)),
   type_registry_(std::move(type_registry)),
   observability_runtime_(std::move(observability_runtime)),
   discovery_graph_(std::move(discovery_graph)),
@@ -1089,7 +1090,8 @@ Result<std::unique_ptr<Context>> Context::Impl::create(const ContextOptions& opt
     static std::atomic<std::uint64_t> next_context_id{1};
     const std::uint64_t context_id = next_context_id.fetch_add(1, std::memory_order_acq_rel);
     auto identity_relations = std::make_shared<impl::TypeIdentityRelations>();
-    auto extension_runtime = std::make_shared<impl::ExtensionRuntime>(options.extension_resources);
+    auto extension_runtime = std::make_shared<impl::ExtensionRuntime>(
+        options.extension_resources, options.native_limits);
     auto type_registry = std::make_shared<impl::TypeRegistry>(
         context_id, extension_runtime, std::make_shared<impl::TypeIdentityRelations>());
     const std::weak_ptr<impl::TypeRegistry> weak_type_registry = type_registry;
@@ -1432,7 +1434,7 @@ Result<RuntimeType> Context::Impl::import_type_archive(const TypeArchive& archiv
 }
 
 Result<SerializedSample> Context::Impl::serialize_message(
-    const MessageType& type, const TopicIdentity& topic, const void* message) {
+    const MessageType& type, const TopicIdentity& topic, const void* message) try {
     if (message == nullptr) {
         return Result<SerializedSample>::failure(
             Error(ErrorCode::InvalidArgument, "Message pointer must not be null"));
@@ -1450,9 +1452,7 @@ Result<SerializedSample> Context::Impl::serialize_message(
 
     const auto& codec = impl::MessageTypeAccess::codec(type);
     const std::size_t max_bytes =
-        std::min<std::size_t>(
-            context_->effective_deployment().native_limits.max_serialized_bytes,
-            context_->extension_runtime()->policy().max_generic_payload_bytes);
+        context_->effective_deployment().native_limits.max_serialized_bytes;
     std::uint32_t size = 0;
     try {
         size = codec->getSerializedSizeProvider(const_cast<void*>(message))();
@@ -1471,6 +1471,9 @@ Result<SerializedSample> Context::Impl::serialize_message(
             Error(ErrorCode::ResourceExhausted, "Serialized message exceeds payload budget"));
     }
 
+    auto reservation =
+        impl::BudgetPool::reserve(context_->extension_runtime()->payload_pool(), size);
+    if (!reservation) return Result<SerializedSample>::failure(std::move(reservation.error()));
     std::vector<std::uint8_t> buffer(size);
     eprosima::fastrtps::rtps::SerializedPayload_t payload;
     payload.data = buffer.data();
@@ -1493,8 +1496,8 @@ Result<SerializedSample> Context::Impl::serialize_message(
     }
     buffer.resize(written);
 
-    auto owned = detail::OwnedPayloadAccess::create_from_vector(
-        std::move(buffer), context_->extension_runtime()->payload_pool());
+    auto owned = detail::OwnedPayloadAccess::create_from_reserved(
+        std::move(buffer), std::move(reservation.value()));
     if (!owned) return Result<SerializedSample>::failure(std::move(owned.error()));
 
     std::optional<std::string> digest;
@@ -1506,6 +1509,12 @@ Result<SerializedSample> Context::Impl::serialize_message(
         SampleKind::Data, type.identity(), topic, std::move(owned.value()), MessageInfo{},
         detail::GenericInstanceKeyAccess::create_empty_identity(), std::move(digest),
         static_bridge_only));
+} catch (const std::bad_alloc&) {
+    return Result<SerializedSample>::failure(
+        Error(ErrorCode::ResourceExhausted, "Cannot allocate serialized payload"));
+} catch (...) {
+    return Result<SerializedSample>::failure(
+        Error(ErrorCode::ProtocolFault, "Unexpected Provider serialization failure"));
 }
 
 Result<void> Context::Impl::deserialize_message(
