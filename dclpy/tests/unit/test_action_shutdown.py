@@ -166,7 +166,12 @@ def test_shutdown_without_cancel_does_not_start_task_waiting_for_entry():
             entered.append(True)
 
         try:
-            owner._schedule_action_execute(server, None, execute())
+            from types import SimpleNamespace
+
+            handle = SimpleNamespace()
+            server._execute_callback = lambda handle: execute()
+            resolve = owner._prepare_action_execute(server, handle, server._native.work_lease())
+            resolve(True)
             owner.request_shutdown(cancel_tasks=False)
             await owner.shutdown_async(cancel_tasks=False, timeout=5)
             assert not entered and len(completed) == 1

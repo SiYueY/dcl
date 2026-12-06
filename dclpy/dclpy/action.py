@@ -546,27 +546,83 @@ class ActionServer(Entity):
 
     def _take_goal(self, work: Any, request: Any) -> None:
         identifier = self._uuid_from_goal(request.goal_id)
-        accepted = False
-        if identifier is not None and identifier not in self._goals:
-            try:
-                accepted = self._goal_callback(request.goal) is GoalResponse.ACCEPT
-            except BaseException:
-                accepted = False
         response = self.action_type.Impl.SendGoalService.Response()
-        response.accepted = accepted
-        if not accepted or identifier is None:
+        handle = None
+        resolve = None
+        # Keep a protocol owner for discard even if preparation raises.
+        self._protocol[work.ticket] = ("discard", None)
+        try:
+            if identifier is not None and identifier not in self._goals:
+                handle = ServerGoalHandle._create(self, identifier, request.goal)
+                fallback = self.action_type.Impl.GetResultService.Response()
+                fallback.status = int(_native.GoalState.ABORTED)
+                fallback.result = self.action_type.Result()
+                handle._fallback_payload = _native._ActionResultPayload(self._native, fallback)
+                handle._cleanup_pin = work.cleanup_pin()
+                prepare = getattr(self._owner, "_prepare_action_execute", None)
+                if prepare is not None:
+                    resolve = prepare(self, handle, handle._cleanup_pin)
+                else:
+                    def resolve(success: bool) -> None:
+                        try:
+                            if success:
+                                if self._execution_allowed():
+                                    self._run_execute(handle)
+                                else:
+                                    self._finish_execute(handle, None, InterruptedError("Action owner is closing"),
+                                                         cleanup_pin=handle._cleanup_pin)
+                        finally:
+                            handle._cleanup_pin.release()
+                            handle._cleanup_pin = None
+                            handle._fallback_payload = None
+                try:
+                    response.accepted = self._goal_callback(request.goal) is GoalResponse.ACCEPT
+                except BaseException as error:
+                    _LOGGER.error("Action goal callback failed", exc_info=(type(error), error, error.__traceback__))
+                    response.accepted = False
+            if not response.accepted:
+                if resolve is not None:
+                    resolve(False)
+                    resolve = None
+                work.respond(self._native, response)
+                self._protocol[work.ticket] = ("reject", None)
+                return
+            now = time.time_ns()
+            response.stamp.sec = now // 1_000_000_000
+            response.stamp.nanosec = now % 1_000_000_000
+            info = _native._GoalInfo()
+            info.goal_id = self._native_goal_id(identifier)
+            info.accepted_stamp_ns = now
+            self._goals[identifier] = handle
+            self._results[identifier] = handle._fallback_payload
+            self._protocol[work.ticket] = ("accept", (handle, resolve))
+            work.accept(self._native, response, info, False)
+        except ResourceExhaustedError:
+            if resolve is not None:
+                resolve(False)
+            if handle is not None and self._goals.get(identifier) is handle:
+                self._goals.pop(identifier, None)
+                self._results.pop(identifier, None)
+            response.accepted = False
             work.respond(self._native, response)
             self._protocol[work.ticket] = ("reject", None)
-            return
-        now = time.time_ns()
-        response.stamp.sec = now // 1_000_000_000
-        response.stamp.nanosec = now % 1_000_000_000
-        info = _native._GoalInfo()
-        info.goal_id = self._native_goal_id(identifier)
-        info.accepted_stamp_ns = now
-        handle = ServerGoalHandle._create(self, identifier, request.goal)
-        work.accept(self._native, response, info, False)
-        self._protocol[work.ticket] = ("accept", handle)
+        except BaseException as error:
+            if resolve is not None:
+                resolve(False)
+            elif handle is not None and getattr(handle, "_cleanup_pin", None) is not None:
+                handle._cleanup_pin.release()
+            if handle is not None and self._goals.get(identifier) is handle:
+                self._goals.pop(identifier, None)
+                self._results.pop(identifier, None)
+            self._protocol[work.ticket] = ("discard", None)
+            _LOGGER.error("Action preparation failed", exc_info=(type(error), error, error.__traceback__))
+            # The original work owns RequestId and ticket; its release sends
+            # discard, whose completion retires this lane.
+
+    def _execution_allowed(self) -> bool:
+        from .executors import ExecutorState
+        return (not self._closing and self.node.context.ok() and
+                self._owner.state is ExecutorState.RUNNING)
 
     @staticmethod
     def _stamp_ns(stamp: Any) -> int:
@@ -658,12 +714,19 @@ class ActionServer(Entity):
         if operation is None:
             raise InvalidStateError("ActionServer completion has no protocol owner")
         try:
-            completion.check()
             if operation[0] == "accept":
-                handle = operation[1]
-                self._goals[handle._identifier] = handle
+                handle, resolve = operation[1]
+                try:
+                    completion.check()
+                except BaseException:
+                    self._goals.pop(handle._identifier, None)
+                    self._results.pop(handle._identifier, None)
+                    resolve(False)
+                    raise
+                resolve(True)
                 self._publish_status()
-                self._run_execute(handle)
+            else:
+                completion.check()
         finally:
             # A retained GetResult request releases the protocol lane before
             # its response is available.  Its later delivery must still be
@@ -680,34 +743,53 @@ class ActionServer(Entity):
             self._native_goal_id(handle._identifier), _native._GoalEvent.EXECUTE)
         handle._status = transition.current
 
+    def _execute_with_work(self, handle: ServerGoalHandle, pin: Any) -> None:
+        transition = self._native.update_goal_state_with_work(
+            pin, self._native_goal_id(handle._identifier), _native._GoalEvent.EXECUTE)
+        handle._status = transition.current
+
     def _run_execute(self, handle: ServerGoalHandle) -> None:
         self._assert_owner_thread()
         if not handle._is_active:
             return
-        self._execute(handle)
+        error = None
+        result = None
         try:
+            self._execute_with_work(handle, handle._cleanup_pin)
             result = self._execute_callback(handle)
             if inspect.isawaitable(result):
-                scheduler = getattr(self._owner, "_schedule_action_execute", None)
-                if scheduler is None:
-                    if inspect.iscoroutine(result):
-                        result.close()
-                    raise InvalidStateError("Coroutine action execution requires AsyncIOExecutor")
-                scheduler(self, handle, result)
-                return
-        except BaseException:
-            result = self.action_type.Result()
-        if handle._is_active:
-            self.abort_goal(handle, result)
+                if inspect.iscoroutine(result):
+                    result.close()
+                raise InvalidStateError("Coroutine action execution requires AsyncIOExecutor")
+        except BaseException as failure:
+            error = failure
+        self._finish_execute(handle, result, error, cleanup_pin=handle._cleanup_pin)
 
     def _finish_execute(self, handle: ServerGoalHandle, result: Any | None,
                         error: BaseException | None, *, cleanup_pin: Any = None) -> None:
         self._assert_owner_thread()
         if not handle._is_active:
             return
-        self._terminal(handle, _native._GoalEvent.ABORT,
-                       self.action_type.Result() if error is not None else result,
-                       cleanup_pin=cleanup_pin)
+        if handle._status == _native.GoalState.ACCEPTED:
+            self._execute_with_work(handle, cleanup_pin)
+        payload = handle._fallback_payload
+        if error is None and result is not None:
+            try:
+                payload = self._result_payload(_native._GoalEvent.ABORT, result)
+            except BaseException as failure:
+                error = failure
+        if error is not None:
+            import asyncio
+            if not isinstance(error, asyncio.CancelledError):
+                _LOGGER.error("Action execute callback failed", exc_info=(type(error), error, error.__traceback__))
+        try:
+            self._terminal(handle, _native._GoalEvent.ABORT, result,
+                           cleanup_pin=cleanup_pin, prepared_payload=payload)
+        finally:
+            # Log handlers may retain the failure traceback and this frame.
+            # The result cache and accepted work owner retain native storage.
+            payload = None
+            cleanup_pin = None
 
     def _assert_owner_thread(self) -> None:
         if self._owner is None or not self._owner._in_owner_thread():
@@ -717,17 +799,11 @@ class ActionServer(Entity):
         self._terminal(handle, _native._GoalEvent.ABORT, result)
 
     def _terminal(self, handle: ServerGoalHandle, event: Any, result: Any | None,
-                  *, cleanup_pin: Any = None) -> None:
+                  *, cleanup_pin: Any = None, prepared_payload: Any = None) -> None:
         self._assert_owner_thread()
         if self._goals.get(handle._identifier) is not handle or not handle._is_active:
             raise InvalidStateError("Goal is not active on this ActionServer")
-        if result is None:
-            result = self.action_type.Result()
-        response = self.action_type.Impl.GetResultService.Response()
-        response.status = { _native._GoalEvent.SUCCEED: 4, _native._GoalEvent.ABORT: 6,
-                            _native._GoalEvent.CANCELED: 5 }[event]
-        response.result = result
-        payload = _native._ActionResultPayload(self._native, response)
+        payload = prepared_payload if prepared_payload is not None else self._result_payload(event, result)
         identifier = self._native_goal_id(handle._identifier)
         transition = (self._native.update_goal_state(identifier, event) if cleanup_pin is None else
                       self._native.update_goal_state_with_work(cleanup_pin, identifier, event))
@@ -742,6 +818,13 @@ class ActionServer(Entity):
                 self._protocol[work.ticket] = ("result_delivery", None)
                 work.respond_payload(payload)
                 work.release()
+
+    def _result_payload(self, event: Any, result: Any) -> Any:
+        response = self.action_type.Impl.GetResultService.Response()
+        response.status = {_native._GoalEvent.SUCCEED: 4, _native._GoalEvent.ABORT: 6,
+                           _native._GoalEvent.CANCELED: 5}[event]
+        response.result = self.action_type.Result() if result is None else result
+        return _native._ActionResultPayload(self._native, response)
 
     def _publish(self, message: Any, *, feedback: bool) -> int:
         self._assert_owner_thread()

@@ -104,6 +104,9 @@ public:
   bool belongs_to(const EntityBacking<dmw::ActionServer> *backing) const noexcept {
     return lease_.belongs_to(backing);
   }
+  std::shared_ptr<WorkPin> cleanup_pin() {
+    return std::make_shared<TypedWorkPin<dmw::ActionServer>>(lease_.derive_cleanup());
+  }
   void set_request(dmw::RequestId value) noexcept { request_id_ = value; }
   const dmw::RequestId &request_id() const noexcept { return request_id_; }
   void response(const OwnedSample &sample) {
@@ -230,6 +233,11 @@ public:
     if (!job_->belongs_to(server.backing().get()))
       throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::TypeMismatch,
                                          "Action request work belongs to another server"));
+  }
+  std::shared_ptr<WorkPin> cleanup_pin() {
+    std::lock_guard lock(mutex_);
+    require_accepted();
+    return job_->cleanup_pin();
   }
   void accepted(dmw::RequestId id) noexcept { job_->set_request(id); accepted_ = true; }
   void respond(const OwnedSample &sample) {

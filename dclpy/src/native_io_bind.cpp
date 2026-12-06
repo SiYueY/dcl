@@ -107,6 +107,8 @@ void bind_native_io(py::module_ &module) {
       .def(py::init<std::shared_ptr<NativeIoDispatcher>, std::shared_ptr<CompletionPort>,
                     CompletionRecord, NativeActionServer &, ActionServerRequestKind>(),
            py::call_guard<py::gil_scoped_release>())
+      .def("cleanup_pin", &ActionServerRequestWork::cleanup_pin,
+           py::call_guard<py::gil_scoped_release>())
       .def_property_readonly("ticket", &ActionServerRequestWork::ticket)
       .def_property_readonly("request_id", &ActionServerRequestWork::request_id,
                              py::return_value_policy::copy)

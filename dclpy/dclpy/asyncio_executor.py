@@ -194,7 +194,7 @@ class AsyncIOExecutor(SingleThreadedExecutor):
         super()._control()
 
     def _start_task(self, entity: Any, lease: Any, key: tuple[str, Any],
-                    awaitable: Any, completed: Any = None) -> None:
+                    awaitable: Any, completed: Any = None) -> asyncio.Task:
         gate = None
         coroutine = None
         task = None
@@ -214,6 +214,7 @@ class AsyncIOExecutor(SingleThreadedExecutor):
             task.add_done_callback(self._task_done if completed is None else completed)
             if not gate.done():
                 gate.set_result(None)
+            return task
         except BaseException:
             if gate is not None and not gate.done():
                 gate.cancel()
@@ -261,55 +262,67 @@ class AsyncIOExecutor(SingleThreadedExecutor):
                 self._release_task_slot(key)
             raise
 
-    def _schedule_action_execute(self, server: Any, handle: Any, awaitable: Any) -> None:
-        if not self._has_task_capacity(server, "execute"):
-            if inspect.iscoroutine(awaitable):
-                awaitable.close()
-            self.context._resource_denied("execute_tasks")
-            server._finish_execute(handle, None,
-                                   InvalidStateError("Action execute task capacity is exhausted"))
-            return
+    def _prepare_action_execute(self, server: Any, handle: Any, lease: Any) -> Any:
+        """Publish a gated Task before the native accept transaction can run."""
+        key = None
+        gate = None
+        committed = False
+        resolved = False
+
+        async def invoke() -> Any:
+            await asyncio.shield(gate)
+            if (not committed or self.state is not ExecutorState.RUNNING or
+                    not self.context.ok() or server._closing):
+                raise asyncio.CancelledError()
+            server._execute_with_work(handle, lease)
+            result = server._execute_callback(handle)
+            return await result if inspect.isawaitable(result) else result
 
         def complete(done: asyncio.Task) -> None:
-            entry = self._tasks.get(done)
-            if entry is None:
+            if not resolved or done not in self._tasks:
                 return
-            _, lease, key, source = entry
             self._cancel_requested.discard(done)
-            error: BaseException | None = None
-            result = None
             try:
-                if inspect.iscoroutine(source):
-                    source.close()
-                if done.cancelled():
-                    error = asyncio.CancelledError()
-                else:
-                    error = done.exception()
-                    if error is None:
-                        result = done.result()
-                server._finish_execute(handle, result, error, cleanup_pin=lease)
+                source = self._tasks[done][3]
+                source.close()
+                error = asyncio.CancelledError() if done.cancelled() else done.exception()
+                result = None if error is not None else done.result()
+                if committed:
+                    server._finish_execute(handle, result, error, cleanup_pin=lease)
                 lease.release()
+                handle._cleanup_pin = None
+                handle._fallback_payload = None
                 self._release_task_slot(key)
                 self._tasks.pop(done)
                 self._control()
                 self._restore_registrations()
-            except BaseException as cleanup_error:
-                # Keep the record/lease pinned if native cleanup did not finish.
-                self._record_fault(cleanup_error)
+            except BaseException as error:
+                self._record_fault(error)
 
-        lease = key = None
+        def resolve(success: bool) -> None:
+            nonlocal committed, resolved
+            if resolved:
+                raise InvalidStateError("Action execution commit was already resolved")
+            committed, resolved = success, True
+            gate.set_result(None)
+
         try:
-            lease = server._native.work_lease()
+            if not self._has_task_capacity(server, "execute"):
+                self.context._resource_denied("execute_tasks")
+                raise ResourceExhaustedError("Action execute task capacity is exhausted")
             key = self._acquire_task_slot(server, "execute")
-            self._start_task(server, lease, key, awaitable, complete)
+            gate = self.loop.create_future()
+            gate.add_done_callback(lambda _: complete(task) if task.done() else None)
+            task = self._start_task(server, lease, key, invoke(), complete)
         except BaseException:
-            if inspect.iscoroutine(awaitable):
-                awaitable.close()
-            if lease is not None:
-                lease.release()
+            lease.release()
+            handle._cleanup_pin = None
+            handle._fallback_payload = None
             if key is not None:
                 self._release_task_slot(key)
             raise
+
+        return resolve
 
     def _task_done(self, task: asyncio.Task) -> None:
         entry = self._tasks.get(task)

@@ -11,6 +11,7 @@ from dclpy import (
     Context,
     InvalidArgumentError,
     InvalidStateError,
+    ResourceExhaustedError,
     ResourcePolicy,
 )
 
@@ -216,11 +217,15 @@ def test_execute_task_cancel_before_start_retires_registry_and_execute_counter()
             entered.append(True)
 
         try:
-            first = execute()
-            owner._schedule_action_execute(server, "first", first)
-            refused = execute()
-            owner._schedule_action_execute(server, "second", refused)
-            assert inspect.getcoroutinestate(refused) == inspect.CORO_CLOSED
+            from types import SimpleNamespace
+
+            handle = SimpleNamespace()
+            server._execute_callback = lambda handle: execute()
+            resolve = owner._prepare_action_execute(server, handle, server._native.work_lease())
+            first = next(iter(owner._tasks.values()))[3]
+            resolve(True)
+            with pytest.raises(ResourceExhaustedError):
+                owner._prepare_action_execute(server, SimpleNamespace(), server._native.work_lease())
             task = next(iter(owner._tasks))
             owner._cancel_requested.add(task)
             task.cancel()
@@ -228,8 +233,7 @@ def test_execute_task_cancel_before_start_retires_registry_and_execute_counter()
                 await asyncio.sleep(0)
             assert not entered and not owner._cancel_requested and not owner._task_counts
             assert inspect.getcoroutinestate(first) == inspect.CORO_CLOSED
-            assert completed[0][0] == "second" and isinstance(completed[0][1], InvalidStateError)
-            assert completed[1][0] == "first" and isinstance(completed[1][1], asyncio.CancelledError)
+            assert completed[0][0] is handle and isinstance(completed[0][1], asyncio.CancelledError)
             counter = context.resource_usage()["execute_tasks"]
             assert (counter.current, counter.high_watermark, counter.rejects) == (0, 1, 1)
             assert server._native.quiescent()
