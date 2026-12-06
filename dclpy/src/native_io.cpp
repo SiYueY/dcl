@@ -312,8 +312,16 @@ void NativeIoDispatcher::worker() noexcept {
             slot.state = SlotState::RetryWaiting;
             continue;
         }
-        if (slot.completion.failed)
-            execute_step(slot.completion, [&] { slot.job->after_failed_delivery(slot.completion); });
+        if (slot.completion.failed) {
+            if (slot.completion.error_code == dmw::ErrorCode::ProtocolFault) {
+                // An indeterminate commit cannot enter ordinary retry/discard.
+                // Keep its accepted job in the mailbox until its owner can
+                // prove safe retirement, or conservatively retain the route.
+                slot.completion.cleanup_failed = true;
+            } else {
+                execute_step(slot.completion, [&] { slot.job->after_failed_delivery(slot.completion); });
+            }
+        }
         if (slot.job->cleanup_pending()) {
             std::lock_guard lock(mutex_);
             slot.retry_due = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);

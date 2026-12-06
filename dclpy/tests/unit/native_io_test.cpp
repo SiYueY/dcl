@@ -100,7 +100,10 @@ int main() {
         assert(completion.attachment_generation == 71 && completion.operation_id == 19 && completion.entity_id == 31);
         if (fault == 0) assert(completion.error_code == dmw::ErrorCode::ResourceExhausted);
         if (fault == 1) assert(std::string(completion.diagnostic) == std::string(252, 'x') + "中");
-        if (fault == 2) assert(completion.error_code == dmw::ErrorCode::ProtocolFault);
+        if (fault == 2) {
+            assert(completion.error_code == dmw::ErrorCode::ProtocolFault);
+            assert(completion.cleanup_failed);
+        }
         if (fault == 3) assert(completion.error_code == dmw::ErrorCode::DDSError);
         assert(dispatcher.outstanding(port) == 0);
         assert(!dispatcher.peek(port));
@@ -145,7 +148,27 @@ int main() {
     auto fault = dispatcher.reserve(port, record, true);
     dispatcher.enqueue(fault, std::make_unique<RetryJob>(attempts, cleanup, true));
     assert(await_one(dispatcher, port, *wait_set).error_code == dmw::ErrorCode::ProtocolFault);
-    assert(attempts == 1 && cleanup == 1);
+    assert(attempts == 1 && cleanup == 0);  // No discard of an indeterminate commit.
+    attempts = cleanup = 0;
+    record.kind = NativeJobKind::GoalResponse;
+    auto retained_job = std::make_shared<RetryJob>(attempts, cleanup, true);
+    const std::weak_ptr<NativeJob> retained = retained_job;
+    auto retained_ticket = dispatcher.reserve(port, record, true);
+    dispatcher.enqueue(retained_ticket, retained_job);
+    retained_job.reset();
+    const auto fault_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!dispatcher.peek(port) && std::chrono::steady_clock::now() < fault_deadline)
+        wait_set->wait(unwrap(dmw::WaitTimeout::finite(std::chrono::milliseconds(10)))).release();
+    const auto retained_completion = dispatcher.peek(port);
+    assert(retained_completion && retained_completion->second.cleanup_failed);
+    assert(retained_completion->second.error_code == dmw::ErrorCode::ProtocolFault);
+    assert(attempts == 1 && cleanup == 0 && !retained.expired());
+    assert(dispatcher.outstanding(port) == 1);
+    assert(dispatcher.peek(port)->first == retained_ticket);
+    // This synthetic job has no indeterminate DDS write. Explicitly resolve
+    // it after proving the mailbox keeps its actual job and charged slot.
+    dispatcher.acknowledge(port, retained_ticket);
+    assert(retained.expired() && dispatcher.outstanding(port) == 0);
     std::vector<int> fair_order;
     fair_order.reserve(18);
     std::promise<void> fair_start, fair_release;

@@ -21,6 +21,7 @@ from .exceptions import (
     InvalidArgumentError,
     InvalidStateError,
     ResourceExhaustedError,
+    ProtocolFaultError,
 )
 from .future import Future
 
@@ -717,16 +718,34 @@ class ActionServer(Entity):
             if operation[0] == "accept":
                 handle, resolve = operation[1]
                 try:
+                    if completion.cleanup_failed:
+                        raise ProtocolFaultError("Action accept could not prove safe cleanup")
                     completion.check()
-                except BaseException:
+                except ProtocolFaultError as error:
+                    self._protocol[ticket] = operation
+                    self._request_close(error)
+                    raise
+                except BaseException as error:
                     self._goals.pop(handle._identifier, None)
                     self._results.pop(handle._identifier, None)
                     resolve(False)
-                    raise
+                    _LOGGER.warning("Action accept failed before commit", exc_info=(type(error), error,
+                                                                                    error.__traceback__))
+                    return
                 resolve(True)
                 self._publish_status()
             else:
-                completion.check()
+                if completion.cleanup_failed:
+                    error = ProtocolFaultError("Action response could not prove safe cleanup")
+                    self._protocol[ticket] = operation
+                    self._request_close(error)
+                    raise error
+                try:
+                    completion.check()
+                except ProtocolFaultError as error:
+                    self._protocol[ticket] = operation
+                    self._request_close(error)
+                    raise
         finally:
             # A retained GetResult request releases the protocol lane before
             # its response is available.  Its later delivery must still be

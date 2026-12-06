@@ -20,6 +20,7 @@ from .exceptions import (
     ExecutorStoppedError,
     InvalidStateError,
     NotRegisteredError,
+    ProtocolFaultError,
 )
 from .future import Future
 
@@ -355,6 +356,7 @@ class SingleThreadedExecutor:
                 record = next((candidate for candidate in self._records.values()
                                if candidate.entity._native.entity_id == completion.entity_id), None)
             keep = False
+            retain_completion = False
             try:
                 if completion.kind in (_native._JobKind.SERVICE_RESPONSE,
                                        _native._JobKind.DISCARD_REQUEST):
@@ -363,6 +365,9 @@ class SingleThreadedExecutor:
                         raise InvalidStateError("Service completion violates its captured owner identity")
                     try:
                         completion.check()
+                    except ProtocolFaultError as error:
+                        record.entity._request_close(error)
+                        raise
                     except BaseException as error:
                         # A response that exhausted delivery/discard cleanup is
                         # a service protocol fault. Keep the executor control
@@ -371,8 +376,9 @@ class SingleThreadedExecutor:
                                                                              error.__traceback__))
                         record.entity._request_close(error)
                     if completion.cleanup_failed:
-                        record.entity._request_close(
-                            InvalidStateError("Service discard cleanup failed permanently"))
+                        error = ProtocolFaultError("Service discard cleanup failed permanently")
+                        record.entity._request_close(error)
+                        raise error
                     continue
                 if completion.kind in (_native._JobKind.GOAL_RESPONSE,
                                        _native._JobKind.CANCEL_RESPONSE,
@@ -408,13 +414,18 @@ class SingleThreadedExecutor:
                         operation.future._try_set_exception(error)
                     else:
                         operation.future._try_set_result(None)
+            except ProtocolFaultError:
+                # A server protocol owner cannot prove safe retirement. Its
+                # existing slot keeps payload, operation and native work alive.
+                retain_completion = True
+                raise
             finally:
-                # The job retains its sample and WorkLease through the ACK,
-                # including canceled Futures and STOPPING owner cleanup.
-                self._dispatcher.acknowledge(self._port, ticket)
-                with self._lock:
-                    if operation is None or not keep:
-                        self._pop_operation(completion.operation_id)
+                if not retain_completion:
+                    # The job retains its sample and WorkLease through ACK.
+                    self._dispatcher.acknowledge(self._port, ticket)
+                    with self._lock:
+                        if operation is None or not keep:
+                            self._pop_operation(completion.operation_id)
 
     def _entity_closing(self, entity: Any) -> None:
         # Native close denies new dispatch immediately. Physical unregister
