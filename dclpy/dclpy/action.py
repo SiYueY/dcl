@@ -642,6 +642,7 @@ class ActionServer(Entity):
         return message
 
     def _take_cancel(self, work: Any, request: Any) -> None:
+        self._protocol[work.ticket] = ("cancel", None)
         response = self.action_type.Impl.CancelGoalService.Response()
         identifier = self._uuid_from_goal(request.goal_info.goal_id)
         stamp_ns = self._stamp_ns(request.goal_info.stamp)
@@ -651,13 +652,11 @@ class ActionServer(Entity):
                 state = self._native.goal_state(self._native_goal_id(identifier))
             except BaseException:
                 response.return_code = response.ERROR_UNKNOWN_GOAL_ID
-                work.respond(self._native, response)
-                self._protocol[work.ticket] = ("cancel", None)
+                self._respond_cancel(work, response, [])
                 return
             if state not in (_native.GoalState.ACCEPTED, _native.GoalState.EXECUTING):
                 response.return_code = response.ERROR_GOAL_TERMINATED
-                work.respond(self._native, response)
-                self._protocol[work.ticket] = ("cancel", None)
+                self._respond_cancel(work, response, [])
                 return
         native_id = self._native_goal_id(identifier) if identifier is not None else _native._GoalId()
         candidates = self._native.select_cancel_goals(native_id, stamp_ns)
@@ -670,22 +669,29 @@ class ActionServer(Entity):
                     accepted.append((info, handle))
         except BaseException:
             accepted.clear()
-        committed = []
-        canceling = []
-        for info, handle in accepted:
-            try:
-                transition = self._native.update_goal_state(info.goal_id, _native._GoalEvent.CANCEL)
-            except BaseException:
-                continue
-            handle._status = transition.current
-            canceling.append(self._cancel_goal_info(info, request.goal_info))
-            committed.append(handle)
-        response.goals_canceling = canceling
-        response.return_code = response.ERROR_NONE if committed else response.ERROR_REJECTED
-        if committed:
+        accepted = [(info, handle) for info, handle in accepted
+                    if handle._status in (_native.GoalState.ACCEPTED, _native.GoalState.EXECUTING)]
+        response.goals_canceling = [self._cancel_goal_info(info, request.goal_info) for info, _ in accepted]
+        response.return_code = response.ERROR_NONE if accepted else response.ERROR_REJECTED
+        self._respond_cancel(work, response, accepted)
+
+    def _respond_cancel(self, work: Any, response: Any, accepted: list[Any]) -> None:
+        try:
+            # Freeze and charge the complete wire response before any FSM
+            # transition. Both the response and its ticket already have owners.
+            work.prepare_response(self._native, response)
+            work.commit_cancel_prepared([info.goal_id for info, _ in accepted])
+        except ProtocolFaultError as error:
+            self._request_close(error)
+            return
+        except BaseException as error:
+            _LOGGER.error("Cancel preparation failed", exc_info=(type(error), error, error.__traceback__))
+            return
+        for _, handle in accepted:
+            handle._status = _native.GoalState.CANCELING
+        work.send_prepared_response()
+        if accepted:
             self._publish_status()
-        work.respond(self._native, response)
-        self._protocol[work.ticket] = ("cancel", None)
 
     def _unknown_result_payload(self) -> Any:
         response = self.action_type.Impl.GetResultService.Response()

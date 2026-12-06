@@ -2,6 +2,7 @@
 #define DCLPY_ACTION_IO_HPP_
 
 #include <pybind11/pybind11.h>
+#include <cstring>
 
 #include "action.hpp"
 #include "native_io.hpp"
@@ -109,7 +110,7 @@ public:
   }
   void set_request(dmw::RequestId value) noexcept { request_id_ = value; }
   const dmw::RequestId &request_id() const noexcept { return request_id_; }
-  void response(const OwnedSample &sample) {
+  void response(OwnedSample sample) {
     const auto &expected = kind_ == ActionServerRequestKind::Goal
                                ? type_->send_goal->response
                            : kind_ == ActionServerRequestKind::Cancel
@@ -118,21 +119,31 @@ public:
     if (sample.binding()->binding != expected->binding)
       throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::TypeMismatch,
                                          "Foreign Action response descriptor"));
-    response_.emplace(sample.clone());
+    response_.emplace(std::move(sample));
     accepted_goal_.reset();
     discard_ = false;
   }
-  void accept(const OwnedSample &sample, dmw::GoalInfo info, dmw::GoalAcceptMode mode) {
+  void accept(OwnedSample sample, dmw::GoalInfo info, dmw::GoalAcceptMode mode) {
     if (kind_ != ActionServerRequestKind::Goal)
       throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidState,
                                          "Only Goal requests may be accepted"));
     if (sample.binding()->binding != type_->send_goal->response->binding)
       throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::TypeMismatch,
                                          "Foreign Action Goal response descriptor"));
-    response_.emplace(sample.clone());
+    response_.emplace(std::move(sample));
     accepted_goal_.emplace(std::move(info), mode);
     discard_ = false;
   }
+  bool commit_cancel(const std::vector<dmw::GoalId> &ids) {
+    if (kind_ != ActionServerRequestKind::Cancel || cancel_committed_ || !response_ready())
+      throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidState,
+                                         "Cancel response is not ready for commit"));
+    auto committed = unwrap(lease_->commit_cancel_goals(ids));
+    cancel_committed_ = true;
+    protocol_fault_ = committed.size() != ids.size();
+    return !protocol_fault_;
+  }
+  bool response_ready() const noexcept { return response_.has_value() && !accepted_goal_; }
   bool cancel_before_start() noexcept override {
     if (!accepted_goal_) return false;
     discard_ = canceled_before_start_ = true;
@@ -141,6 +152,13 @@ public:
   void discard() noexcept { discard_ = true; }
   void run(CompletionRecord &record) override {
     cleanup_pending_ = false;
+    if (protocol_fault_) {
+      record.failed = true;
+      record.error_code = dmw::ErrorCode::ProtocolFault;
+      constexpr char message[] = "Cancel candidates changed at commit";
+      std::memcpy(record.diagnostic, message, sizeof(message));
+      return;
+    }
     if (discard_) {
       record.skipped = canceled_before_start_;
       discard_request(record);
@@ -202,6 +220,7 @@ private:
   std::optional<std::pair<dmw::GoalInfo, dmw::GoalAcceptMode>> accepted_goal_;
   std::optional<CompletionRecord> failure_;
   bool discard_{true}, cleanup_pending_{false}, canceled_before_start_{false};
+  bool cancel_committed_{false}, protocol_fault_{false};
 };
 
 class ActionServerRequestWork {
@@ -246,10 +265,36 @@ public:
     return job_->cleanup_pin();
   }
   void accepted(dmw::RequestId id) noexcept { job_->set_request(id); accepted_ = true; }
-  void respond(const OwnedSample &sample) {
+  void respond(OwnedSample sample) {
     std::lock_guard lock(mutex_);
     require_accepted();
-    job_->response(sample);
+    job_->response(std::move(sample));
+    dispatcher_->enqueue_prepared(ticket_);
+    submitted_ = true;
+  }
+  void prepare_response(OwnedSample sample) {
+    std::lock_guard lock(mutex_);
+    require_accepted();
+    job_->response(std::move(sample));
+  }
+  void commit_cancel_prepared(const std::vector<dmw::GoalId> &ids) {
+    std::lock_guard lock(mutex_);
+    require_accepted();
+    if (!job_->commit_cancel(ids)) {
+      // Publish the same already-reserved job as a durable fault; finish_task
+      // must not turn this post-commit outcome into an ordinary discard.
+      dispatcher_->enqueue_prepared(ticket_);
+      submitted_ = true;
+      throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::ProtocolFault,
+                                         "Cancel candidates changed at commit"));
+    }
+  }
+  void send_prepared_response() {
+    std::lock_guard lock(mutex_);
+    require_accepted();
+    if (!job_->response_ready())
+      throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidState,
+                                         "Action response was not prepared"));
     dispatcher_->enqueue_prepared(ticket_);
     submitted_ = true;
   }
@@ -257,12 +302,12 @@ public:
     if (kind_ != ActionServerRequestKind::Result)
       throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidState,
                                          "Only GetResult accepts a ResultPayload"));
-    respond(payload.sample());
+    respond(payload.sample().clone());
   }
-  void accept(const OwnedSample &sample, dmw::GoalInfo info, dmw::GoalAcceptMode mode) {
+  void accept(OwnedSample sample, dmw::GoalInfo info, dmw::GoalAcceptMode mode) {
     std::lock_guard lock(mutex_);
     require_accepted();
-    job_->accept(sample, std::move(info), mode);
+    job_->accept(std::move(sample), std::move(info), mode);
     dispatcher_->enqueue_prepared(ticket_);
     submitted_ = true;
   }

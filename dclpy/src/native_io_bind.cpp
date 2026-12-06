@@ -150,12 +150,27 @@ void bind_native_io(py::module_ &module) {
                           : work.kind() == ActionServerRequestKind::Cancel
                               ? server.type()->cancel_goal->response
                               : server.type()->get_result->response;
-        work.respond(OwnedSample::freeze(type, response));
+        const auto kind = work.kind() == ActionServerRequestKind::Goal ? PayloadClass::GoalControl :
+                          work.kind() == ActionServerRequestKind::Cancel ? PayloadClass::CancelControl :
+                                                                          PayloadClass::Ordinary;
+        work.respond(OwnedSample::freeze(type, response, kind));
       })
+      .def("prepare_response", [](ActionServerRequestWork &work, NativeActionServer &server,
+                                   py::handle response) {
+        if (work.kind() != ActionServerRequestKind::Cancel)
+          throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidState,
+                                             "Only Cancel response uses explicit preparation"));
+        work.prepare_response(OwnedSample::freeze(server.type()->cancel_goal->response, response,
+                                                  PayloadClass::CancelControl));
+      })
+      .def("commit_cancel_prepared", &ActionServerRequestWork::commit_cancel_prepared,
+           py::call_guard<py::gil_scoped_release>())
+      .def("send_prepared_response", &ActionServerRequestWork::send_prepared_response,
+           py::call_guard<py::gil_scoped_release>())
       .def("respond_payload", &ActionServerRequestWork::respond_payload)
       .def("accept", [](ActionServerRequestWork &work, NativeActionServer &server,
                          py::handle response, const dmw::GoalInfo &info, bool execute) {
-        work.accept(OwnedSample::freeze(server.type()->send_goal->response, response), info,
+        work.accept(OwnedSample::freeze(server.type()->send_goal->response, response, PayloadClass::GoalControl), info,
                     execute ? dmw::GoalAcceptMode::Execute : dmw::GoalAcceptMode::Defer);
       })
       .def("discard", &ActionServerRequestWork::discard,
