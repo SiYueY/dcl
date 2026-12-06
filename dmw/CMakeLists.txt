@@ -222,6 +222,11 @@ if(BUILD_TESTING)
     add_test(NAME dmw.cdr_bridge COMMAND dmw_cdr_bridge_test)
     set_tests_properties(dmw.cdr_bridge PROPERTIES LABELS "unit;integration" TIMEOUT 30)
 
+    add_executable(dmw_owned_payload_allocation_test test/owned_payload_allocation_test.cpp)
+    target_link_libraries(dmw_owned_payload_allocation_test PRIVATE dmw::fastdds_binding)
+    add_test(NAME dmw.owned_payload_allocation COMMAND dmw_owned_payload_allocation_test)
+    set_tests_properties(dmw.owned_payload_allocation PROPERTIES LABELS "unit;integration" TIMEOUT 30)
+
     add_executable(dmw_serialized_payload_budget_test test/serialized_payload_budget_test.cpp)
     target_link_libraries(dmw_serialized_payload_budget_test PRIVATE dmw::fastdds_binding)
     add_test(NAME dmw.serialized_payload_budget COMMAND dmw_serialized_payload_budget_test)

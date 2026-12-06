@@ -125,15 +125,10 @@ Result<OwnedPayload> OwnedPayloadAccess::create(
     auto lease = dmw::impl::SerializedPayloadBudget::reserve(pool, bytes.size());
     if (!lease) return Result<OwnedPayload>::failure(lease.error());
 
-    try {
-        std::vector<std::uint8_t> copy(bytes.data(), bytes.data() + bytes.size());
-        auto impl = std::make_shared<const OwnedPayload::Impl>(
-            std::move(copy), id, opts, rep, endian, std::move(lease.value()));
-        return Result<OwnedPayload>::success(OwnedPayload(std::move(impl)));
-    } catch (const std::bad_alloc&) {
-        return Result<OwnedPayload>::failure(
-            Error(ErrorCode::ResourceExhausted, "Failed to allocate OwnedPayload backing"));
-    }
+    std::vector<std::uint8_t> copy(bytes.data(), bytes.data() + bytes.size());
+    auto impl = std::make_shared<const OwnedPayload::Impl>(
+        std::move(copy), id, opts, rep, endian, std::move(lease.value()));
+    return Result<OwnedPayload>::success(OwnedPayload(std::move(impl)));
 }
 
 Result<OwnedPayload> OwnedPayloadAccess::create_from_reserved(
@@ -153,14 +148,9 @@ Result<OwnedPayload> OwnedPayloadAccess::create_from_reserved(
             Error(ErrorCode::ResourceExhausted, "CDR backing exceeds its reservation"));
     }
 
-    try {
-        auto impl = std::make_shared<const OwnedPayload::Impl>(
-            std::move(backing), id, opts, rep, endian, std::move(backing_lease));
-        return Result<OwnedPayload>::success(OwnedPayload(std::move(impl)));
-    } catch (const std::bad_alloc&) {
-        return Result<OwnedPayload>::failure(
-            Error(ErrorCode::ResourceExhausted, "Failed to allocate OwnedPayload backing"));
-    }
+    auto impl = std::make_shared<const OwnedPayload::Impl>(
+        std::move(backing), id, opts, rep, endian, std::move(backing_lease));
+    return Result<OwnedPayload>::success(OwnedPayload(std::move(impl)));
 }
 
 }  // namespace detail
