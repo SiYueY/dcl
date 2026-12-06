@@ -127,6 +127,17 @@ T &checked_pin(const std::shared_ptr<DispatchPin> &pin,
     throw EntityClosed();
   return *typed->lease.get();
 }
+template <typename T>
+T &checked_work_pin(const std::shared_ptr<WorkPin> &pin,
+                    const std::shared_ptr<EntityBacking<T>> &backing) {
+  auto typed = std::dynamic_pointer_cast<TypedWorkPin<T>>(pin);
+  if (!typed || !typed->lease.belongs_to(backing.get()))
+    throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::TypeMismatch,
+                                       "Foreign ActionServer work pin"));
+  if (!typed->lease)
+    throw EntityClosed();
+  return *typed->lease.get();
+}
 } // namespace
 
 void bind_actions(py::module_ &module) {
@@ -174,9 +185,10 @@ void bind_actions(py::module_ &module) {
       .def_readonly("goal", &dmw::GoalTransition::goal)
       .def_readonly("previous", &dmw::GoalTransition::previous)
       .def_readonly("current", &dmw::GoalTransition::current)
-      .def_property_readonly("became_terminal", [](const dmw::GoalTransition &t) {
-        return dmw::is_terminal_goal_state(t.current);
-      });
+      .def_property_readonly("became_terminal",
+                             [](const dmw::GoalTransition &t) {
+                               return dmw::is_terminal_goal_state(t.current);
+                             });
   py::class_<dmw::GoalStatusInfo>(module, "GoalStatusInfo")
       .def_readonly("goal", &dmw::GoalStatusInfo::goal)
       .def_readonly("goal_info", &dmw::GoalStatusInfo::goal)
@@ -352,6 +364,22 @@ void bind_actions(py::module_ &module) {
           },
           py::call_guard<py::gil_scoped_release>())
       .def(
+          "update_goal_state_with_work",
+          [](NativeActionServer &self, const std::shared_ptr<WorkPin> &pin,
+             const dmw::GoalId &goal_id, dmw::GoalEvent event) {
+            return unwrap(checked_work_pin(pin, self.backing())
+                              .update_goal_state(goal_id, event));
+          },
+          py::call_guard<py::gil_scoped_release>())
+      .def(
+          "take_pending_result_requests_with_work",
+          [](NativeActionServer &self, const std::shared_ptr<WorkPin> &pin,
+             const dmw::GoalId &goal_id) {
+            return unwrap(checked_work_pin(pin, self.backing())
+                              .take_pending_result_requests(goal_id));
+          },
+          py::call_guard<py::gil_scoped_release>())
+      .def(
           "status_snapshot",
           [](NativeActionServer &self) {
             return unwrap(self.backing()->operation()->status_snapshot());
@@ -369,7 +397,8 @@ void bind_actions(py::module_ &module) {
           "take_pending_result_requests",
           [](NativeActionServer &self, const dmw::GoalId &goal_id) {
             return unwrap(
-                self.backing()->operation()->take_pending_result_requests(goal_id));
+                self.backing()->operation()->take_pending_result_requests(
+                    goal_id));
           },
           py::call_guard<py::gil_scoped_release>())
       .def(
@@ -379,31 +408,38 @@ void bind_actions(py::module_ &module) {
             dmw::CancelGoalCriteria criteria;
             criteria.goal_id = goal_id;
             criteria.stamp = std::chrono::nanoseconds(stamp_ns);
-            return unwrap(self.backing()->operation()->select_cancel_goals(criteria)).candidates;
+            return unwrap(self.backing()->operation()->select_cancel_goals(
+                              criteria))
+                .candidates;
           },
           py::call_guard<py::gil_scoped_release>())
       .def(
           "commit_cancel_goals",
-          [](NativeActionServer &self, const std::vector<dmw::GoalId> &goal_ids) {
-            return unwrap(self.backing()->operation()->commit_cancel_goals(goal_ids));
+          [](NativeActionServer &self,
+             const std::vector<dmw::GoalId> &goal_ids) {
+            return unwrap(
+                self.backing()->operation()->commit_cancel_goals(goal_ids));
           },
           py::call_guard<py::gil_scoped_release>())
       .def(
           "discard_goal_request",
           [](NativeActionServer &self, const dmw::RequestId &request_id) {
-            unwrap(self.backing()->operation()->discard_goal_request(request_id));
+            unwrap(
+                self.backing()->operation()->discard_goal_request(request_id));
           },
           py::call_guard<py::gil_scoped_release>())
       .def(
           "discard_cancel_request",
           [](NativeActionServer &self, const dmw::RequestId &request_id) {
-            unwrap(self.backing()->operation()->discard_cancel_request(request_id));
+            unwrap(self.backing()->operation()->discard_cancel_request(
+                request_id));
           },
           py::call_guard<py::gil_scoped_release>())
       .def(
           "discard_result_request",
           [](NativeActionServer &self, const dmw::RequestId &request_id) {
-            unwrap(self.backing()->operation()->discard_result_request(request_id));
+            unwrap(self.backing()->operation()->discard_result_request(
+                request_id));
           },
           py::call_guard<py::gil_scoped_release>());
   bind_lifecycle(server);

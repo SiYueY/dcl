@@ -209,7 +209,7 @@ def test_execute_task_cancel_before_start_retires_registry_and_execute_counter()
         owner = AsyncIOExecutor(context)
         server = ActionServer(node, Move, "/execute_slot", lambda handle: Move.Result())
         completed = []
-        server._finish_execute = lambda handle, result, error: completed.append((handle, error))
+        server._finish_execute = lambda handle, result, error, **kwargs: completed.append((handle, error))
         entered = []
 
         async def execute():

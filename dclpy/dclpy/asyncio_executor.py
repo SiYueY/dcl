@@ -183,6 +183,16 @@ class AsyncIOExecutor(SingleThreadedExecutor):
     def _restore_registration(self, entity: Any) -> None:
         super()._restore_registration(entity)
 
+    def _control(self) -> None:
+        # Entity close must drain its managed tasks even while the owner runs.
+        # Executor shutdown keeps its explicit cancel_tasks policy.
+        for task, (entity, _, _, _) in tuple(self._tasks.items()):
+            if (entity._closing and task not in self._cancel_requested and
+                    (self.state is not ExecutorState.STOPPING or self._cancel_tasks)):
+                self._cancel_requested.add(task)
+                task.cancel()
+        super()._control()
+
     def _start_task(self, entity: Any, lease: Any, key: tuple[str, Any],
                     awaitable: Any, completed: Any = None) -> None:
         gate = None
@@ -193,6 +203,9 @@ class AsyncIOExecutor(SingleThreadedExecutor):
 
             async def invoke() -> Any:
                 await gate
+                if (self.state in (ExecutorState.STOPPING, ExecutorState.STOPPED) or
+                        not self.context.ok() or entity._closing):
+                    raise asyncio.CancelledError()
                 return await awaitable
 
             coroutine = invoke()
@@ -274,7 +287,7 @@ class AsyncIOExecutor(SingleThreadedExecutor):
                     error = done.exception()
                     if error is None:
                         result = done.result()
-                server._finish_execute(handle, result, error)
+                server._finish_execute(handle, result, error, cleanup_pin=lease)
                 lease.release()
                 self._release_task_slot(key)
                 self._tasks.pop(done)

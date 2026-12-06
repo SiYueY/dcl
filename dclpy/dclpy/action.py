@@ -701,11 +701,13 @@ class ActionServer(Entity):
             self.abort_goal(handle, result)
 
     def _finish_execute(self, handle: ServerGoalHandle, result: Any | None,
-                        error: BaseException | None) -> None:
+                        error: BaseException | None, *, cleanup_pin: Any = None) -> None:
         self._assert_owner_thread()
         if not handle._is_active:
             return
-        self.abort_goal(handle, self.action_type.Result() if error is not None else result)
+        self._terminal(handle, _native._GoalEvent.ABORT,
+                       self.action_type.Result() if error is not None else result,
+                       cleanup_pin=cleanup_pin)
 
     def _assert_owner_thread(self) -> None:
         if self._owner is None or not self._owner._in_owner_thread():
@@ -714,7 +716,8 @@ class ActionServer(Entity):
     def abort_goal(self, handle: ServerGoalHandle, result: Any | None = None) -> None:
         self._terminal(handle, _native._GoalEvent.ABORT, result)
 
-    def _terminal(self, handle: ServerGoalHandle, event: Any, result: Any | None) -> None:
+    def _terminal(self, handle: ServerGoalHandle, event: Any, result: Any | None,
+                  *, cleanup_pin: Any = None) -> None:
         self._assert_owner_thread()
         if self._goals.get(handle._identifier) is not handle or not handle._is_active:
             raise InvalidStateError("Goal is not active on this ActionServer")
@@ -725,11 +728,15 @@ class ActionServer(Entity):
                             _native._GoalEvent.CANCELED: 5 }[event]
         response.result = result
         payload = _native._ActionResultPayload(self._native, response)
-        transition = self._native.update_goal_state(self._native_goal_id(handle._identifier), event)
+        identifier = self._native_goal_id(handle._identifier)
+        transition = (self._native.update_goal_state(identifier, event) if cleanup_pin is None else
+                      self._native.update_goal_state_with_work(cleanup_pin, identifier, event))
         handle._status = transition.current
         self._results[handle._identifier] = payload
         self._publish_status()
-        for request_id in self._native.take_pending_result_requests(self._native_goal_id(handle._identifier)):
+        pending = (self._native.take_pending_result_requests(identifier) if cleanup_pin is None else
+                   self._native.take_pending_result_requests_with_work(cleanup_pin, identifier))
+        for request_id in pending:
             work = self._pending_results.pop(request_id, None)
             if work is not None:
                 self._protocol[work.ticket] = ("result_delivery", None)
@@ -769,7 +776,10 @@ class ActionServer(Entity):
     def _start_status_publication(self) -> None:
         """Submit the single coalesced Status work item from the owner thread."""
         self._assert_owner_thread()
-        if self._closing or self._status_inflight_ticket is not None:
+        from .executors import ExecutorState
+        if (self._closing or self._status_inflight_ticket is not None or
+                not self.node.context.ok() or
+                self._owner.state in (ExecutorState.STOPPING, ExecutorState.STOPPED)):
             return
         import importlib
         goal_status_type = importlib.import_module("action_msgs_dclpy.msg").GoalStatus
