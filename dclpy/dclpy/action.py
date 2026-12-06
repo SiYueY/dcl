@@ -721,6 +721,11 @@ class ActionServer(Entity):
                     if completion.cleanup_failed:
                         raise ProtocolFaultError("Action accept could not prove safe cleanup")
                     completion.check()
+                    if completion.skipped:
+                        self._goals.pop(handle._identifier, None)
+                        self._results.pop(handle._identifier, None)
+                        resolve(False)
+                        return
                 except ProtocolFaultError as error:
                     self._protocol[ticket] = operation
                     self._request_close(error)

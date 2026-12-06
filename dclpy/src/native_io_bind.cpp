@@ -188,6 +188,8 @@ void bind_native_io(py::module_ &module) {
            py::call_guard<py::gil_scoped_release>())
       .def("open_route", &NativeIoDispatcher::open_route,
            py::call_guard<py::gil_scoped_release>())
+      .def("cancel_protocol", &NativeIoDispatcher::cancel_protocol,
+           py::call_guard<py::gil_scoped_release>())
       .def("stop_route", &NativeIoDispatcher::stop_route,
            py::call_guard<py::gil_scoped_release>())
       .def("retire_route", &NativeIoDispatcher::retire_route,

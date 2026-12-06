@@ -133,10 +133,16 @@ public:
     accepted_goal_.emplace(std::move(info), mode);
     discard_ = false;
   }
+  bool cancel_before_start() noexcept override {
+    if (!accepted_goal_) return false;
+    discard_ = canceled_before_start_ = true;
+    return true;
+  }
   void discard() noexcept { discard_ = true; }
   void run(CompletionRecord &record) override {
     cleanup_pending_ = false;
     if (discard_) {
+      record.skipped = canceled_before_start_;
       discard_request(record);
       if (failure_) record = *failure_;
       return;
@@ -195,7 +201,7 @@ private:
   std::optional<OwnedSample> response_;
   std::optional<std::pair<dmw::GoalInfo, dmw::GoalAcceptMode>> accepted_goal_;
   std::optional<CompletionRecord> failure_;
-  bool discard_{true}, cleanup_pending_{false};
+  bool discard_{true}, cleanup_pending_{false}, canceled_before_start_{false};
 };
 
 class ActionServerRequestWork {

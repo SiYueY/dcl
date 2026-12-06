@@ -13,7 +13,7 @@ from dclpy import (
 from dclpy import _dclpy as native
 
 
-@pytest.mark.parametrize("failure", [NotFoundError, MiddlewareError, ProtocolFaultError])
+@pytest.mark.parametrize("failure", [None, NotFoundError, MiddlewareError, ProtocolFaultError])
 @pytest.mark.parametrize("cleanup_failed", [False, True])
 def test_accept_completion_retires_proven_failure_but_retains_indeterminate_owner(failure, cleanup_failed):
     # Inject only the native completion outcome. Exercise the actual protocol
@@ -31,10 +31,12 @@ def test_accept_completion_retires_proven_failure_but_retains_indeterminate_owne
     server._request_close = closed.append
 
     def check():
-        raise failure("injected native outcome")
+        if failure is not None:
+            raise failure("injected native outcome")
 
     completion = SimpleNamespace(operation_id=0, entity_id=7, attachment_generation=1,
-                                 kind=native._JobKind.GOAL_RESPONSE, cleanup_failed=cleanup_failed,
+                                 kind=native._JobKind.GOAL_RESPONSE, skipped=failure is None or cleanup_failed,
+                                 cleanup_failed=cleanup_failed,
                                  check=check)
     owner = SingleThreadedExecutor.__new__(SingleThreadedExecutor)
     owner._lock = threading.RLock()

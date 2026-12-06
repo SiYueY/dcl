@@ -73,6 +73,9 @@ public:
     operation_ = std::move(operation);
   }
   virtual void run(CompletionRecord &) = 0;
+  // Called only while the dispatcher owns a queued/not-running job. Protocol
+  // work keeps its ticket and performs RequestId cleanup on the worker.
+  virtual bool cancel_before_start() noexcept { return false; }
   virtual unsigned max_attempts() const noexcept { return 1; }
   virtual bool retryable(const CompletionRecord &) const noexcept {
     return false;
@@ -133,6 +136,7 @@ public:
   void enqueue_prepared(std::size_t);
   void enqueue(std::size_t, std::shared_ptr<NativeJob>);
   bool cancel_queued(std::size_t);
+  bool cancel_protocol(std::size_t);
   void abandon(std::size_t);
   std::optional<std::pair<std::size_t, CompletionRecord>>
   peek(const std::shared_ptr<CompletionPort> &);

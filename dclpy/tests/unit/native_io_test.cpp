@@ -65,6 +65,25 @@ private:
     std::shared_future<void> gate_;
     std::promise<void>* started_;
 };
+class CancelableProtocolJob final : public NativeJob {
+public:
+    CancelableProtocolJob(int& writes, int& discards, std::shared_future<void> gate = {},
+                          std::promise<void>* started = nullptr)
+    : writes_(writes), discards_(discards), gate_(std::move(gate)), started_(started) {}
+    bool cancel_before_start() noexcept override { canceled_ = true; return true; }
+    void run(CompletionRecord& record) override {
+        if (started_) started_->set_value();
+        if (gate_.valid()) gate_.wait();
+        if (canceled_) { ++discards_; record.skipped = true; }
+        else ++writes_;
+    }
+private:
+    int& writes_;
+    int& discards_;
+    std::shared_future<void> gate_;
+    std::promise<void>* started_;
+    bool canceled_{false};
+};
 CompletionRecord await_one(NativeIoDispatcher& dispatcher, const std::shared_ptr<CompletionPort>& port,
                            NativeWaitSet& wait_set) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -169,6 +188,57 @@ int main() {
     // it after proving the mailbox keeps its actual job and charged slot.
     dispatcher.acknowledge(port, retained_ticket);
     assert(retained.expired() && dispatcher.outstanding(port) == 0);
+    for (int stop_mode = 0; stop_mode < 2; ++stop_mode) {
+        auto cancel_port = dispatcher.open_route(wait_set);
+        int writes = 0, discards = 0;
+        std::vector<int> blocked_output;
+        std::promise<void> block_started, unblock;
+        auto blocked = block_started.get_future();
+        auto blocker = dispatcher.reserve(cancel_port, record, false);
+        dispatcher.enqueue(blocker, std::make_unique<OrderedJob>(
+            1, blocked_output, unblock.get_future().share(), &block_started));
+        assert(blocked.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        auto queued = dispatcher.reserve(cancel_port, record, true);
+        dispatcher.enqueue(queued, std::make_unique<CancelableProtocolJob>(writes, discards));
+        auto prepared = dispatcher.reserve(cancel_port, record, true);
+        dispatcher.install(prepared, std::make_unique<CancelableProtocolJob>(writes, discards));
+        assert(!dispatcher.cancel_protocol(blocker));
+        if (stop_mode == 0) {
+            assert(dispatcher.cancel_protocol(queued));
+            dispatcher.enqueue_prepared(prepared);
+            assert(dispatcher.cancel_protocol(prepared));
+        } else {
+            dispatcher.stop_route(cancel_port);
+            dispatcher.enqueue_prepared(prepared);  // Stop before enqueue is also covered.
+        }
+        unblock.set_value();
+        int skipped = 0;
+        for (int count = 0; count < 3; ++count) {
+            const auto completion = await_one(dispatcher, cancel_port, *wait_set);
+            assert(!completion.failed);
+            if (completion.skipped) ++skipped;
+        }
+        assert(skipped == 2 && writes == 0 && discards == 2);
+        assert(!dispatcher.cancel_protocol(queued));  // Retired identity is harmless.
+        dispatcher.stop_route(cancel_port);
+        dispatcher.retire_route(cancel_port);
+    }
+    {
+        auto running_port = dispatcher.open_route(wait_set);
+        int writes = 0, discards = 0;
+        std::promise<void> native_started, native_release;
+        auto native_running = native_started.get_future();
+        auto running_ticket = dispatcher.reserve(running_port, record, true);
+        dispatcher.enqueue(running_ticket, std::make_unique<CancelableProtocolJob>(
+            writes, discards, native_release.get_future().share(), &native_started));
+        assert(native_running.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        dispatcher.stop_route(running_port);
+        assert(!dispatcher.cancel_protocol(running_ticket));
+        native_release.set_value();
+        const auto completion = await_one(dispatcher, running_port, *wait_set);
+        assert(!completion.failed && !completion.skipped && writes == 1 && discards == 0);
+        dispatcher.retire_route(running_port);
+    }
     std::vector<int> fair_order;
     fair_order.reserve(18);
     std::promise<void> fair_start, fair_release;

@@ -18,7 +18,7 @@ from dclpy import (
 
 @pytest.mark.parametrize("eager", [False, True])
 @pytest.mark.parametrize("scope", ["entity", "executor", "context"])
-def test_close_after_preparation_commits_then_aborts_without_entering_user_callback(scope, eager):
+def test_close_after_preparation_reconciles_native_outcome_without_entering_user_callback(scope, eager):
     if eager and not hasattr(asyncio, "eager_task_factory"):
         pytest.skip("official asyncio eager factory requires Python 3.12")
     async def run():
@@ -28,7 +28,7 @@ def test_close_after_preparation_commits_then_aborts_without_entering_user_callb
         peer = context.create_node("prepared_client", enable_parameter_services=False,
                                    enable_parameter_events=False)
         owner, client_owner = AsyncIOExecutor(context), AsyncIOExecutor(context)
-        entered, cleaned = [], []
+        entered, cleaned, skipped = [], [], []
 
         def goal_callback(request):
             assert len(owner._tasks) == 1
@@ -50,6 +50,14 @@ def test_close_after_preparation_commits_then_aborts_without_entering_user_callb
             cleaned.append(handle._status)
 
         server._finish_execute = observe
+        reconcile = server._protocol_completion
+
+        def observe_completion(ticket, completion, executor):
+            if server._protocol[ticket][0] == "accept":
+                skipped.append(completion.skipped)
+            reconcile(ticket, completion, executor)
+
+        server._protocol_completion = observe_completion
         client = ActionClient(peer, Fibonacci, "/prepared_close")
         owner.add_node(node)
         client_owner.add_node(peer)
@@ -60,13 +68,21 @@ def test_close_after_preparation_commits_then_aborts_without_entering_user_callb
         if eager:
             loop.set_task_factory(asyncio.eager_task_factory)
         try:
-            future = client.send_goal_async(Fibonacci.Goal(order=2))
+            future = client.send_goal_async(Fibonacci.Goal(order=2), operation_timeout_sec=0.3)
             deadline = time.monotonic() + 4
-            while not cleaned and time.monotonic() < deadline:
+            while (not skipped or owner._tasks or server._protocol or not future.done()) and time.monotonic() < deadline:
                 await asyncio.sleep(0.01)
-            assert cleaned == [GoalState.ABORTED] and not entered
-            while owner._tasks and time.monotonic() < deadline:
-                await asyncio.sleep(0.01)
+            assert len(skipped) == 1 and not entered
+            if skipped[0]:
+                assert not cleaned and not server._goals and not server._results
+                if scope == "executor":
+                    assert not server._native.status_snapshot()
+            else:
+                assert cleaned == [GoalState.ABORTED]
+            # STOPPING occurs before enqueue in this case, so the queued job
+            # must discard without ever sending an accepted response.
+            if scope == "executor":
+                assert skipped == [True]
             assert not owner._tasks and not owner._task_counts and owner._fault is None
             assert not server._lane_busy
             if scope == "entity":

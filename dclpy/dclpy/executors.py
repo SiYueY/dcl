@@ -500,6 +500,10 @@ class SingleThreadedExecutor:
             cause = self._cause
         for record in records:
             self._cancel_entity_operations(record.entity, cause if stopping else record.entity._cause)
+            if record.entity._dispatch_kind == "action_server" and self._dispatcher is not None:
+                for ticket, operation in tuple(record.entity._protocol.items()):
+                    if operation[0] == "accept":
+                        self._dispatcher.cancel_protocol(ticket)
         self._drain_completions()
         for record in closing:
             with self._lock:

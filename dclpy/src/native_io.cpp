@@ -91,6 +91,9 @@ void NativeIoDispatcher::stop_route(const std::shared_ptr<CompletionPort>& port)
     std::lock_guard lock(mutex_);
     validate_route(port);
     port->accepting_ = false;
+    for (auto& slot : slots_)
+        if (slot.port == port && (slot.state == SlotState::Queued || slot.state == SlotState::RetryWaiting))
+            (void)slot.job->cancel_before_start();
 }
 
 void NativeIoDispatcher::retire_route(const std::shared_ptr<CompletionPort>& port) {
@@ -191,6 +194,7 @@ void NativeIoDispatcher::enqueue_prepared(std::size_t ticket) {
         auto& slot = slots_[index];
         if (slot.state != SlotState::Reserved || !slot.job)
             failure(dmw::ErrorCode::InvalidState, "Native ticket has no prepared job or was already enqueued");
+        if (!slot.port->accepting_) (void)slot.job->cancel_before_start();
         slot.state = SlotState::Queued;
         push(slot.priority ? control_queue_ : user_queue_, index);
     }
@@ -200,6 +204,14 @@ void NativeIoDispatcher::enqueue_prepared(std::size_t ticket) {
 void NativeIoDispatcher::enqueue(std::size_t ticket, std::shared_ptr<NativeJob> job) {
     install(ticket, std::move(job));
     enqueue_prepared(ticket);
+}
+
+bool NativeIoDispatcher::cancel_protocol(std::size_t ticket) {
+    std::lock_guard lock(mutex_);
+    for (auto& slot : slots_)
+        if (slot.ticket == ticket && (slot.state == SlotState::Queued || slot.state == SlotState::RetryWaiting))
+            return slot.job->cancel_before_start();
+    return false;
 }
 
 bool NativeIoDispatcher::cancel_queued(std::size_t ticket) {
