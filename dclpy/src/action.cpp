@@ -394,14 +394,6 @@ void bind_actions(py::module_ &module) {
           },
           py::call_guard<py::gil_scoped_release>())
       .def(
-          "take_pending_result_requests_with_work",
-          [](NativeActionServer &self, const std::shared_ptr<WorkPin> &pin,
-             const dmw::GoalId &goal_id) {
-            return unwrap(checked_work_pin(pin, self.backing())
-                              .take_pending_result_requests(goal_id));
-          },
-          py::call_guard<py::gil_scoped_release>())
-      .def(
           "status_snapshot",
           [](NativeActionServer &self) {
             return unwrap(self.backing()->operation()->status_snapshot());
@@ -413,14 +405,6 @@ void bind_actions(py::module_ &module) {
              const dmw::GoalId &goal_id) {
             return unwrap(self.backing()->operation()->associate_result_request(
                 request_id, goal_id));
-          },
-          py::call_guard<py::gil_scoped_release>())
-      .def(
-          "take_pending_result_requests",
-          [](NativeActionServer &self, const dmw::GoalId &goal_id) {
-            return unwrap(
-                self.backing()->operation()->take_pending_result_requests(
-                    goal_id));
           },
           py::call_guard<py::gil_scoped_release>())
       .def(

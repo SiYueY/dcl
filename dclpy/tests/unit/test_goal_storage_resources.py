@@ -60,7 +60,9 @@ def test_result_backing_has_independent_context_and_server_limits():
 def test_terminal_storage_failure_keeps_executing_goal_and_prepared_fallback():
     async def run():
         context = Context(domain_id=135, resource_policy=ResourcePolicy(
-            max_goal_storage_bytes=128, max_goal_storage_bytes_per_server=64))
+            max_goal_storage_bytes=1024, max_goal_storage_bytes_per_server=512,
+            total_io_tickets=8, reserved_goal_cancel_tickets=4,
+            reserved_cancel_tickets=1, reserved_cancel_operations=1))
         node = context.create_node("goal_terminal_storage", enable_parameter_services=False,
                                    enable_parameter_events=False)
         owner = AsyncIOExecutor(context)
@@ -80,7 +82,8 @@ def test_terminal_storage_failure_keeps_executing_goal_and_prepared_fallback():
             handle = await asyncio.wait_for(client.send_goal_async(Fibonacci.Goal(order=1)), 3)
             await until(lambda: goals)
             before = context.resource_usage()["goal_storage_bytes"].current
-            assert before == 32
+            record_bytes = server._goal_storage[goals[0]._identifier].bytes
+            assert before == record_bytes + 32
             with pytest.raises(ResourceExhaustedError):
                 goals[0].succeed(Fibonacci.Result(sequence=list(range(100))))
             assert goals[0]._status == GoalState.EXECUTING
@@ -88,10 +91,10 @@ def test_terminal_storage_failure_keeps_executing_goal_and_prepared_fallback():
             assert context.resource_usage()["goal_storage_bytes"].current == before
             goals[0].abort(Fibonacci.Result())
             assert goals[0]._status == GoalState.ABORTED
-            assert context.resource_usage()["goal_storage_bytes"].current == 64
+            assert context.resource_usage()["goal_storage_bytes"].current == record_bytes + 64
             release.set()
             await until(lambda: goals[0]._fallback_payload is None)
-            assert context.resource_usage()["goal_storage_bytes"].current == 32
+            assert context.resource_usage()["goal_storage_bytes"].current == record_bytes + 32
             result = await asyncio.wait_for(handle.get_result_async(), 3)
             assert result.status == int(GoalState.ABORTED) and result.result.sequence == []
             assert owner._fault is None
@@ -236,18 +239,21 @@ def test_unknown_result_uses_transient_storage_when_server_goal_cache_is_full():
 
     async def run():
         context = Context(domain_id=139, resource_policy=ResourcePolicy(
-            max_goal_storage_bytes=32, max_goal_storage_bytes_per_server=32))
+            max_goal_storage_bytes=1024, max_goal_storage_bytes_per_server=1024,
+            total_io_tickets=8, reserved_goal_cancel_tickets=4,
+            reserved_cancel_tickets=1, reserved_cancel_operations=1))
         node = context.create_node("unknown_result_storage", enable_parameter_services=False,
                                    enable_parameter_events=False)
         owner = AsyncIOExecutor(context)
         entered, release = asyncio.Event(), asyncio.Event()
+        fillers = []
 
         async def execute(handle):
             entered.set()
             await release.wait()
             return Fibonacci.Result()
 
-        ActionServer(node, Fibonacci, "/unknown_result_storage", execute)
+        server = ActionServer(node, Fibonacci, "/unknown_result_storage", execute)
         client = ActionClient(node, Fibonacci, "/unknown_result_storage")
         owner.add_node(node)
         owner.start()
@@ -255,11 +261,17 @@ def test_unknown_result_uses_transient_storage_when_server_goal_cache_is_full():
             handle = await asyncio.wait_for(client.send_goal_async(Fibonacci.Goal(order=1)), 3)
             assert handle.accepted
             await asyncio.wait_for(entered.wait(), 3)
-            assert context.resource_usage()["goal_storage_bytes"].current == 32
+            remaining = 1024 - context.resource_usage()["goal_storage_bytes"].current
+            filler = Fibonacci.Impl.GetResultService.Response()
+            filler.result = Fibonacci.Result(sequence=[0] * ((remaining - 32) // 4))
+            assert context._bindings.measure(Fibonacci.Impl.GetResultService.Response, filler) == remaining
+            fillers.append(native._ActionResultPayload(server._native, filler))
+            assert context.resource_usage()["goal_storage_bytes"].current == 1024
             response = await asyncio.wait_for(client._get_result_async(uuid.uuid4(), None), 3)
             assert response.status == int(GoalState.UNKNOWN) and response.result.sequence == []
-            assert context.resource_usage()["goal_storage_bytes"].current == 32 and owner._fault is None
+            assert context.resource_usage()["goal_storage_bytes"].current == 1024 and owner._fault is None
         finally:
+            fillers.clear()
             release.set()
             await owner.shutdown_async(timeout=5)
             await context.shutdown_async(timeout=5)

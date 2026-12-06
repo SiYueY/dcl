@@ -396,6 +396,7 @@ class ServerGoalHandle(Generic[_G, _R, _F]):
         handle._identifier = identifier
         handle._request = request
         handle._status = _native.GoalState.ACCEPTED
+        handle._execution_storage = None
         return handle
 
     @property
@@ -471,8 +472,9 @@ class ActionServer(Entity):
         self._request_cursor = 0
         self._protocol: dict[int, tuple[str, Any]] = {}
         self._goals: dict[uuid.UUID, ServerGoalHandle] = {}
+        self._goal_storage: dict[uuid.UUID, Any] = {}
         self._results: dict[uuid.UUID, Any] = {}
-        self._pending_results: dict[Any, Any] = {}
+        self._pending_results: dict[Any, tuple[uuid.UUID, Any]] = {}
         # Status has one bounded protocol slot.  A revision that changes
         # during delivery is folded into the next immutable status snapshot.
         self._status_revision = 0
@@ -589,6 +591,7 @@ class ActionServer(Entity):
                     identifier = uuid.UUID(bytes=bytes(native_id.data))
                     self._goals.pop(identifier, None)
                     self._results.pop(identifier, None)
+                    self._goal_storage.pop(identifier, None)
                 self._publish_status()
             requests = (
                 (_native._ActionServerRequestKind.GOAL, _native._ACTION_GOAL_REQUEST),
@@ -643,6 +646,9 @@ class ActionServer(Entity):
             if (identifier is not None and identifier not in self._goals and
                     len(self._goals) < self._max_goal_records):
                 handle = ServerGoalHandle._create(self, identifier, request.goal)
+                handle._execution_storage = _native._ActionGoalStorage(
+                    self._native, handle.request, self._native_goal_id(identifier),
+                    self.context._resource_policy.total_io_tickets)
                 fallback = self.action_type.Impl.GetResultService.Response()
                 fallback.status = int(_native.GoalState.ABORTED)
                 fallback.result = self.action_type.Result()
@@ -664,6 +670,7 @@ class ActionServer(Entity):
                             handle._cleanup_pin.release()
                             handle._cleanup_pin = None
                             handle._fallback_payload = None
+                            handle._execution_storage = None
                 try:
                     response.accepted = self._goal_callback(request.goal) is GoalResponse.ACCEPT
                 except BaseException as error:
@@ -684,6 +691,7 @@ class ActionServer(Entity):
             info.accepted_stamp_ns = now
             self._goals[identifier] = handle
             self._results[identifier] = handle._fallback_payload
+            self._goal_storage[identifier] = handle._execution_storage
             self._protocol[work.ticket] = ("accept", (handle, resolve))
             work.accept(self._native, response, info, False)
         except ResourceExhaustedError:
@@ -692,6 +700,10 @@ class ActionServer(Entity):
             if handle is not None and self._goals.get(identifier) is handle:
                 self._goals.pop(identifier, None)
                 self._results.pop(identifier, None)
+                self._goal_storage.pop(identifier, None)
+            if resolve is None and handle is not None:
+                handle._execution_storage = None
+                handle._fallback_payload = None
             response.accepted = False
             work.respond(self._native, response)
             self._protocol[work.ticket] = ("reject", None)
@@ -703,6 +715,10 @@ class ActionServer(Entity):
             if handle is not None and self._goals.get(identifier) is handle:
                 self._goals.pop(identifier, None)
                 self._results.pop(identifier, None)
+                self._goal_storage.pop(identifier, None)
+            if resolve is None and handle is not None:
+                handle._execution_storage = None
+                handle._fallback_payload = None
             self._protocol[work.ticket] = ("discard", None)
             _LOGGER.error("Action preparation failed", exc_info=(type(error), error, error.__traceback__))
             # The original work owns RequestId and ticket; its release sends
@@ -798,7 +814,7 @@ class ActionServer(Entity):
         disposition = self._native.associate_result_request(
             work.request_id, self._native_goal_id(identifier))
         if disposition == _native._ResultRequestDisposition.PENDING:
-            self._pending_results[work.request_id] = work
+            self._pending_results[work.request_id] = (identifier, work)
             self._protocol[work.ticket] = ("result_delivery", None)
             self._finish_lane(executor)
             return True
@@ -824,6 +840,7 @@ class ActionServer(Entity):
                     if completion.skipped:
                         self._goals.pop(handle._identifier, None)
                         self._results.pop(handle._identifier, None)
+                        self._goal_storage.pop(handle._identifier, None)
                         resolve(False)
                         return
                 except ProtocolFaultError as error:
@@ -833,6 +850,7 @@ class ActionServer(Entity):
                 except BaseException as error:
                     self._goals.pop(handle._identifier, None)
                     self._results.pop(handle._identifier, None)
+                    self._goal_storage.pop(handle._identifier, None)
                     resolve(False)
                     _LOGGER.warning("Action accept failed before commit", exc_info=(type(error), error,
                                                                                     error.__traceback__))
@@ -927,21 +945,36 @@ class ActionServer(Entity):
         self._assert_owner_thread()
         if self._goals.get(handle._identifier) is not handle or not handle._is_active:
             raise InvalidStateError("Goal is not active on this ActionServer")
-        payload = prepared_payload if prepared_payload is not None else self._result_payload(event, result)
-        identifier = self._native_goal_id(handle._identifier)
-        transition = (self._native.update_goal_state(identifier, event) if cleanup_pin is None else
-                      self._native.update_goal_state_with_work(cleanup_pin, identifier, event))
-        handle._status = transition.current
-        self._results[handle._identifier] = payload
-        self._publish_status()
-        pending = (self._native.take_pending_result_requests(identifier) if cleanup_pin is None else
-                   self._native.take_pending_result_requests_with_work(cleanup_pin, identifier))
-        for request_id in pending:
-            work = self._pending_results.pop(request_id, None)
-            if work is not None:
-                self._protocol[work.ticket] = ("result_delivery", None)
-                work.respond_payload(payload)
+        storage = self._goal_storage[handle._identifier]
+        payload = None
+        pending = ()
+        try:
+            payload = prepared_payload if prepared_payload is not None else self._result_payload(event, result)
+            pending = tuple((request_id, work) for request_id, (identifier, work) in self._pending_results.items()
+                            if identifier == handle._identifier)
+            storage.prepare(payload, [work for _, work in pending])
+            storage.commit(self._native, cleanup_pin, event)
+            handle._status = storage.state
+            self._results[handle._identifier] = payload
+            for request_id, work in pending:
+                self._pending_results.pop(request_id)
                 work.release()
+            storage.finish()
+        except BaseException:
+            if storage.committed:
+                fault = ProtocolFaultError("Goal terminal committed without safe Result transfer")
+                self._request_close(fault)
+                self._owner._record_fault(fault)
+            else:
+                storage.rollback()
+            raise
+        finally:
+            # Retained user exception tracebacks must not accidentally keep
+            # a failed terminal's extra backing or already-released work.
+            payload = storage = work = None
+            prepared_payload = cleanup_pin = None
+            pending = ()
+        self._publish_status()
 
     def _result_payload(self, event: Any, result: Any) -> Any:
         response = self.action_type.Impl.GetResultService.Response()
@@ -1051,6 +1084,7 @@ class ActionServer(Entity):
         self._abandon_pending_status()
         self._pending_results.clear()
         self._results.clear()
+        self._goal_storage.clear()
         self._goals.clear()
         self._protocol.clear()
         self._status_inflight_ticket = None

@@ -24,6 +24,7 @@ def test_accept_completion_retires_proven_failure_but_retains_indeterminate_owne
     resolved, closed, acknowledged, popped = [], [], [], []
     operation = ("accept", (handle, resolved.append))
     server._protocol = {11: operation}
+    server._goal_storage = {identifier: object()}
     server._goals = {identifier: handle}
     server._results = {identifier: payload}
     server._lane_busy = True
@@ -59,7 +60,7 @@ def test_accept_completion_retires_proven_failure_but_retains_indeterminate_owne
     else:
         owner._drain_completions()
         assert resolved == [False] and acknowledged == [11] and popped == [0]
-        assert not server._protocol and not server._goals and not server._results and not closed
+        assert not server._protocol and not server._goals and not server._results and not server._goal_storage and not closed
     assert not server._lane_busy
 
 

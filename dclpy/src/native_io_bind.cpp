@@ -102,6 +102,15 @@ void bind_native_io(py::module_ &module) {
       .def(py::init([](NativeActionServer &server, py::handle response) {
         return std::make_shared<ActionResultPayload>(server, response);
       }));
+  py::class_<ActionGoalStorage>(module, "_ActionGoalStorage")
+      .def(py::init<NativeActionServer &, py::handle, dmw::GoalId, std::size_t>())
+      .def("prepare", &ActionGoalStorage::prepare)
+      .def("commit", &ActionGoalStorage::commit, py::call_guard<py::gil_scoped_release>())
+      .def_property_readonly("committed", &ActionGoalStorage::committed)
+      .def_property_readonly("bytes", &ActionGoalStorage::bytes)
+      .def_property_readonly("state", &ActionGoalStorage::state)
+      .def("rollback", &ActionGoalStorage::rollback, py::call_guard<py::gil_scoped_release>())
+      .def("finish", &ActionGoalStorage::finish, py::call_guard<py::gil_scoped_release>());
   py::class_<CancelResponseSlot>(module, "_CancelResponseSlot")
       .def(py::init<std::shared_ptr<NativeIoDispatcher>, std::shared_ptr<CompletionPort>,
                     CompletionRecord, NativeActionServer &>(), py::call_guard<py::gil_scoped_release>())

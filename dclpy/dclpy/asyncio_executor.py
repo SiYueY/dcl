@@ -20,9 +20,6 @@ from .exceptions import (
 from .executors import ExecutorState, SingleThreadedExecutor
 
 _LOGGER = logging.getLogger(__name__)
-# A closed owner loop cannot execute Python cleanup. Retaining the owner keeps
-# its tasks, protocol records, providers and native leases intact in this fault.
-_FAULTED_OWNERS: set[Any] = set()
 
 
 class AsyncIOExecutor(SingleThreadedExecutor):
@@ -53,7 +50,6 @@ class AsyncIOExecutor(SingleThreadedExecutor):
         self._wait_thread: threading.Thread | None = None
         self._wait_stop = False
         self._drain_task: asyncio.Task | None = None
-        self._fault: BaseException | None = None
         self._loop_thread: int | None = None
         super().__init__(context)
 
@@ -82,16 +78,6 @@ class AsyncIOExecutor(SingleThreadedExecutor):
             self._wait_thread = thread
         thread.start()
         self._control()
-
-    def _record_fault(self, error: BaseException) -> None:
-        with self._lock:
-            if self._fault is not None:
-                return
-            self._fault = error
-            self._state = ExecutorState.STOPPING
-            _FAULTED_OWNERS.add(self)
-        _LOGGER.error("Executor owner cleanup cannot complete: %s", error)
-        self._shutdown_barrier._try_set_exception(error)
 
     def _schedule_loop(self, callback: Any) -> None:
         try:
@@ -292,6 +278,7 @@ class AsyncIOExecutor(SingleThreadedExecutor):
                 lease.release()
                 handle._cleanup_pin = None
                 handle._fallback_payload = None
+                handle._execution_storage = None
                 self._release_task_slot(key)
                 self._tasks.pop(done)
                 self._control()
@@ -318,6 +305,7 @@ class AsyncIOExecutor(SingleThreadedExecutor):
             lease.release()
             handle._cleanup_pin = None
             handle._fallback_payload = None
+            handle._execution_storage = None
             if key is not None:
                 self._release_task_slot(key)
             raise

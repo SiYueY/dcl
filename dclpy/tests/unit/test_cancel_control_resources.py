@@ -160,7 +160,12 @@ def test_native_cancel_commit_mismatch_retains_original_job_and_payload_in_child
             assert owner._dispatcher.outstanding(owner._port) >= 1
             assert context.resource_usage()["owned_payload_bytes"].current > 0
             assert server._closing and not server.wait_closed(0)
-            assert not request.done()  # No fabricated Cancel response was sent.
+            assert request.done()
+            try:
+                request.result(0)
+                raise AssertionError("fabricated Cancel response")
+            except ProtocolFaultError:
+                pass  # Local owner failure, never a successful wire response.
             print(json.dumps({"retained_protocol_fault": True}), flush=True)
             # This test deliberately verifies unsafe-work retention, not clean
             # shutdown. Terminate its isolated process after the assertions.

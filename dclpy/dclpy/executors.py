@@ -25,6 +25,9 @@ from .exceptions import (
 from .future import Future
 
 _LOGGER = logging.getLogger(__name__)
+# An indeterminate protocol outcome retains its owner, providers and native
+# work. Both executor implementations use the same conservative fault latch.
+_FAULTED_OWNERS: set[Any] = set()
 
 
 class ExecutorState(Enum):
@@ -70,6 +73,7 @@ class SingleThreadedExecutor:
         self._notification_producers = 0
         self._futures: set[Future] = set()
         self._shutdown_barrier = Future()
+        self._fault: BaseException | None = None
         self._cause: BaseException | None = None
         self._spin_thread: int | None = None
         self._cancel_tasks = False
@@ -87,6 +91,25 @@ class SingleThreadedExecutor:
     def state(self) -> ExecutorState:
         with self._lock:
             return self._state
+
+    def _record_fault(self, error: BaseException) -> None:
+        with self._lock:
+            if self._fault is not None:
+                return
+            self._fault = error
+            self._cause = error
+            self._state = ExecutorState.STOPPING
+            _FAULTED_OWNERS.add(self)
+            futures = tuple(self._futures)
+        _LOGGER.error("Executor owner cleanup cannot complete: %s", error)
+        self._shutdown_barrier._try_set_exception(error)
+        for future in futures:
+            try:
+                future._try_set_exception(error)
+            except BaseException as notification_error:
+                # A closed loop may be unable to deliver an await bridge.
+                # The same fault owner retains its notification/native work.
+                _LOGGER.error("Fault Future notification could not retire: %s", notification_error)
 
     def _check_admission(self) -> None:
         self.context._check_open()

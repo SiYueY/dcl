@@ -154,6 +154,10 @@ public:
     response_.reset();
     discard_ = false;
   }
+  void clear_result_response() noexcept {
+    result_payload_.reset();
+    discard_ = true;
+  }
   void accept(OwnedSample sample, dmw::GoalInfo info, dmw::GoalAcceptMode mode) {
     if (kind_ != ActionServerRequestKind::Goal)
       throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidState,
@@ -174,7 +178,7 @@ public:
     protocol_fault_ = committed.size() != ids.size();
     return !protocol_fault_;
   }
-  bool response_ready() const noexcept { return response_.has_value() && !accepted_goal_; }
+  bool response_ready() const noexcept { return (response_.has_value() || result_payload_) && !accepted_goal_; }
   bool cancel_before_start() noexcept override {
     if (!accepted_goal_) return false;
     discard_ = canceled_before_start_ = true;
@@ -408,6 +412,16 @@ public:
     dispatcher_->enqueue_prepared(ticket_);
     submitted_ = true;
   }
+  void prepare_result_payload(std::shared_ptr<const ActionResultPayload> payload) {
+    std::lock_guard lock(mutex_);
+    require_accepted();
+    job_->result_response(std::move(payload));
+  }
+  void clear_prepared_result() {
+    std::lock_guard lock(mutex_);
+    require_accepted();
+    job_->clear_result_response();
+  }
   void accept(OwnedSample sample, dmw::GoalInfo info, dmw::GoalAcceptMode mode) {
     std::lock_guard lock(mutex_);
     require_accepted();
@@ -453,6 +467,103 @@ private:
   std::size_t ticket_{0};
   std::mutex mutex_;
   bool accepted_{false}, submitted_{false};
+};
+
+// One Goal's retained request accounting and terminal transfer storage. The
+// scratch vector is allocated/billed before accept, never after the FSM commit.
+class ActionGoalStorage {
+public:
+  ActionGoalStorage(NativeActionServer &server, pybind11::handle goal,
+                    dmw::GoalId id, std::size_t capacity)
+      : backing_(server.backing()), id_(std::move(id)) {
+    const auto sample = OwnedSample::measure_python(server.type()->goal, goal);
+    if (!capacity || capacity > (std::numeric_limits<std::size_t>::max() - sizeof(*this)) /
+                                   sizeof(std::shared_ptr<ActionServerRequestWork>))
+      throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidArgument, "Goal scratch size overflow"));
+    const auto fixed = sizeof(*this) + capacity * sizeof(std::shared_ptr<ActionServerRequestWork>);
+    if (sample > server.type()->goal->budget->max_sample() ||
+        sample > std::numeric_limits<std::size_t>::max() - fixed)
+      throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::ResourceExhausted, "Goal record size exceeds limit"));
+    bytes_ = fixed + sample;
+    lease_ = GoalStorageBudget::reserve(server.goal_storage_budget(), server.entity_id(), bytes_);
+    deliveries_.reserve(capacity);
+  }
+
+  void prepare(std::shared_ptr<const ActionResultPayload> payload,
+               const pybind11::list& deliveries) {
+    if (committed_ || fault_)
+      throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidState, "Goal terminal already committed"));
+    if (deliveries.size() > deliveries_.capacity())
+      throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::ResourceExhausted, "Goal delivery scratch exhausted"));
+    deliveries_.clear();
+    payload_ = std::move(payload);
+    try {
+      for (std::size_t index = 0; index < deliveries.size(); ++index) {
+        // Read existing list holders into the admission-time vector; pybind's
+        // STL conversion would allocate a second unreserved native vector.
+        auto work = deliveries[index].cast<std::shared_ptr<ActionServerRequestWork>>();
+        if (!work)
+          throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidArgument, "Missing pending Result work"));
+        work->prepare_result_payload(payload_);
+        deliveries_.push_back(work);
+      }
+    } catch (...) {
+      rollback();
+      throw;
+    }
+  }
+
+  void commit(NativeActionServer &server, const std::shared_ptr<WorkPin>& pin, dmw::GoalEvent event) {
+    if (!payload_ || committed_ || fault_ || backing_.lock() != server.backing())
+      throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidState, "Goal terminal was not prepared"));
+    auto operation = pin ? OperationLease<dmw::ActionServer>{} : server.backing()->operation();
+    auto cleanup = pin ? server.cleanup_work(pin) : WorkLease<dmw::ActionServer>{};
+    auto& native = pin ? *cleanup.get() : *operation.get();
+    state_ = unwrap(native.update_goal_state(id_, event)).current;
+    committed_ = true;
+    try {
+      // DMW swaps its already-owned vector. No Python list/RequestId wrappers
+      // or new response owners are constructed after the terminal transition.
+      const auto requests = unwrap(native.take_pending_result_requests(id_));
+      if (requests.size() != deliveries_.size())
+        throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::ProtocolFault, "Pending Result owners changed at terminal"));
+      for (const auto& request : requests) {
+        std::size_t matches = 0;
+        for (const auto& work : deliveries_) if (work->request_id() == request) ++matches;
+        if (matches != 1)
+          throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::ProtocolFault, "Pending Result identity changed at terminal"));
+      }
+      for (const auto& work : deliveries_) work->send_prepared_response();
+    } catch (...) {
+      fault_ = true;  // Keep payload/work/quota until an existing owner proves cleanup.
+      throw;
+    }
+  }
+
+  bool committed() const noexcept { return committed_; }
+  std::size_t bytes() const noexcept { return bytes_; }
+  dmw::GoalState state() const noexcept { return state_; }
+  void rollback() {
+    if (committed_ || fault_)
+      throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::ProtocolFault, "Committed Goal storage cannot roll back"));
+    for (const auto& work : deliveries_) work->clear_prepared_result();
+    finish();
+  }
+  void finish() {
+    if (fault_)
+      throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::ProtocolFault, "Faulted terminal storage must retain its owners"));
+    deliveries_.clear();
+    payload_.reset();
+  }
+private:
+  std::weak_ptr<EntityBacking<dmw::ActionServer>> backing_;
+  dmw::GoalId id_;
+  GoalStorageBudget::Lease lease_;
+  std::vector<std::shared_ptr<ActionServerRequestWork>> deliveries_;
+  std::shared_ptr<const ActionResultPayload> payload_;
+  dmw::GoalState state_{dmw::GoalState::Unknown};
+  bool committed_{false}, fault_{false};
+  std::size_t bytes_{0};
 };
 
 class ActionPublishJob final : public NativeJob {

@@ -126,7 +126,7 @@ def test_execute_shutdown_without_cancel_allows_started_callback_to_finish():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("method", ["update_goal_state_with_work", "take_pending_result_requests_with_work",
+@pytest.mark.parametrize("method", ["update_goal_state_with_work", "terminal_commit",
                                     "status_snapshot_with_work"])
 @pytest.mark.parametrize("released", [False, True])
 def test_cleanup_work_pin_rejects_foreign_or_retired_ownership(method, released):
@@ -139,10 +139,19 @@ def test_cleanup_work_pin_rejects_foreign_or_retired_ownership(method, released)
     first = ActionServer(node, Fibonacci, "/cleanup_first", lambda handle: Fibonacci.Result())
     second = ActionServer(node, Fibonacci, "/cleanup_second", lambda handle: Fibonacci.Result())
     pin = first._native.work_lease()
+    storage = payload = None
     try:
         target = first if released else second
         if released:
             pin.release()
+        if method == "terminal_commit":
+            storage = native._ActionGoalStorage(target._native, Fibonacci.Goal(), native._GoalId(), 1)
+            payload = native._ActionResultPayload(target._native, Fibonacci.Impl.GetResultService.Response())
+            storage.prepare(payload, [])
+            with pytest.raises(TypeMismatchError):
+                storage.commit(target._native, pin, native._GoalEvent.ABORT)
+            storage.rollback()
+            return
         arguments = [pin]
         if method != "status_snapshot_with_work":
             arguments.append(native._GoalId())
@@ -152,6 +161,7 @@ def test_cleanup_work_pin_rejects_foreign_or_retired_ownership(method, released)
             getattr(target._native, method)(*arguments)
     finally:
         pin.release()
+        storage = payload = None
         context.shutdown()
 
 
