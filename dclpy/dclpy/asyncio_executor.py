@@ -10,8 +10,11 @@ from typing import Any
 
 from . import _dclpy as _native
 from .context import Context, _timeout
-from .exceptions import (BusyError, DclpyTimeoutError, ExecutorStoppedError,
-                         InvalidArgumentError, InvalidStateError)
+from .exceptions import (
+    DclpyTimeoutError,
+    InvalidArgumentError,
+    InvalidStateError,
+)
 from .executors import ExecutorState, SingleThreadedExecutor
 
 _LOGGER = logging.getLogger(__name__)
@@ -106,7 +109,7 @@ class AsyncIOExecutor(SingleThreadedExecutor):
                 with self._lock:
                     if self._wait_stop:
                         return
-                batch = self._wait_set.wait(0.1)
+                batch = self._wait_set.wait(self._operation_wait_timeout(0.1))
                 with self._lock:
                     if self._wait_stop:
                         batch.release()

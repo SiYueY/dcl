@@ -1,19 +1,26 @@
 """Executor ownership, bounded dispatch, and control notification barriers."""
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass
-from enum import Enum, auto
 import inspect
 import logging
 import threading
 import time
+from collections import deque
+from dataclasses import dataclass
+from enum import Enum, auto
 from typing import Any
 
 from . import _dclpy as _native
 from .context import Context, _timeout
-from .exceptions import (AlreadyRegisteredError, BusyError, ContextShutdownError,
-                         ExecutorStoppedError, InvalidStateError, NotRegisteredError)
+from .exceptions import (
+    AlreadyRegisteredError,
+    BusyError,
+    ContextShutdownError,
+    DclpyTimeoutError,
+    ExecutorStoppedError,
+    InvalidStateError,
+    NotRegisteredError,
+)
 from .future import Future
 
 _LOGGER = logging.getLogger(__name__)
@@ -43,6 +50,7 @@ class _OutboundOperation:
     native_work: Any = None
     request_id: Any = None
     send_reconciled: bool = False
+    deadline: Any = None
 
 
 class SingleThreadedExecutor:
@@ -210,17 +218,21 @@ class SingleThreadedExecutor:
                 future._try_set_exception(error)
             return future
 
-    def _submit_request(self, entity: Any, snapshot: Any) -> Future:
+    def _submit_request(self, entity: Any, snapshot: Any, deadline: Any = None) -> Future:
         with self._lock:
             self._check_admission()
             record = self._records.get(entity)
             if record is None or entity._owner is not self:
                 raise InvalidStateError("Client needs an attached executor owner")
             self._ensure_route()
+            deadline = deadline if deadline is not None else _native._OperationDeadline()
             future = Future(executor=self)
+            if deadline.expired():
+                future._try_set_exception(DclpyTimeoutError("Operation deadline expired before admission"))
+                return future
             operation_id = self._next_operation
             self._next_operation += 1
-            operation = _OutboundOperation(entity, future, record.generation, kind="request")
+            operation = _OutboundOperation(entity, future, record.generation, kind="request", deadline=deadline)
             self._operations[operation_id] = operation
             entity._unreconciled.add(operation_id)
             completion = _native._Completion()
@@ -228,7 +240,7 @@ class SingleThreadedExecutor:
             completion.operation_id = operation_id
             completion.entity_id = entity._native.entity_id
             try:
-                operation.native_work = _native._ClientRequestWork(entity._native, snapshot)
+                operation.native_work = _native._ClientRequestWork(entity._native, snapshot, deadline)
                 future._set_cancel_hook(operation.native_work.cancel)
                 future.add_done_callback(lambda done: self._operation_terminal(operation_id))
                 operation.ticket = self._dispatcher.send_request(self._port, completion, operation.native_work)
@@ -238,17 +250,29 @@ class SingleThreadedExecutor:
                 future._try_set_exception(error)
             return future
 
-    def _submit_action_request(self, entity: Any, snapshot: Any, request_kind: Any) -> Future:
+    def _submit_action_request(self, entity: Any, snapshot: Any, request_kind: Any,
+                               deadline: Any = None, goal_id: Any = None) -> Future:
         with self._lock:
             self._check_admission()
             record = self._records.get(entity)
             if record is None or entity._owner is not self:
                 raise InvalidStateError("ActionClient needs an attached executor owner")
             self._ensure_route()
+            deadline = deadline if deadline is not None else _native._OperationDeadline()
             future = Future(executor=self)
+            future._action_goal_id = goal_id
+            future._action_operation = {
+                _native._ActionRequestKind.GOAL: "goal",
+                _native._ActionRequestKind.RESULT: "result",
+                _native._ActionRequestKind.CANCEL: "cancel",
+            }[request_kind]
+            if deadline.expired():
+                future._try_set_exception(DclpyTimeoutError("Operation deadline expired before admission"))
+                entity._retire_goal_future(future)
+                return future
             operation_id = self._next_operation
             self._next_operation += 1
-            operation = _OutboundOperation(entity, future, record.generation, kind="action_request")
+            operation = _OutboundOperation(entity, future, record.generation, kind="action_request", deadline=deadline)
             self._operations[operation_id] = operation
             entity._unreconciled.add(operation_id)
             completion = _native._Completion()
@@ -256,7 +280,7 @@ class SingleThreadedExecutor:
             completion.operation_id = operation_id
             completion.entity_id = entity._native.entity_id
             try:
-                operation.native_work = _native._ActionRequestWork(entity._native, snapshot, request_kind)
+                operation.native_work = _native._ActionRequestWork(entity._native, snapshot, request_kind, deadline)
                 future._set_cancel_hook(operation.native_work.cancel)
                 future.add_done_callback(lambda done: self._operation_terminal(operation_id))
                 operation.ticket = self._dispatcher.send_action_request(
@@ -416,7 +440,30 @@ class SingleThreadedExecutor:
             if self._state is not ExecutorState.STOPPED:
                 self._wait_set.wake()
 
+    def _expire_operations(self) -> None:
+        with self._lock:
+            for operation in tuple(self._operations.values()):
+                if (operation.deadline is None or not operation.deadline.expired()
+                        or operation.future.done()):
+                    continue
+                # Cancellation denies unsent native work. A send already in
+                # progress retains its lease and cannot undo remote effects.
+                if operation.native_work is not None:
+                    operation.native_work.cancel()
+                operation.future._try_set_exception(DclpyTimeoutError("Operation deadline expired"))
+
+    def _operation_wait_timeout(self, timeout: float | None) -> float | None:
+        with self._lock:
+            for operation in self._operations.values():
+                if operation.deadline is None or operation.future.done():
+                    continue
+                remaining = operation.deadline.remaining()
+                if remaining is not None:
+                    timeout = remaining if timeout is None else min(timeout, remaining)
+        return timeout
+
     def _control(self) -> None:
+        self._expire_operations()
         with self._lock:
             closing = [record for record in self._records.values() if record.entity._closing]
             stopping = self._state is ExecutorState.STOPPING
@@ -454,6 +501,7 @@ class SingleThreadedExecutor:
 
     def spin_once(self, timeout_sec: float | None = None) -> bool:
         timeout_sec = _timeout(timeout_sec)
+        deadline = None if timeout_sec is None else time.monotonic() + timeout_sec
         if not self._spin_lock.acquire(blocking=False):
             raise BusyError("Executor already has a spin/control owner")
         did_work = False
@@ -468,7 +516,9 @@ class SingleThreadedExecutor:
             if self.state is ExecutorState.STOPPING:
                 self._drain_shutdown()
                 return False
-            batch = self._wait_set.wait(timeout_sec)
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            batch = self._wait_set.wait(self._operation_wait_timeout(remaining))
+            self._expire_operations()
             try:
                 for ready in batch.entries:
                     with self._lock:

@@ -5,6 +5,7 @@ import threading
 from typing import Any
 
 from . import _dclpy as _native
+from ._time import _timeout
 from .exceptions import EntityClosedError, InvalidStateError
 
 
@@ -61,6 +62,9 @@ class GraphEvent:
     destroy = close
 
     def wait_closed(self, timeout: float | None = None) -> bool:
+        timeout = _timeout(timeout)
+        if timeout != 0 and self._native.state != _native._EntityState.CLOSED:
+            self.context._reject_blocking_owner_wait()
         closed = self._native.wait_closed(timeout)
         if closed:
             self._retire_bindings()

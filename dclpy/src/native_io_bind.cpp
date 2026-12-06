@@ -7,6 +7,10 @@ namespace py = pybind11;
 
 namespace dclpy {
 void bind_native_io(py::module_ &module) {
+  py::class_<OperationDeadline>(module, "_OperationDeadline")
+      .def(py::init<std::optional<double>>(), py::arg("timeout") = py::none())
+      .def("expired", &OperationDeadline::expired)
+      .def("remaining", &OperationDeadline::remaining);
   py::enum_<NativeJobKind>(module, "_JobKind")
       .value("PUBLISH", NativeJobKind::Publish)
       .value("SERVICE_REQUEST", NativeJobKind::ServiceRequest)
@@ -79,7 +83,8 @@ void bind_native_io(py::module_ &module) {
            });
   py::class_<ClientRequestWork, std::shared_ptr<ClientRequestWork>>(
       module, "_ClientRequestWork")
-      .def(py::init<NativeClient &, const OwnedSample &>(),
+      .def(py::init<NativeClient &, const OwnedSample &, OperationDeadline>(),
+           py::arg("client"), py::arg("sample"), py::arg("deadline") = OperationDeadline{},
            py::call_guard<py::gil_scoped_release>())
       .def("cancel", &ClientRequestWork::cancel,
            py::call_guard<py::gil_scoped_release>())
@@ -158,7 +163,9 @@ void bind_native_io(py::module_ &module) {
   py::class_<ActionRequestWork, std::shared_ptr<ActionRequestWork>>(
       module, "_ActionRequestWork")
       .def(py::init<NativeActionClient &, const OwnedSample &,
-                    ActionRequestKind>(),
+                    ActionRequestKind, OperationDeadline>(),
+           py::arg("client"), py::arg("sample"), py::arg("kind"),
+           py::arg("deadline") = OperationDeadline{},
            py::call_guard<py::gil_scoped_release>())
       .def("cancel", &ActionRequestWork::cancel,
            py::call_guard<py::gil_scoped_release>())

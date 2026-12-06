@@ -7,7 +7,6 @@
 
 namespace dclpy {
 
-Deadline deadline_from_timeout(std::optional<double> timeout);
 void bind_errors(pybind11::module_&);
 void bind_parameters(pybind11::module_&);
 void bind_type_support(pybind11::module_&);

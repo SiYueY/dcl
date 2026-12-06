@@ -12,6 +12,28 @@
 
 namespace dclpy {
 
+// A single native steady deadline is captured at public operation entry,
+// before snapshots/admission. Copies preserve it across both language layers.
+class OperationDeadline {
+public:
+    explicit OperationDeadline(std::optional<double> timeout = std::nullopt)
+        : value_(deadline_from_timeout(timeout)) {}
+    bool expired() const noexcept {
+        return value_ && std::chrono::steady_clock::now() >= *value_;
+    }
+    std::optional<double> remaining() const noexcept {
+        if (!value_) return std::nullopt;
+        return std::max(0.0, std::chrono::duration<double>(
+            *value_ - std::chrono::steady_clock::now()).count());
+    }
+    void check_send() const {
+        if (expired()) throw MiddlewareFailure(dmw::Error(
+            dmw::ErrorCode::Timeout, "Operation deadline expired before native send"));
+    }
+private:
+    Deadline value_;
+};
+
 enum class NativeJobKind {
   Publish,
   ServiceRequest,

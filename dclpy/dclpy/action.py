@@ -1,19 +1,26 @@
 """Action client primitives backed by DMW aggregate Action endpoints."""
 from __future__ import annotations
 
-from collections import OrderedDict
-from dataclasses import dataclass
-from enum import Enum
 import inspect
 import logging
 import time
 import uuid
+from collections import OrderedDict
+from dataclasses import dataclass
+from enum import Enum
 from typing import Any
 
 from . import _dclpy as _native
 from ._entity import Entity
-from .exceptions import (ContextShutdownError, EntityClosedError, InterruptedError,
-                         InvalidArgumentError, InvalidStateError, ResourceExhaustedError)
+from ._time import _timeout
+from .exceptions import (
+    ContextShutdownError,
+    EntityClosedError,
+    InterruptedError,
+    InvalidArgumentError,
+    InvalidStateError,
+    ResourceExhaustedError,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -42,11 +49,11 @@ class ClientGoalHandle:
     accepted: bool = False
     status: Any = _native.GoalState.UNKNOWN
 
-    def get_result_async(self) -> Any:
-        return self._client._get_result_async(self.goal_id)
+    def get_result_async(self, *, operation_timeout_sec: float | None = None) -> Any:
+        return self._client._get_result_async(self.goal_id, operation_timeout_sec)
 
-    def cancel_goal_async(self) -> Any:
-        return self._client._cancel_goal_async(self.goal_id)
+    def cancel_goal_async(self, *, operation_timeout_sec: float | None = None) -> Any:
+        return self._client._cancel_goal_async(self.goal_id, operation_timeout_sec)
 
 
 class ActionClient(Entity):
@@ -85,7 +92,9 @@ class ActionClient(Entity):
             setattr(request, name, value)
         return request
 
-    def send_goal_async(self, goal: Any, *, feedback_callback: Any = None, goal_id: Any = None) -> Any:
+    def send_goal_async(self, goal: Any, feedback_callback: Any = None, goal_id: Any = None,
+                        *, operation_timeout_sec: float | None = None) -> Any:
+        deadline = _native._OperationDeadline(_timeout(operation_timeout_sec))
         self._check_open()
         if feedback_callback is not None and not callable(feedback_callback):
             raise TypeError("feedback_callback must be callable")
@@ -106,9 +115,7 @@ class ActionClient(Entity):
             owner = self._owner
             if owner is None:
                 raise InvalidStateError("send_goal_async requires an attached executor")
-            future = owner._submit_action_request(self, snapshot, _native._ActionRequestKind.GOAL)
-            future._action_goal_id = identifier
-            future._action_operation = "goal"
+            future = owner._submit_action_request(self, snapshot, _native._ActionRequestKind.GOAL, deadline, identifier)
             return future
         except BaseException:
             self._records.pop(identifier, None)
@@ -120,7 +127,10 @@ class ActionClient(Entity):
         return self._native.server_is_ready()
 
     def wait_for_server(self, timeout_sec: float | None = None) -> bool:
+        timeout_sec = _timeout(timeout_sec)
         self._check_open()
+        if timeout_sec != 0:
+            self.context._reject_blocking_owner_wait()
         try:
             return self._native.wait_for_server(timeout_sec)
         except InterruptedError as error:
@@ -130,7 +140,8 @@ class ActionClient(Entity):
                 raise ContextShutdownError("Context shut down during Action availability wait") from error
             raise EntityClosedError("ActionClient closed during availability wait") from error
 
-    def _get_result_async(self, goal_id: uuid.UUID) -> Any:
+    def _get_result_async(self, goal_id: uuid.UUID, operation_timeout_sec: float | None = None) -> Any:
+        deadline = _native._OperationDeadline(_timeout(operation_timeout_sec))
         self._check_open()
         owner = self._owner
         if owner is None:
@@ -140,12 +151,11 @@ class ActionClient(Entity):
         request = self._request(self.action_type.Impl.GetResultService, goal_id=message)
         future = owner._submit_action_request(
             self, self.context._bindings.snapshot(self.action_type.Impl.GetResultService.Request, request),
-            _native._ActionRequestKind.RESULT)
-        future._action_goal_id = goal_id
-        future._action_operation = "result"
+            _native._ActionRequestKind.RESULT, deadline, goal_id)
         return future
 
-    def _cancel_goal_async(self, goal_id: uuid.UUID) -> Any:
+    def _cancel_goal_async(self, goal_id: uuid.UUID, operation_timeout_sec: float | None = None) -> Any:
+        deadline = _native._OperationDeadline(_timeout(operation_timeout_sec))
         self._check_open()
         owner = self._owner
         if owner is None:
@@ -155,9 +165,7 @@ class ActionClient(Entity):
         request = self._request(self.action_type.Impl.CancelGoalService, goal_info=info)
         future = owner._submit_action_request(
             self, self.context._bindings.snapshot(self.action_type.Impl.CancelGoalService.Request, request),
-            _native._ActionRequestKind.CANCEL)
-        future._action_goal_id = goal_id
-        future._action_operation = "cancel"
+            _native._ActionRequestKind.CANCEL, deadline, goal_id)
         return future
 
     def _retire_candidate(self, operation_id: int) -> None:

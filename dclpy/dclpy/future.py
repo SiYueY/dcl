@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Generator
-from enum import Enum, auto
 import logging
 import threading
-from typing import Generic, TypeVar, Any, cast
+import time
 import weakref
+from collections.abc import Callable, Generator
+from enum import Enum, auto
+from typing import Any, Generic, TypeVar, cast
 
-from .exceptions import InvalidStateError, ExecutorStoppedError
+from ._time import _timeout
+from .exceptions import DclpyTimeoutError, ExecutorStoppedError, InvalidStateError
 
 _T = TypeVar("_T")
 _LOGGER = logging.getLogger(__name__)
@@ -101,27 +103,42 @@ class Future(Generic[_T]):
             if owner is not None:
                 owner._end_future_notification()
 
-    def result(self) -> _T:
+    def _wait_terminal(self, timeout_sec: float | None) -> None:
+        timeout = _timeout(timeout_sec)
+        deadline = None if timeout is None else time.monotonic() + timeout
         with self._condition:
-            if self._state is _State.PENDING:
-                raise InvalidStateError("Future is pending")
+            pending = self._state is _State.PENDING
+        if pending and timeout != 0:
+            owner = self._executor() if self._executor is not None else None
+            if owner is not None:
+                owner.context._reject_blocking_owner_wait()
+        with self._condition:
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            if not self._condition.wait_for(lambda: self._state is not _State.PENDING, remaining):
+                raise DclpyTimeoutError("Future is still pending")
+
+    def result(self, timeout_sec: float | None = None) -> _T:
+        self._wait_terminal(timeout_sec)
+        with self._condition:
             if self._state is _State.CANCELED:
                 raise asyncio.CancelledError()
             if self._exception is not None:
                 raise self._exception
             return cast(_T, self._result)
 
-    def exception(self) -> BaseException | None:
+    def exception(self, timeout_sec: float | None = None) -> BaseException | None:
+        self._wait_terminal(timeout_sec)
         with self._condition:
-            if self._state is _State.PENDING:
-                raise InvalidStateError("Future is pending")
             if self._state is _State.CANCELED:
                 raise asyncio.CancelledError()
             return self._exception
 
     def _blocking_result(self, timeout: float | None) -> _T:
+        timeout = _timeout(timeout)
+        deadline = None if timeout is None else time.monotonic() + timeout
         with self._condition:
-            if not self._condition.wait_for(lambda: self._state is not _State.PENDING, timeout):
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            if not self._condition.wait_for(lambda: self._state is not _State.PENDING, remaining):
                 raise TimeoutError("Future is still pending")
         return self.result()
 

@@ -1,16 +1,22 @@
 """Service correlation before RequestId registration and bounded staging."""
 from __future__ import annotations
 
-from collections import OrderedDict
-from dataclasses import dataclass
 import logging
 import time
+from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Any
 
 from . import _dclpy as _native
 from ._entity import Entity
-from .exceptions import (ContextShutdownError, EntityClosedError, InterruptedError,
-                         InvalidStateError, ResourceExhaustedError)
+from ._time import _timeout
+from .exceptions import (
+    ContextShutdownError,
+    EntityClosedError,
+    InterruptedError,
+    InvalidStateError,
+    ResourceExhaustedError,
+)
 from .qos import QoSProfile, _profile, qos_profile_services_default
 
 _LOGGER = logging.getLogger(__name__)
@@ -39,20 +45,24 @@ class Client(Entity):
         self._unreconciled: set[int] = set()
         node._add_entity(self)
 
-    def call_async(self, request: Any) -> Any:
+    def call_async(self, request: Any, *, operation_timeout_sec: float | None = None) -> Any:
+        deadline = _native._OperationDeadline(_timeout(operation_timeout_sec))
         self._check_open()
         snapshot = self.context._bindings.snapshot(self.service_type.Request, request)
         owner = self._owner
         if owner is None:
             raise InvalidStateError("call_async requires an attached executor")
-        return owner._submit_request(self, snapshot)
+        return owner._submit_request(self, snapshot, deadline)
 
     def service_is_ready(self) -> bool:
         self._check_open()
         return self._native.service_is_ready()
 
     def wait_for_service(self, timeout_sec: float | None = None) -> bool:
+        timeout_sec = _timeout(timeout_sec)
         self._check_open()
+        if timeout_sec != 0:
+            self.context._reject_blocking_owner_wait()
         try:
             return self._native.wait_for_service(timeout_sec)
         except InterruptedError as error:

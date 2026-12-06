@@ -9,8 +9,8 @@ namespace dclpy {
 
 class ClientRequestWork {
 public:
-    ClientRequestWork(NativeClient& client, const OwnedSample& sample)
-    : lease_(client.backing()->work()), sample_(sample.clone()) {
+    ClientRequestWork(NativeClient& client, const OwnedSample& sample, OperationDeadline deadline = OperationDeadline{})
+    : lease_(client.backing()->work()), sample_(sample.clone()), deadline_(std::move(deadline)) {
         if (sample.binding()->binding != client.type()->request->binding)
             throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::TypeMismatch, "Foreign service request descriptor"));
     }
@@ -32,12 +32,14 @@ public:
             completion.skipped = true;
             return;
         }
+        deadline_.check_send();
         send_started_.store(true, std::memory_order_release);
         completion.request_id = unwrap(lease_->write_request(sample_.get()));
     }
 private:
     WorkLease<dmw::Client> lease_;
     OwnedSample sample_;
+    const OperationDeadline deadline_;
     std::atomic<bool> send_started_{false}, cancel_requested_{false};
     std::mutex mutex_;
     std::weak_ptr<NativeIoDispatcher> dispatcher_;

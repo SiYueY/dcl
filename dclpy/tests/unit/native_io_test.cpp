@@ -36,6 +36,18 @@ private:
     int& cleanup_;
     bool protocol_fault_;
 };
+class DeadlineJob final : public NativeJob {
+public:
+    DeadlineJob(OperationDeadline deadline, int& sends)
+    : deadline_(std::move(deadline)), sends_(sends) {}
+    void run(CompletionRecord&) override {
+        deadline_.check_send();
+        ++sends_;
+    }
+private:
+    OperationDeadline deadline_;
+    int& sends_;
+};
 class OrderedJob final : public NativeJob {
 public:
     OrderedJob(int id, std::vector<int>& output, std::shared_future<void> gate = {},
@@ -108,6 +120,21 @@ int main() {
     release.set_value();
     for (int index = 0; index < 3; ++index) assert(!await_one(dispatcher, port, *wait_set).failed);
     assert((order == std::vector<int>{1, 3, 2}));
+    int expired_sends = 0;
+    const OperationDeadline expired(0.0);
+    assert(expired.expired());
+    assert(expired.remaining() && *expired.remaining() == 0);
+    auto deadline_ticket = dispatcher.reserve(port, record, false);
+    dispatcher.enqueue(deadline_ticket, std::make_unique<DeadlineJob>(expired, expired_sends));
+    const auto deadline_result = await_one(dispatcher, port, *wait_set);
+    assert(deadline_result.failed && deadline_result.error_code == dmw::ErrorCode::Timeout);
+    assert(expired_sends == 0);
+    const OperationDeadline unlimited;
+    assert(!unlimited.expired() && !unlimited.remaining());
+    auto unlimited_ticket = dispatcher.reserve(port, record, false);
+    dispatcher.enqueue(unlimited_ticket, std::make_unique<DeadlineJob>(unlimited, expired_sends));
+    assert(!await_one(dispatcher, port, *wait_set).failed);
+    assert(expired_sends == 1);
     int attempts = 0, cleanup = 0;
     auto retry = dispatcher.reserve(port, record, true);
     dispatcher.enqueue(retry, std::make_unique<RetryJob>(attempts, cleanup, false));

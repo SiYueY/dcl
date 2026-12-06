@@ -12,6 +12,7 @@
 namespace dclpy {
 
 using Deadline = std::optional<std::chrono::steady_clock::time_point>;
+Deadline deadline_from_timeout(std::optional<double> timeout);
 
 class NativeContext : public std::enable_shared_from_this<NativeContext> {
 public:

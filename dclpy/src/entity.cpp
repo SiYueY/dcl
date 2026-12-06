@@ -1,8 +1,6 @@
-#include "module.hpp"
+#include "context.hpp"
 #include <cmath>
-#include <pybind11/stl.h>
 
-namespace py = pybind11;
 namespace dclpy {
 
 Deadline deadline_from_timeout(std::optional<double> timeout) {
@@ -11,11 +9,13 @@ Deadline deadline_from_timeout(std::optional<double> timeout) {
         throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidArgument,
                                            "Timeout must be finite and nonnegative"));
     const auto now = std::chrono::steady_clock::now();
-    const auto available = std::chrono::duration<double>(
+    const auto ns = std::ceil(static_cast<long double>(*timeout) * 1000000000.0L);
+    const auto available = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::time_point::max() - now).count();
-    if (*timeout >= available) return std::chrono::steady_clock::time_point::max();
-    return now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                     std::chrono::duration<double>(*timeout));
+    if (ns > static_cast<long double>(available))
+        throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidArgument,
+                                           "Timeout exceeds the steady nanosecond range"));
+    return now + std::chrono::nanoseconds(static_cast<std::int64_t>(ns));
 }
 
 }  // namespace dclpy

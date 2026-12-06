@@ -5,6 +5,7 @@ from enum import Enum
 from typing import Any
 
 from . import _dclpy as _native
+from ._time import _timeout
 from .exceptions import EntityClosedError
 
 
@@ -99,4 +100,7 @@ class Clock:
         return self.context.shutdown_info()
 
     def wait_closed(self, timeout: float | None = None) -> bool:
+        timeout = _timeout(timeout)
+        if timeout != 0 and self._native.state != _native._EntityState.CLOSED:
+            self.context._reject_blocking_owner_wait()
         return self._native.wait_closed(timeout)

@@ -13,8 +13,8 @@ enum class ActionRequestKind { Goal, Cancel, Result };
 class ActionRequestWork {
 public:
   ActionRequestWork(NativeActionClient &client, const OwnedSample &sample,
-                    ActionRequestKind kind)
-      : lease_(client.backing()->work()), sample_(sample.clone()), kind_(kind) {
+                    ActionRequestKind kind, OperationDeadline deadline = OperationDeadline{})
+      : lease_(client.backing()->work()), sample_(sample.clone()), kind_(kind), deadline_(std::move(deadline)) {
     const auto &expected = kind == ActionRequestKind::Goal
                                ? client.type()->send_goal->request
                            : kind == ActionRequestKind::Cancel
@@ -44,6 +44,7 @@ public:
       completion.skipped = true;
       return;
     }
+    deadline_.check_send();
     send_started_.store(true, std::memory_order_release);
     switch (kind_) {
     case ActionRequestKind::Goal:
@@ -64,6 +65,7 @@ private:
   WorkLease<dmw::ActionClient> lease_;
   OwnedSample sample_;
   ActionRequestKind kind_;
+  const OperationDeadline deadline_;
   std::atomic<bool> send_started_{false}, cancel_requested_{false};
   std::mutex mutex_;
   std::weak_ptr<NativeIoDispatcher> dispatcher_;

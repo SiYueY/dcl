@@ -134,7 +134,7 @@ if(DCLPY_BUILD_TESTS)
     set_tests_properties(dclpy.entity PROPERTIES TIMEOUT 20)
     if(DCLPY_ENABLE_DDS_TESTS)
         add_executable(dclpy_native_io_test tests/unit/native_io_test.cpp
-            src/native_io.cpp src/wait_set.cpp)
+            src/native_io.cpp src/wait_set.cpp src/entity.cpp)
         target_include_directories(dclpy_native_io_test PRIVATE src include ${Python_INCLUDE_DIRS})
         target_link_libraries(dclpy_native_io_test PRIVATE dmw::dmw Threads::Threads)
         set_target_properties(dclpy_native_io_test PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN TRUE)

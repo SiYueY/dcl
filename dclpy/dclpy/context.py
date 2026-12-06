@@ -2,20 +2,24 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from enum import Enum, auto
-import math
 import os
 import threading
 import time
-from typing import Any, Literal
 import weakref
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from enum import Enum, auto
+from typing import Any, Literal
 
 from . import _dclpy as _native
+from ._time import _timeout
+from .exceptions import (
+    ContextShutdownError,
+    DclpyTimeoutError,
+    InvalidArgumentError,
+    InvalidStateError,
+)
 from .future import Future
-from .exceptions import ContextShutdownError, DclpyTimeoutError, InvalidArgumentError, InvalidStateError
-
 
 _FAULTED_CONTEXTS: set[Any] = set()
 
@@ -91,15 +95,6 @@ class ResourcePolicy:
     max_callback_tasks: int = 64
     max_service_tasks_per_service: int = 8
     max_execute_tasks_per_server: int = 8
-
-
-def _timeout(value: float | None) -> float | None:
-    if value is None:
-        return None
-    value = float(value)
-    if not math.isfinite(value) or value < 0:
-        raise InvalidArgumentError("Timeout must be finite and nonnegative")
-    return value
 
 
 class Context:

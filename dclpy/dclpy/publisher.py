@@ -6,6 +6,7 @@ from typing import Any
 
 from . import _dclpy as _native
 from ._entity import Entity
+from ._time import _timeout
 from .event import Event, EventType
 from .qos import Qos, QoSProfile, _profile
 
@@ -45,7 +46,10 @@ class Publisher(Entity):
         return QoSProfile._from_native(self._native.actual_qos())
 
     def wait_for_all_acked(self, timeout_sec: float | None = None) -> bool:
+        timeout_sec = _timeout(timeout_sec)
         self._check_open()
+        if timeout_sec != 0:
+            self.context._reject_blocking_owner_wait()
         return bool(self._native.wait_for_all_acked(timeout_sec))
 
     def assert_liveliness(self) -> None:
