@@ -612,14 +612,16 @@ class ActionServer(Entity):
         except BaseException:
             accepted.clear()
         committed = []
+        canceling = []
         for info, handle in accepted:
             try:
                 transition = self._native.update_goal_state(info.goal_id, _native._GoalEvent.CANCEL)
             except BaseException:
                 continue
             handle._status = transition.current
-            response.goals_canceling.append(self._cancel_goal_info(info, request.goal_info))
+            canceling.append(self._cancel_goal_info(info, request.goal_info))
             committed.append(handle)
+        response.goals_canceling = canceling
         response.return_code = response.ERROR_NONE if committed else response.ERROR_REJECTED
         if committed:
             self._publish_status()
@@ -772,13 +774,15 @@ class ActionServer(Entity):
         import importlib
         goal_status_type = importlib.import_module("action_msgs_dclpy.msg").GoalStatus
         message = self.action_type.Impl.GoalStatusMessage()
+        statuses = []
         for item in self._native.status_snapshot():
             status = goal_status_type()
             status.goal_info.goal_id.uuid = list(item.goal.goal_id.data)
             status.goal_info.stamp.sec = item.goal.accepted_stamp_ns // 1_000_000_000
             status.goal_info.stamp.nanosec = item.goal.accepted_stamp_ns % 1_000_000_000
             status.status = int(item.state)
-            message.status_list.append(status)
+            statuses.append(status)
+        message.status_list = statuses
         self._status_inflight_revision = self._status_revision
         self._status_inflight_ticket = self._publish(message, feedback=False)
 

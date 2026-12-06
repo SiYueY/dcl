@@ -182,6 +182,8 @@ def test_action_full_protocol_lane_feedback_reject_cancel_and_abort():
             assert gh_can.accepted
             cancel_resp = await asyncio.wait_for(gh_can.cancel_goal_async(), 5.0)
             assert cancel_resp.return_code == 0
+            assert len(cancel_resp.goals_canceling) == 1
+            assert bytes(cancel_resp.goals_canceling[0].goal_id.uuid) == gid.bytes
             await asyncio.wait_for(cancel_seen.wait(), 5.0)
             can_res = await asyncio.wait_for(gh_can.get_result_async(), 5.0)
             assert can_res.status == 5  # CANCELED

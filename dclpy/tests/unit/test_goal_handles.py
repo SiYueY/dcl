@@ -172,3 +172,32 @@ def test_execute_commits_native_transition_on_accepted_goal():
     finally:
         owner.shutdown(timeout=5)
         context.shutdown(timeout=5)
+
+
+def test_terminal_status_retires_real_client_tracking_without_get_result():
+    context = Context(domain_id=226)
+    node = context.create_node("status_vector", enable_parameter_services=False,
+                               enable_parameter_events=False)
+    owner = SingleThreadedExecutor(context)
+
+    def execute(handle):
+        handle.succeed(Move.Result())
+        return Move.Result()
+
+    ActionServer(node, Move, "/status_vector", execute)
+    client = ActionClient(node, Move, "/status_vector")
+    owner.add_node(node)
+    try:
+        future = client.send_goal_async(Move.Goal())
+        end = time.monotonic() + 5
+        while not future.done() and time.monotonic() < end:
+            owner.spin_once(0.01)
+        handle = future.result(0)
+        assert handle.accepted
+        while handle.status != GoalState.SUCCEEDED and time.monotonic() < end:
+            owner.spin_once(0.01)
+        assert handle.status == GoalState.SUCCEEDED
+        assert not client._records and not client._feedback_callbacks
+    finally:
+        owner.shutdown(timeout=5)
+        context.shutdown(timeout=5)
