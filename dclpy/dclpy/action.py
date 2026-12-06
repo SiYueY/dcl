@@ -786,6 +786,10 @@ class ActionServer(Entity):
         return response
 
     def _take_result(self, work: Any, request: Any, executor: Any) -> bool:
+        # Install the completion owner before association, response enqueue or
+        # retaining a pending request. Terminal commit only replaces this
+        # existing entry and must not allocate a new protocol-map slot.
+        self._protocol[work.ticket] = ("result", None)
         identifier = self._uuid_from_goal(request.goal_id)
         if identifier is None:
             work.respond(self._native, self._unknown_result_response())
@@ -795,6 +799,7 @@ class ActionServer(Entity):
             work.request_id, self._native_goal_id(identifier))
         if disposition == _native._ResultRequestDisposition.PENDING:
             self._pending_results[work.request_id] = work
+            self._protocol[work.ticket] = ("result_delivery", None)
             self._finish_lane(executor)
             return True
         payload = self._results.get(identifier)
