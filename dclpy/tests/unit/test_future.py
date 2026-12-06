@@ -1,11 +1,11 @@
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-
-from dclpy import Future
 from dclpy.exceptions import InvalidStateError
+
+from dclpy import Future, ResourcePolicy
 
 
 def test_one_terminal_commit_and_reentrant_callbacks():
@@ -66,12 +66,25 @@ def test_cancellation_and_base_exception_propagation():
 
 
 def test_callbacks_use_owner_control_scheduler():
+    class Context:
+        _resource_policy = ResourcePolicy()
+
+        def _reserve_future_resource(self, kind):
+            return None
+
+        def _release_future_resource(self, kind):
+            pass
+
     class Owner:
+        context = Context()
         def __init__(self):
             self.callbacks = []
 
         def _register_future(self, future):
             self.future = future
+
+        def _retire_future(self, future):
+            self.future = None
 
         def _begin_future_notification(self):
             pass

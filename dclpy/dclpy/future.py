@@ -8,10 +8,15 @@ import time
 import weakref
 from collections.abc import Callable, Generator
 from enum import Enum, auto
-from typing import Any, Generic, TypeVar, cast
+from typing import Any, Generic, Literal, TypeVar, cast
 
 from ._time import _timeout
-from .exceptions import DclpyTimeoutError, ExecutorStoppedError, InvalidStateError
+from .exceptions import (
+    DclpyTimeoutError,
+    ExecutorStoppedError,
+    InvalidStateError,
+    ResourceExhaustedError,
+)
 
 _T = TypeVar("_T")
 _LOGGER = logging.getLogger(__name__)
@@ -23,6 +28,53 @@ class _State(Enum):
     CANCELED = auto()
 
 
+class _DoneCallback:
+    def __init__(self, callback: Callable[..., Any], retire: Callable[[], None]) -> None:
+        self.callback = callback
+        self.retire = retire
+
+    def __call__(self, future: Future[Any]) -> None:
+        try:
+            self.callback(future)
+        finally:
+            self.retire()
+
+
+class _AwaitBridge:
+    def __init__(self, future: Future[Any], loop: asyncio.AbstractEventLoop,
+                 retire: Callable[[], None]) -> None:
+        self.future = future
+        self.loop = loop
+        self.retire = retire
+        self.bridge = loop.create_future()
+
+    def __call__(self, _future: Future[Any]) -> None:
+        try:
+            self.loop.call_soon_threadsafe(self._deliver)
+        except RuntimeError:
+            self.retire()
+
+    def _deliver(self) -> None:
+        try:
+            if self.bridge.done():
+                return
+            if self.future.cancelled():
+                self.bridge.cancel()
+            else:
+                error = self.future.exception()
+                if error is not None:
+                    self.bridge.set_exception(error)
+                else:
+                    self.bridge.set_result(self.future.result())
+        finally:
+            self.retire()
+
+    def __del__(self) -> None:
+        # Once terminal, only the scheduled Handle owns this bridge. Loop
+        # close/cancel clears that Handle even if its awaiting Task survives.
+        self.retire()
+
+
 class Future(Generic[_T]):
     def __init__(self, *, executor: Any = None) -> None:
         self._condition = threading.Condition()
@@ -30,9 +82,17 @@ class Future(Generic[_T]):
         self._result: _T | None = None
         self._exception: BaseException | None = None
         self._cancel_hook: Callable[[], Any] | None = None
-        self._callbacks: list[Callable[[Future[_T]], Any]] = []
-        self._bridges: list[Callable[[Future[_T]], Any]] = []
+        self._callbacks: list[_DoneCallback] = []
+        self._internal_callback: Callable[[Future[_T]], Any] | None = None
+        self._bridges: list[_AwaitBridge] = []
+        self._callback_count = 0
+        self._await_count = 0
         self._executor = weakref.ref(executor) if executor is not None else None
+        context = executor.context if executor is not None else None
+        self._context = weakref.ref(context) if context is not None else None
+        policy = context._resource_policy if context is not None else None
+        self._callback_limit = policy.max_future_callbacks if policy is not None else 64
+        self._await_limit = policy.max_await_bridges_per_future if policy is not None else 64
         if executor is not None:
             executor._register_future(self)
 
@@ -92,10 +152,13 @@ class Future(Generic[_T]):
                 self._result = result
                 self._exception = exception
                 callbacks, self._callbacks = self._callbacks, []
+                internal, self._internal_callback = self._internal_callback, None
                 bridges, self._bridges = self._bridges, []
                 self._condition.notify_all()
             # This producer reservation spans the terminal commit and every
             # owner enqueue. STOPPED cannot overtake the publication gap.
+            if internal is not None:
+                self._schedule(internal)
             for callback in callbacks:
                 self._schedule(callback)
             for bridge in bridges:
@@ -103,7 +166,42 @@ class Future(Generic[_T]):
             return True
         finally:
             if owner is not None:
+                owner._retire_future(self)
                 owner._end_future_notification()
+
+    def _reserve_slot(self, kind: Literal["await_bridges", "future_callbacks"]) -> Callable[[], None]:
+        attribute, limit = (("_await_count", self._await_limit) if kind == "await_bridges"
+                            else ("_callback_count", self._callback_limit))
+        context = self._context() if self._context is not None else None
+        with self._condition:
+            if getattr(self, attribute) >= limit:
+                if context is not None:
+                    context._reject_future_resource(kind)
+                raise ResourceExhaustedError(f"Future {kind} capacity exhausted")
+            lease = context._reserve_future_resource(kind) if context is not None else None
+            setattr(self, attribute, getattr(self, attribute) + 1)
+        retired = False
+
+        def retire() -> None:
+            nonlocal retired, lease
+            with self._condition:
+                if retired:
+                    return
+                retired = True
+                setattr(self, attribute, getattr(self, attribute) - 1)
+                lease = None
+            if context is not None:
+                context._release_future_resource(kind)
+
+        return retire
+
+    def _add_internal_done_callback(self, callback: Callable[[Future[_T]], Any]) -> None:
+        # One operation-retirement notification belongs to the operation's
+        # existing admission, independently of application callback slots.
+        with self._condition:
+            if self._state is not _State.PENDING or self._internal_callback is not None:
+                raise InvalidStateError("Operation retirement requires one pending Future")
+            self._internal_callback = callback
 
     def _wait_terminal(self, timeout_sec: float | None) -> None:
         timeout = _timeout(timeout_sec)
@@ -147,34 +245,48 @@ class Future(Generic[_T]):
     def add_done_callback(self, callback: Callable[[Future[_T]], Any]) -> None:
         if not callable(callback):
             raise TypeError("Done callback must be callable")
+        entry = _DoneCallback(callback, self._reserve_slot("future_callbacks"))
         owner = self._executor() if self._executor is not None else None
+        try:
+            self._add_callback(entry, owner)
+        except BaseException:
+            entry.retire()
+            raise
+
+    def _add_callback(self, entry: _DoneCallback, owner: Any) -> None:
         if owner is not None:
             owner._begin_future_notification()
         try:
             with self._condition:
                 if self._state is _State.PENDING:
-                    self._callbacks.append(callback)
+                    self._callbacks.append(entry)
                     return
-            self._schedule(callback)
+            self._schedule(entry)
         finally:
             if owner is not None:
                 owner._end_future_notification()
 
     def remove_done_callback(self, callback: Callable[[Future[_T]], Any]) -> int:
         with self._condition:
-            original = len(self._callbacks)
-            self._callbacks = [entry for entry in self._callbacks if entry is not callback]
-            return original - len(self._callbacks)
+            removed = [entry for entry in self._callbacks if entry.callback is callback]
+            self._callbacks = [entry for entry in self._callbacks if entry.callback is not callback]
+        for entry in removed:
+            entry.retire()
+        return len(removed)
 
     def _schedule(self, callback: Callable[[Future[_T]], Any]) -> None:
         if self._executor is not None:
             executor = self._executor()
             if executor is None:
+                if isinstance(callback, _DoneCallback):
+                    callback.retire()
                 _LOGGER.error("Future callback owner was destroyed before notification")
                 return
             try:
                 executor._schedule_done_callback(callback, self)
             except ExecutorStoppedError:
+                if isinstance(callback, _DoneCallback):
+                    callback.retire()
                 _LOGGER.error("Future callback owner has already stopped")
             return
         self._invoke(callback)
@@ -187,40 +299,30 @@ class Future(Generic[_T]):
 
     async def _wait_async(self) -> _T:
         loop = asyncio.get_running_loop()
-        bridge = loop.create_future()
-
-        def transfer() -> None:
-            if bridge.done():
-                return
-            if self.cancelled():
-                bridge.cancel()
-            else:
-                error = self.exception()
-                if error is not None:
-                    bridge.set_exception(error)
-                else:
-                    bridge.set_result(self.result())
-
-        def completed(_future: Future[_T]) -> None:
-            try:
-                loop.call_soon_threadsafe(transfer)
-            except RuntimeError:
-                # A closed loop invalidates this bridge, never the underlying
-                # operation or the bridges belonging to other event loops.
-                self._remove_bridge(completed)
-
-        with self._condition:
-            pending = self._state is _State.PENDING
-            if pending:
-                self._bridges.append(completed)
-        if not pending:
-            completed(self)
+        retire = self._reserve_slot("await_bridges")
+        try:
+            entry = _AwaitBridge(self, loop, retire)
+            with self._condition:
+                pending = self._state is _State.PENDING
+                if pending:
+                    self._bridges.append(entry)
+            if not pending:
+                entry(self)
+            reference = weakref.ref(entry)
+            bridge = entry.bridge
+            del entry
+        except BaseException:
+            retire()
+            raise
         try:
             return await bridge
         finally:
-            self._remove_bridge(completed)
+            entry = reference()
+            if entry is not None:
+                self._remove_bridge(entry)
+            retire()
 
-    def _remove_bridge(self, bridge: Callable[[Future[_T]], Any]) -> None:
+    def _remove_bridge(self, bridge: _AwaitBridge) -> None:
         with self._condition:
             self._bridges = [entry for entry in self._bridges if entry is not bridge]
 

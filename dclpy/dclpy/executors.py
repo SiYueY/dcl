@@ -244,7 +244,7 @@ class SingleThreadedExecutor:
             try:
                 operation.native_work = _native._ClientRequestWork(entity._native, snapshot, deadline)
                 future._set_cancel_hook(operation.native_work.cancel)
-                future.add_done_callback(lambda done: self._operation_terminal(operation_id))
+                future._add_internal_done_callback(lambda done: self._operation_terminal(operation_id))
                 operation.ticket = self._dispatcher.send_request(self._port, completion, operation.native_work)
                 operation.operation_lease = self._dispatcher.operation_reservation(operation.ticket)
             except BaseException as error:
@@ -285,7 +285,7 @@ class SingleThreadedExecutor:
             try:
                 operation.native_work = _native._ActionRequestWork(entity._native, snapshot, request_kind, deadline)
                 future._set_cancel_hook(operation.native_work.cancel)
-                future.add_done_callback(lambda done: self._operation_terminal(operation_id))
+                future._add_internal_done_callback(lambda done: self._operation_terminal(operation_id))
                 operation.ticket = self._dispatcher.send_action_request(
                     self._port, completion, operation.native_work, request_kind)
                 operation.operation_lease = self._dispatcher.operation_reservation(operation.ticket)
@@ -431,6 +431,10 @@ class SingleThreadedExecutor:
             if self._state is ExecutorState.STOPPED:
                 raise ExecutorStoppedError("Future notification owner has stopped")
             self._notification_producers += 1
+
+    def _retire_future(self, future: Future) -> None:
+        with self._lock:
+            self._futures.discard(future)
 
     def _end_future_notification(self) -> None:
         with self._lock:

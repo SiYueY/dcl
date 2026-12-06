@@ -4,7 +4,13 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from dclpy._time import _timeout
 
-from dclpy import DclpyTimeoutError, Future, InvalidArgumentError, InvalidStateError
+from dclpy import (
+    DclpyTimeoutError,
+    Future,
+    InvalidArgumentError,
+    InvalidStateError,
+    ResourcePolicy,
+)
 
 
 @pytest.mark.parametrize("value", [True, False, -1, float("nan"), float("inf"), -float("inf"), 1e30, "1"])
@@ -57,6 +63,8 @@ def test_pending_result_and_exception_wait_for_independent_producer():
 
 def test_pending_owner_wait_is_rejected_but_terminal_and_poll_are_safe():
     class Context:
+        _resource_policy = ResourcePolicy()
+
         def _reject_blocking_owner_wait(self):
             raise InvalidStateError("same Context owner")
 
@@ -64,6 +72,9 @@ def test_pending_owner_wait_is_rejected_but_terminal_and_poll_are_safe():
         context = Context()
 
         def _register_future(self, future):
+            pass
+
+        def _retire_future(self, future):
             pass
 
         def _begin_future_notification(self):

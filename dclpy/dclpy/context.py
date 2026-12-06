@@ -21,6 +21,7 @@ from .exceptions import (
     DclpyTimeoutError,
     InvalidArgumentError,
     InvalidStateError,
+    ResourceExhaustedError,
 )
 from .future import Future
 
@@ -199,6 +200,7 @@ class Context:
         self._resource_high_watermarks: dict[ResourceKind, int] = {k: 0 for k in _ALL_RESOURCE_KINDS}
         self._resource_rejects: dict[ResourceKind, int] = {k: 0 for k in _ALL_RESOURCE_KINDS}
         self._resource_drops: dict[ResourceKind, int] = {k: 0 for k in _ALL_RESOURCE_KINDS}
+        self._resource_current: dict[ResourceKind, int] = {k: 0 for k in _ALL_RESOURCE_KINDS}
 
     def create_node(
         self,
@@ -259,6 +261,8 @@ class Context:
         }
         out: dict[ResourceKind, ResourceCounter] = {}
         with self._lock:
+            for kind in ("await_bridges", "future_callbacks"):
+                currents[kind] = self._resource_current[kind]
             for k in _ALL_RESOURCE_KINDS:
                 cur = currents[k]
                 if cur > self._resource_high_watermarks[k]:
@@ -274,6 +278,35 @@ class Context:
         if self._dispatcher is not None:
             out["io_tickets"] = ResourceCounter(*self._dispatcher.snapshot())
         return MappingProxyType(out)
+
+    def _reserve_future_resource(self, kind: ResourceKind) -> Any:
+        # Bridge capacity is charged to the same native operation pool as I/O
+        # and response waits. Callback slots remain charged through dispatch.
+        with self._lock:
+            if (kind == "future_callbacks" and
+                    self._resource_current[kind] >= self._resource_policy.max_future_callbacks):
+                self._resource_rejects[kind] += 1
+                raise ResourceExhaustedError("Future callback capacity exhausted")
+            try:
+                lease = self._operation_budget.reserve() if kind == "await_bridges" else None
+            except ResourceExhaustedError:
+                self._resource_rejects[kind] += 1
+                raise
+            self._resource_current[kind] += 1
+            self._resource_high_watermarks[kind] = max(
+                self._resource_high_watermarks[kind], self._resource_current[kind])
+            return lease
+
+    def _reject_future_resource(self, kind: ResourceKind) -> None:
+        with self._lock:
+            self._resource_rejects[kind] += 1
+
+    def _release_future_resource(self, kind: ResourceKind) -> None:
+        with self._lock:
+            self._resource_current[kind] -= 1
+            dispatcher = self._dispatcher
+        if dispatcher is not None:
+            dispatcher.wake_routes()
 
     def _get_dispatcher(self) -> Any:
         with self._lock:
