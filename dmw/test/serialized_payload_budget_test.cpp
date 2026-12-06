@@ -103,10 +103,13 @@ int main() {
     assert(!context->serialize_message(type.value(), topic, &bytes));
     Codec::fail = false;
     Codec::throw_allocation = true;
-    auto failed_allocation = context->serialize_message(type.value(), topic, &bytes);
-    assert(
-        !failed_allocation &&
-        failed_allocation.error().code() == dmw::ErrorCode::ResourceExhausted);
+    bool allocation_thrown = false;
+    try {
+        (void)context->serialize_message(type.value(), topic, &bytes);
+    } catch (const std::bad_alloc&) {
+        allocation_thrown = true;
+    }
+    assert(allocation_thrown);
     Codec::throw_allocation = false;
     auto sample = context->serialize_message(type.value(), topic, &bytes);
     assert(sample && sample.value().payload().size() == 8);

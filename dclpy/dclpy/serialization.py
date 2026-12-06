@@ -54,8 +54,12 @@ def deserialize_message(
             raise InvalidArgumentError(
                 "topic_identity is required when deserializing raw CDR bytes"
             )
-        if not recorded_schema_digest or not isinstance(recorded_schema_digest, str):
+        if recorded_schema_digest is not None and not isinstance(recorded_schema_digest, str):
             raise InvalidArgumentError(
+                "recorded_schema_digest must be a string"
+            )
+        if not recorded_schema_digest:
+            raise UnsupportedError(
                 "recorded_schema_digest is required when deserializing raw CDR bytes"
             )
         if binding.schema_digest is None:

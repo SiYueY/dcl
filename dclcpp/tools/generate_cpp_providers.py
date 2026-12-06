@@ -621,6 +621,8 @@ public:
         m_isGetKeyDefined = false;
         Sample initial{};
         const auto size = callbacks_->get_serialized_size(&initial);
+        if (size > std::numeric_limits<std::uint32_t>::max() - 4U)
+            throw std::length_error("ROSIDL default serialized size overflows uint32");
         m_typeSize = static_cast<std::uint32_t>(size + 4U);
     }
 
@@ -645,6 +647,8 @@ public:
             if (length > std::numeric_limits<std::uint32_t>::max()) return false;
             payload->length = static_cast<std::uint32_t>(length);
             return true;
+        } catch (const std::bad_alloc&) {
+            throw;
         } catch (...) {
             return false;
         }
@@ -662,7 +666,14 @@ public:
                 buffer, eprosima::fastcdr::Cdr::DEFAULT_ENDIAN, eprosima::fastcdr::Cdr::DDS_CDR);
 #endif
             cdr.read_encapsulation();
-            return callbacks_->cdr_deserialize(cdr, data);
+            if (!callbacks_->cdr_deserialize(cdr, data)) return false;
+#if FASTCDR_VERSION_MAJOR >= 2
+            return cdr.get_serialized_data_length() == payload->length;
+#else
+            return cdr.getSerializedDataLength() == payload->length;
+#endif
+        } catch (const std::bad_alloc&) {
+            throw;
         } catch (...) {
             return false;
         }
@@ -670,6 +681,8 @@ public:
 
     std::function<std::uint32_t()> getSerializedSizeProvider(void* data) override {
         const auto size = callbacks_->get_serialized_size(data);
+        if (size > std::numeric_limits<std::uint32_t>::max() - 4U)
+            throw std::length_error("ROSIDL serialized size overflows uint32");
         return [size]() { return static_cast<std::uint32_t>(size + 4U); };
     }
 

@@ -95,3 +95,32 @@ def test_memoryview_aliases_hold_one_budget_charge_until_final_release():
         gc.collect()
         payload = context.make_owned_payload(b"\x00\x01\x00\x00abcd")
         assert bytes(payload.data) == b"\x00\x01\x00\x00abcd"
+
+
+def test_provider_codec_rejects_truncation_and_trailing_bytes_and_accepts_big_endian():
+    info = dclpy.describe_interface("std_msgs/msg/String")
+    with dclpy.Context(domain_id=210, runtime_mode=dclpy.RuntimeMode.DDS) as context:
+        topic = dclpy.TopicIdentity("/strict_cdr", info.wire_type_name)
+        sample = dclpy.serialize_message(String(data="typed CDR"), topic, context=context)
+        raw = bytes(sample.payload)
+
+        def decode(data, digest=info.schema_digest):
+            return dclpy.deserialize_message(
+                data, String, context=context, topic_identity=topic,
+                recorded_schema_digest=digest,
+            )
+
+        for size in range(len(raw)):
+            with pytest.raises(dclpy.ProtocolFaultError):
+                decode(raw[:size])
+        for suffix in (b"\x00", b"\x01\x02\x03\x04"):
+            with pytest.raises(dclpy.ProtocolFaultError):
+                decode(raw + suffix)
+        with pytest.raises(dclpy.UnsupportedError):
+            decode(b"\xff\xff\x00\x00" + raw[4:])
+        with pytest.raises(dclpy.UnsupportedError):
+            decode(raw, None)
+        text = "big endian UTF-8: \u4f60\u597d".encode() + b"\x00"
+        big_endian = b"\x00\x00\x00\x00" + len(text).to_bytes(4, "big") + text
+        assert decode(big_endian).data == text[:-1].decode()
+        assert decode(raw).data == "typed CDR"

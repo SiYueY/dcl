@@ -105,6 +105,14 @@ CdrEndianness OwnedPayload::endianness() const noexcept {
 
 namespace detail {
 
+Result<void> OwnedPayloadAccess::validate_header(ByteView bytes) {
+    std::uint16_t id = 0;
+    std::uint16_t options = 0;
+    DataRepresentation representation = DataRepresentation::Xcdr1;
+    CdrEndianness endian = CdrEndianness::Little;
+    return parse_encapsulation(bytes, id, options, representation, endian);
+}
+
 Result<OwnedPayload> OwnedPayloadAccess::create(
     ByteView bytes, const std::shared_ptr<dmw::impl::SerializedPayloadBudget>& pool) {
     std::uint16_t id = 0;

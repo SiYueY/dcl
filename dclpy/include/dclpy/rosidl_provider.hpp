@@ -87,6 +87,8 @@ public:
             if (length > std::numeric_limits<std::uint32_t>::max()) return false;
             payload->length = static_cast<std::uint32_t>(length);
             return true;
+        } catch (const std::bad_alloc&) {
+            throw;
         } catch (...) {
             return false;
         }
@@ -103,7 +105,14 @@ public:
                                      eprosima::fastcdr::Cdr::DDS_CDR);
 #endif
             cdr.read_encapsulation();
-            return callbacks_->cdr_deserialize(cdr, data);
+            if (!callbacks_->cdr_deserialize(cdr, data)) return false;
+#if FASTCDR_VERSION_MAJOR >= 2
+            return cdr.get_serialized_data_length() == payload->length;
+#else
+            return cdr.getSerializedDataLength() == payload->length;
+#endif
+        } catch (const std::bad_alloc&) {
+            throw;
         } catch (...) {
             return false;
         }

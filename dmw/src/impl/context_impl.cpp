@@ -1,5 +1,6 @@
 #include "impl/context_impl.hpp"
 #include "impl/message_type_access.hpp"
+#include "impl/temporary_sample.hpp"
 
 #include <cassert>
 #include <memory>
@@ -36,6 +37,37 @@
 namespace dmw {
 
 namespace {
+
+Result<void> decode_provider_sample(const MessageType& type, ByteView bytes, void* destination) {
+    if (bytes.size() > std::numeric_limits<std::uint32_t>::max())
+        return Result<void>::failure(
+            Error(ErrorCode::ResourceExhausted, "CDR payload length exceeds codec capacity"));
+    auto header = detail::OwnedPayloadAccess::validate_header(bytes);
+    if (!header) return header;
+    auto scratch = impl::TemporarySample::create(type);
+    if (!scratch) return Result<void>::failure(std::move(scratch.error()));
+    const auto& codec = impl::MessageTypeAccess::codec(type);
+    eprosima::fastrtps::rtps::SerializedPayload_t payload;
+    payload.data = const_cast<eprosima::fastrtps::rtps::octet*>(bytes.data());
+    payload.length = static_cast<std::uint32_t>(bytes.size());
+    payload.max_size = payload.length;
+    payload.encapsulation = static_cast<std::uint16_t>(
+        (static_cast<std::uint16_t>(bytes.data()[0]) << 8U) | bytes.data()[1]);
+    bool decoded = false;
+    try {
+        decoded = codec->deserialize(&payload, scratch.value().data());
+    } catch (const std::bad_alloc&) {
+        payload.data = nullptr;
+        throw;
+    } catch (...) {
+        decoded = false;
+    }
+    payload.data = nullptr;
+    if (!decoded)
+        return Result<void>::failure(
+            Error(ErrorCode::ProtocolFault, "MessageType deserialization failed"));
+    return scratch.value().commit_to(destination);
+}
 
 class ParticipantCreationGuard {
 public:
@@ -1128,6 +1160,10 @@ Result<SerializedSample> Context::Impl::serialize_message(
         return Result<SerializedSample>::failure(Error(
             ErrorCode::TypeMismatch, "TopicIdentity does not match MessageType wire type name"));
     }
+    if (!type.schema_digest()) {
+        return Result<SerializedSample>::failure(
+            Error(ErrorCode::Unsupported, "Typed CDR encoding requires a trusted schema digest"));
+    }
     const auto operation = context_->try_acquire_operation();
     if (!operation) {
         return Result<SerializedSample>::failure(
@@ -1191,8 +1227,7 @@ Result<SerializedSample> Context::Impl::serialize_message(
     return Result<SerializedSample>::success(detail::SerializedSampleAccess::create(
         type.identity(), topic, std::move(owned.value()), MessageInfo{}, std::move(digest)));
 } catch (const std::bad_alloc&) {
-    return Result<SerializedSample>::failure(
-        Error(ErrorCode::ResourceExhausted, "Cannot allocate serialized payload"));
+    throw;
 } catch (...) {
     return Result<SerializedSample>::failure(
         Error(ErrorCode::ProtocolFault, "Unexpected Provider serialization failure"));
@@ -1205,13 +1240,16 @@ Result<void> Context::Impl::deserialize_message(
             Error(ErrorCode::InvalidArgument, "Destination pointer must not be null"));
     }
     if (!sample.valid()) {
-        return Result<void>::failure(Error(
-            ErrorCode::InvalidArgument,
-            "SerializedSample must contain valid Data"));
+        return Result<void>::failure(
+            Error(ErrorCode::InvalidArgument, "SerializedSample must contain valid Data"));
     }
     if (sample.topic().wire_type_name != type.type_name()) {
-        return Result<void>::failure(Error(
-            ErrorCode::TypeMismatch, "Sample wire type name does not match MessageType"));
+        return Result<void>::failure(
+            Error(ErrorCode::TypeMismatch, "Sample wire type name does not match MessageType"));
+    }
+    if (!type.schema_digest() || !sample.provider_schema_digest()) {
+        return Result<void>::failure(
+            Error(ErrorCode::Unsupported, "Typed CDR decoding requires a trusted schema digest"));
     }
     const auto operation = context_->try_acquire_operation();
     if (!operation) {
@@ -1232,44 +1270,23 @@ Result<void> Context::Impl::deserialize_message(
                 ErrorCode::TypeMismatch,
                 "Cannot prove compatibility between sample and MessageType"));
         }
-    } else if (type.schema_digest() && sample.provider_schema_digest() &&
-               *type.schema_digest() != *sample.provider_schema_digest()) {
-        return Result<void>::failure(
-            Error(ErrorCode::TypeMismatch, "Sample provider schema digest disagrees with MessageType"));
+    } else if (
+        type.schema_digest() && sample.provider_schema_digest() &&
+        *type.schema_digest() != *sample.provider_schema_digest()) {
+        return Result<void>::failure(Error(
+            ErrorCode::TypeMismatch, "Sample provider schema digest disagrees with MessageType"));
     }
 
     const auto bytes = sample.payload().bytes();
     if (!bytes.valid() || bytes.size() < 4) {
         return Result<void>::failure(
-            Error(ErrorCode::InvalidArgument, "SerializedSample payload is invalid"));
+            Error(ErrorCode::ProtocolFault, "SerializedSample payload is truncated"));
     }
     if (bytes.size() > context_->effective_deployment().native_limits.max_serialized_bytes) {
         return Result<void>::failure(
             Error(ErrorCode::ResourceExhausted, "Sample payload exceeds native payload limit"));
     }
-    const auto& codec = impl::MessageTypeAccess::codec(type);
-    eprosima::fastrtps::rtps::SerializedPayload_t payload;
-    payload.data = const_cast<eprosima::fastrtps::rtps::octet*>(bytes.data());
-    payload.length = static_cast<std::uint32_t>(bytes.size());
-    payload.max_size = static_cast<std::uint32_t>(bytes.size());
-    payload.encapsulation =
-        static_cast<std::uint16_t>((static_cast<std::uint16_t>(bytes.data()[0]) << 8U) |
-                                   bytes.data()[1]);
-    bool ok = false;
-    try {
-        ok = codec->deserialize(&payload, destination);
-    } catch (const std::bad_alloc&) {
-        payload.data = nullptr;
-        throw;
-    } catch (...) {
-        ok = false;
-    }
-    payload.data = nullptr;
-    if (!ok) {
-        return Result<void>::failure(
-            Error(ErrorCode::ProtocolFault, "MessageType deserialization failed"));
-    }
-    return Result<void>::success();
+    return decode_provider_sample(type, bytes, destination);
 }
 
 Result<void> Context::Impl::deserialize_message(
@@ -1283,13 +1300,19 @@ Result<void> Context::Impl::deserialize_message(
         return Result<void>::failure(Error(
             ErrorCode::TypeMismatch, "TopicIdentity does not match MessageType wire type name"));
     }
-    if (!cdr.valid() || cdr.size() < 4) {
+    if (!cdr.valid()) {
         return Result<void>::failure(
-            Error(ErrorCode::InvalidArgument, "CDR payload is empty or truncated"));
+            Error(ErrorCode::InvalidArgument, "CDR payload pointer is invalid"));
+    }
+    if (cdr.size() < 4) {
+        return Result<void>::failure(Error(ErrorCode::ProtocolFault, "CDR payload is truncated"));
     }
     const auto expected_digest = type.schema_digest();
-    if (recorded_schema_digest.empty() || !expected_digest ||
-        *expected_digest != recorded_schema_digest) {
+    if (recorded_schema_digest.empty() || !expected_digest) {
+        return Result<void>::failure(
+            Error(ErrorCode::Unsupported, "Typed CDR decoding requires a trusted schema digest"));
+    }
+    if (*expected_digest != recorded_schema_digest) {
         return Result<void>::failure(Error(
             ErrorCode::TypeMismatch,
             "Recorded schema digest does not match MessageType schema_digest"));
@@ -1302,29 +1325,7 @@ Result<void> Context::Impl::deserialize_message(
         return Result<void>::failure(
             Error(ErrorCode::ResourceExhausted, "CDR payload exceeds native payload limit"));
     }
-    const auto& codec = impl::MessageTypeAccess::codec(type);
-    eprosima::fastrtps::rtps::SerializedPayload_t payload;
-    payload.data = const_cast<eprosima::fastrtps::rtps::octet*>(cdr.data());
-    payload.length = static_cast<std::uint32_t>(cdr.size());
-    payload.max_size = static_cast<std::uint32_t>(cdr.size());
-    payload.encapsulation =
-        static_cast<std::uint16_t>((static_cast<std::uint16_t>(cdr.data()[0]) << 8U) |
-                                   cdr.data()[1]);
-    bool ok = false;
-    try {
-        ok = codec->deserialize(&payload, destination);
-    } catch (const std::bad_alloc&) {
-        payload.data = nullptr;
-        throw;
-    } catch (...) {
-        ok = false;
-    }
-    payload.data = nullptr;
-    if (!ok) {
-        return Result<void>::failure(
-            Error(ErrorCode::ProtocolFault, "MessageType deserialization failed"));
-    }
-    return Result<void>::success();
+    return decode_provider_sample(type, cdr, destination);
 }
 
 Result<OwnedPayload> Context::Impl::make_owned_payload(ByteView serialized_payload) {
@@ -1333,8 +1334,7 @@ Result<OwnedPayload> Context::Impl::make_owned_payload(ByteView serialized_paylo
         return Result<OwnedPayload>::failure(
             Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
-    return detail::OwnedPayloadAccess::create(
-        serialized_payload, context_->payload_budget());
+    return detail::OwnedPayloadAccess::create(serialized_payload, context_->payload_budget());
 }
 
 }  // namespace dmw

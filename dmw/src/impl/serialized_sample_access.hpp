@@ -19,6 +19,8 @@ namespace dmw::detail {
 
 class OwnedPayloadAccess {
 public:
+    static Result<void> validate_header(ByteView bytes);
+
     static Result<OwnedPayload>
     create(ByteView bytes, const std::shared_ptr<dmw::impl::SerializedPayloadBudget> &pool);
 
