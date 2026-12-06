@@ -124,7 +124,7 @@ def test_status_owned_storage_release_retries_without_using_control_reserve():
             reserved_control_operations=2, max_pending_operations=8,
             max_pending_operations_per_entity=4, max_sample_bytes=64,
             max_owned_payload_bytes=256, reserved_control_payload_bytes=128,
-            max_control_sample_bytes=64, max_goal_storage_bytes=128,
+            max_control_sample_bytes=64, max_goal_records=1, max_goal_storage_bytes=128,
             max_goal_storage_bytes_per_server=64,
         )
         context = Context(domain_id=225, resource_policy=policy)

@@ -454,6 +454,8 @@ class ActionServer(Entity):
         if type(result_timeout_sec) not in (int, float) or result_timeout_sec < 0:
             raise InvalidArgumentError("result_timeout_sec must be non-negative")
         node._check_open()
+        node.context._bindings.validate_action(action_type)
+        self._validate_control_envelopes(node.context, action_type)
         self.action_type, self.action_name = action_type, action_name
         self._native = _native._ActionServer(
             node._native, node.context._bindings, action_type, action_name,
@@ -475,6 +477,26 @@ class ActionServer(Entity):
         self._status_retry_capacity = False
         self._status_work_pin = None
         node._add_entity(self)
+
+    @staticmethod
+    def _validate_control_envelopes(context: Any, action_type: type) -> None:
+        from action_msgs_dclpy.msg import GoalStatus
+
+        policy = context._resource_policy
+        measure = context._bindings.measure
+        cancel_type = action_type.Impl.CancelGoalService.Response
+        status_type = action_type.Impl.GoalStatusMessage
+        cancel, status = cancel_type(), status_type()
+        cancel_base, status_base = measure(cancel_type, cancel), measure(status_type, status)
+        item = GoalStatus()
+        cancel.goals_canceling = [item.goal_info]
+        status.status_list = [item]
+        envelopes = (
+            cancel_base + (measure(cancel_type, cancel) - cancel_base) * policy.max_goal_records,
+            status_base + (measure(status_type, status) - status_base) * policy.max_goal_records,
+        )
+        if max(envelopes) > policy.max_control_sample_bytes:
+            raise InvalidArgumentError("max_goal_records exceeds the Cancel/Status control envelope limit")
 
     @staticmethod
     def _uuid_from_goal(message: Any) -> uuid.UUID | None:

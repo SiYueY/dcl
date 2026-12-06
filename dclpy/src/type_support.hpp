@@ -69,6 +69,7 @@ public:
     std::size_t measure() const;
     OwnedSample clone() const;
     // Both entry points require the GIL; clone(), measure(), and destruction do not.
+    static std::size_t measure_python(const std::shared_ptr<const MessageBindingHandle>&, pybind11::handle);
     static OwnedSample freeze(std::shared_ptr<const MessageBindingHandle>, pybind11::handle,
                               PayloadClass kind = PayloadClass::Ordinary);
     pybind11::object materialize() const;

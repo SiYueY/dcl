@@ -115,7 +115,8 @@ OwnedSample OwnedSample::clone() const {
     return OwnedSample(binding_, clone, std::move(lease), kind_);
 }
 
-OwnedSample OwnedSample::freeze(std::shared_ptr<const MessageBindingHandle> handle, py::handle message, PayloadClass kind) {
+std::size_t OwnedSample::measure_python(const std::shared_ptr<const MessageBindingHandle>& handle,
+                                       py::handle message) {
     check_gil();
     if (!handle->binding->is_instance(message.ptr()))
         throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::TypeMismatch, "Message has the wrong generated type"));
@@ -125,6 +126,13 @@ OwnedSample OwnedSample::freeze(std::shared_ptr<const MessageBindingHandle> hand
     std::size_t bytes = 0;
     if (!handle->binding->measure_sample(source, &bytes, &error) ||
         error.code != DclpyBindingErrorCodeV1::None) adapter_failure(error);
+    return bytes;
+}
+
+OwnedSample OwnedSample::freeze(std::shared_ptr<const MessageBindingHandle> handle, py::handle message, PayloadClass kind) {
+    const auto bytes = measure_python(handle, message);
+    auto* source = handle->binding->sample_ptr(message.ptr());
+    DclpyBindingErrorV1 error{};
     auto lease = OwnedSampleBudget::reserve(handle->budget, bytes, kind);
     auto* sample = handle->binding->clone_sample(source, &error);
     if (!sample || error.code != DclpyBindingErrorCodeV1::None) {
@@ -324,6 +332,9 @@ void bind_type_support(py::module_& module) {
             const auto* b = self.action(type);
             if (!b->schema_digest) return py::none();
             return py::str(b->schema_digest);
+        })
+        .def("measure", [](BindingRegistry& self, py::handle type, py::handle value) {
+            return OwnedSample::measure_python(self.message(type), value);
         })
         .def("snapshot", [](BindingRegistry& self, py::handle type, py::handle value) {
             auto wrapper = py::cast(OwnedSample{});
