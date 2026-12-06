@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -53,9 +54,24 @@ public:
         std::size_t bytes() const noexcept { return bytes_; }
         PayloadClass kind() const noexcept { return kind_; }
         const std::shared_ptr<OwnedSampleBudget>& owner() const noexcept { return owner_; }
+        void shrink(std::size_t bytes) {
+            if (!owner_ || bytes > bytes_) throw std::logic_error("Invalid receive reservation shrink");
+            std::shared_ptr<const std::function<void()>> wake;
+            {
+                std::lock_guard lock(owner_->mutex_);
+                const auto difference = bytes_ - bytes;
+                owner_->used_ -= difference;
+                if (kind_ == PayloadClass::Ordinary) owner_->ordinary_used_ -= difference;
+                if (kind_ == PayloadClass::CancelControl) owner_->cancel_used_ -= difference;
+                bytes_ = bytes;
+                wake = owner_->wake_;
+            }
+            if (wake) (*wake)();
+        }
         void release() noexcept {
             if (!owner_)
                 return;
+            std::shared_ptr<const std::function<void()>> wake;
             {
                 std::lock_guard lock(owner_->mutex_);
                 owner_->used_ -= bytes_;
@@ -63,9 +79,11 @@ public:
                     owner_->ordinary_used_ -= bytes_;
                 if (kind_ == PayloadClass::CancelControl)
                     owner_->cancel_used_ -= bytes_;
+                wake = owner_->wake_;
             }
             owner_.reset();
             bytes_ = 0;
+            if (wake) (*wake)();
         }
 
     private:
@@ -103,15 +121,31 @@ public:
 
     std::array<std::size_t, 4> snapshot() const noexcept {
         std::lock_guard lock(mutex_);
-        return {used_, high_watermark_, rejects_, 0};
+        return {used_, high_watermark_, rejects_, drops_};
     }
     std::size_t max_sample() const noexcept { return single_; }
     std::size_t max_control_sample() const noexcept { return control_single_; }
+    bool available(std::size_t bytes, PayloadClass kind = PayloadClass::Ordinary) const noexcept {
+        std::lock_guard lock(mutex_);
+        const auto single = kind == PayloadClass::Ordinary ? single_ : control_single_;
+        return bytes <= single && bytes <= total_ - used_ &&
+               (kind != PayloadClass::Ordinary || bytes <= total_ - control_ - ordinary_used_) &&
+               (kind == PayloadClass::CancelControl || bytes <= total_ - cancel_ - (used_ - cancel_used_));
+    }
+    void set_wake(std::shared_ptr<const std::function<void()>> wake) {
+        std::lock_guard lock(mutex_);
+        wake_ = std::move(wake);
+    }
+    void record_drop() noexcept {
+        std::lock_guard lock(mutex_);
+        if (drops_ != std::numeric_limits<std::size_t>::max()) ++drops_;
+    }
 
 private:
     const std::size_t single_, total_, control_, control_single_, cancel_;
     mutable std::mutex mutex_;
-    std::size_t used_{0}, ordinary_used_{0}, cancel_used_{0}, high_watermark_{0}, rejects_{0};
+    std::size_t used_{0}, ordinary_used_{0}, cancel_used_{0}, high_watermark_{0}, rejects_{0}, drops_{0};
+    std::shared_ptr<const std::function<void()>> wake_;
 };
 } // namespace dclpy
 #endif // DCLPY_OWNED_SAMPLE_BUDGET_HPP_

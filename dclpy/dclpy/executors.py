@@ -17,10 +17,12 @@ from .exceptions import (
     BusyError,
     ContextShutdownError,
     DclpyTimeoutError,
+    EntityClosedError,
     ExecutorStoppedError,
     InvalidStateError,
     NotRegisteredError,
     ProtocolFaultError,
+    ResourceExhaustedError,
 )
 from .future import Future
 
@@ -199,6 +201,18 @@ class SingleThreadedExecutor:
             record = self._records.get(entity)
             if record is None or record.registration is not None:
                 return
+            if entity._dispatch_kind == "service":
+                self._ensure_route()
+                completion = _native._Completion()
+                completion.attachment_generation = record.generation
+                completion.entity_id = entity._native.entity_id
+                try:
+                    if not self._dispatcher.service_receive_available(self._port, completion, entity._native):
+                        return
+                except (EntityClosedError, ContextShutdownError):
+                    if entity._closing or not self.context.ok():
+                        return
+                    raise
             token = self._wait_set.add(entity._native, record.generation)
             record.registration = token
             self._registrations[token] = record
@@ -545,6 +559,11 @@ class SingleThreadedExecutor:
         for server in action_servers:
             server._refresh_interest()
             server._flush_status()
+        with self._lock:
+            services = tuple(record.entity for record in self._records.values()
+                             if record.registration is None and record.entity._dispatch_kind == "service")
+        for service in services:
+            self._restore_registration(service)
         for record in closing:
             with self._lock:
                 if record.registration is not None:
@@ -616,15 +635,26 @@ class SingleThreadedExecutor:
                         completion = _native._Completion()
                         completion.attachment_generation = record.generation
                         completion.entity_id = record.entity._native.entity_id
-                        work = _native._ServiceRequestWork(self._dispatcher, self._port,
-                                                           completion, record.entity._native)
+                        try:
+                            work = _native._ServiceRequestWork(self._dispatcher, self._port,
+                                                               completion, record.entity._native)
+                        except ResourceExhaustedError:
+                            self._suspend_registration(record.entity)
+                            continue
+                        except (EntityClosedError, ContextShutdownError, InvalidStateError):
+                            if (record.entity._closing or not self.context.ok() or
+                                    self.state is not ExecutorState.RUNNING):
+                                continue
+                            raise
                         try:
                             request = work.receive(record.entity._native, ready.pin)
                             if request is not None:
                                 response = record.entity.service_type.Response()
                                 record.entity._invoke_sync(request, response, work)
                         finally:
+                            request = None
                             work.release()
+                            work = None
                         continue
                     message = record.entity._take(ready.pin)
                     if message is None or not self.context.ok() or record.entity._closing:

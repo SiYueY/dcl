@@ -79,6 +79,8 @@ void bind_native_io(py::module_ &module) {
              if (!unwrap(typed->lease->read_request(sample, request_id)))
                return py::none();
              work.accepted(request_id);
+             if (!work.received_size(OwnedSample::measure_python(service.type()->request, object)))
+               return py::none();  // The same accepted work sends explicit discard.
              return object;
            });
   py::class_<ClientRequestWork, std::shared_ptr<ClientRequestWork>>(
@@ -206,7 +208,12 @@ void bind_native_io(py::module_ &module) {
       .def_property_readonly("executor_id", &CompletionPort::id);
   py::class_<NativeIoDispatcher, std::shared_ptr<NativeIoDispatcher>>(
       module, "_NativeIoDispatcher")
-      .def(py::init<std::shared_ptr<NativeContext>, std::size_t, std::size_t, std::size_t>(),
+      .def(py::init([](std::shared_ptr<NativeContext> context, std::size_t total,
+                       std::size_t control, std::size_t cancel) {
+        auto dispatcher = std::make_shared<NativeIoDispatcher>(context, total, control, cancel);
+        dispatcher->connect_budget_wake();
+        return dispatcher;
+      }),
            py::arg("context"), py::arg("total") = 256, py::arg("control") = 32, py::arg("cancel") = 8,
            py::call_guard<py::gil_scoped_release>())
       .def("operation_reservation", &NativeIoDispatcher::operation_reservation,
@@ -215,6 +222,13 @@ void bind_native_io(py::module_ &module) {
            py::call_guard<py::gil_scoped_release>())
       .def("available", &NativeIoDispatcher::available,
            py::call_guard<py::gil_scoped_release>())
+      .def("service_receive_available", [](NativeIoDispatcher& self,
+            const std::shared_ptr<CompletionPort>& port, CompletionRecord record, NativeService& service) {
+        auto admission = service.backing()->operation();
+        record.kind = NativeJobKind::ServiceResponse;
+        return self.available(port, record, false) &&
+               service.type()->request->budget->available(service.type()->request->budget->max_sample());
+      }, py::call_guard<py::gil_scoped_release>())
       .def("snapshot", &NativeIoDispatcher::snapshot,
            py::call_guard<py::gil_scoped_release>())
       .def("open_route", &NativeIoDispatcher::open_route,

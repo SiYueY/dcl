@@ -121,6 +121,7 @@ private:
 
 class NativeIoDispatcher {
 public:
+  void connect_budget_wake();
   explicit NativeIoDispatcher(std::shared_ptr<NativeContext>, std::size_t total = 256,
                               std::size_t control = 32, std::size_t cancel = 8);
   ~NativeIoDispatcher() noexcept;
@@ -161,6 +162,14 @@ public:
   void wake_routes();
 
 private:
+  struct ResourceWakeState {
+    explicit ResourceWakeState(NativeIoDispatcher* value) : owner(value) {}
+    void notify() noexcept;
+    void disconnect() noexcept;
+    std::mutex mutex;
+    NativeIoDispatcher* owner;
+  };
+  std::shared_ptr<ResourceWakeState> resource_wake_;
   enum class SlotState {
     Free,
     PinnedIdle,

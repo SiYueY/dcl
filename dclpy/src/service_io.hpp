@@ -107,8 +107,9 @@ class ServiceRequestWork {
 public:
     ServiceRequestWork(std::shared_ptr<NativeIoDispatcher> dispatcher, std::shared_ptr<CompletionPort> port,
                        CompletionRecord record, NativeService& service)
-    : dispatcher_(std::move(dispatcher)), job_(std::make_shared<ServiceDeliveryJob>(
-          service.backing()->work(), service.type())) {
+    : dispatcher_(std::move(dispatcher)), job_(make_job(service)),
+      receive_(OwnedSampleBudget::reserve(service.type()->request->budget,
+                                         service.type()->request->budget->max_sample())) {
         record.kind = NativeJobKind::ServiceResponse;
         ticket_ = dispatcher_->reserve(port, record, false);
         try { dispatcher_->install(ticket_, job_); }
@@ -122,6 +123,14 @@ public:
         }
     }
     std::size_t ticket() const noexcept { return ticket_; }
+    bool received_size(std::size_t bytes) {
+        if (bytes > receive_.bytes()) {
+            receive_.owner()->record_drop();
+            return false;
+        }
+        receive_.shrink(bytes);
+        return true;
+    }
     void validate_take(NativeService& service) {
         std::lock_guard lock(mutex_);
         if (accepted_ || submitted_ || !job_)
@@ -163,6 +172,10 @@ public:
     }
 
 private:
+    static std::shared_ptr<ServiceDeliveryJob> make_job(NativeService& service) {
+        auto lease = service.backing()->work();
+        return std::make_shared<ServiceDeliveryJob>(std::move(lease), service.type());
+    }
     void submit_discard() {
         if (submitted_) return;
         if (!accepted_)
@@ -173,6 +186,7 @@ private:
     }
     std::shared_ptr<NativeIoDispatcher> dispatcher_;
     std::shared_ptr<ServiceDeliveryJob> job_;
+    OwnedSampleBudget::Lease receive_;
     std::size_t ticket_{0};
     std::mutex mutex_;
     bool accepted_{false}, submitted_{false};

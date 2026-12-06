@@ -12,7 +12,9 @@ from typing import Any
 from . import _dclpy as _native
 from .context import Context, ResourceKind, _timeout
 from .exceptions import (
+    ContextShutdownError,
     DclpyTimeoutError,
+    EntityClosedError,
     InvalidArgumentError,
     InvalidStateError,
     ResourceExhaustedError,
@@ -162,11 +164,11 @@ class AsyncIOExecutor(SingleThreadedExecutor):
                         isinstance(entity._native, _native._Waitable) and
                         entity._dispatch_kind != "action_server" and
                         self._has_task_capacity(entity, "service" if entity._dispatch_kind == "service" else "general")):
-                    token = self._wait_set.add(entity._native, record.generation)
-                    record.registration = token
-                    self._registrations[token] = record
+                    self._restore_registration(entity)
 
     def _restore_registration(self, entity: Any) -> None:
+        if entity._dispatch_kind == "service" and not self._has_task_capacity(entity, "service"):
+            return
         super()._restore_registration(entity)
 
     def _control(self) -> None:
@@ -364,28 +366,41 @@ class AsyncIOExecutor(SingleThreadedExecutor):
                 if not self._has_task_capacity(entity, kind):
                     self._pause_registration(record)
                     continue
-                key = self._task_key(entity, kind)
-                if kind == "service":
-                    self._ensure_route()
-                    completion = _native._Completion()
-                    completion.attachment_generation = record.generation
-                    completion.entity_id = entity._native.entity_id
-                    lease = _native._ServiceRequestWork(self._dispatcher, self._port,
-                                                        completion, entity._native)
-                else:
-                    lease = entity._native.work_lease()
-                key = self._acquire_task_slot(entity, kind)
+                lease = key = None
                 accepted = False
                 try:
+                    if kind == "service":
+                        self._ensure_route()
+                        completion = _native._Completion()
+                        completion.attachment_generation = record.generation
+                        completion.entity_id = entity._native.entity_id
+                        try:
+                            lease = _native._ServiceRequestWork(self._dispatcher, self._port,
+                                                                completion, entity._native)
+                        except ResourceExhaustedError:
+                            self._pause_registration(record)
+                            continue
+                        except (EntityClosedError, ContextShutdownError, InvalidStateError):
+                            if (entity._closing or not self.context.ok() or
+                                    self.state is not ExecutorState.RUNNING):
+                                continue
+                            raise
+                    else:
+                        lease = entity._native.work_lease()
+                    key = self._acquire_task_slot(entity, kind)
                     message = (lease.receive(entity._native, ready.pin)
                                if kind == "service" else entity._take(ready.pin))
                     if message is not None:
                         self._create_callback_task(entity, message, lease, kind)
                         accepted = True
                 finally:
+                    message = None
                     if not accepted:
-                        self._release_task_slot(key)
-                        lease.release()
+                        if key is not None:
+                            self._release_task_slot(key)
+                        if lease is not None:
+                            lease.release()
+                    lease = None
                 if not self._has_task_capacity(entity, kind):
                     self._pause_registration(record)
         except BaseException as error:

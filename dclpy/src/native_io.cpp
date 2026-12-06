@@ -51,6 +51,7 @@ try : context_(std::move(context)), slots_(validated_capacity(total, control, ca
       control_queue_{total, total}, user_queue_{total, total} {
     if (!context_) failure(dmw::ErrorCode::InvalidArgument, "Missing dispatcher Context");
     auto admission = context_->operation();
+    resource_wake_ = std::make_shared<ResourceWakeState>(this);
     worker_ = std::thread([this] { worker(); });
 } catch (const std::bad_alloc&) {
     failure(dmw::ErrorCode::ResourceExhausted, "Native I/O slot allocation failed");
@@ -58,12 +59,32 @@ try : context_(std::move(context)), slots_(validated_capacity(total, control, ca
     failure(dmw::ErrorCode::ResourceExhausted, "Native I/O capacity is not representable");
 }
 NativeIoDispatcher::~NativeIoDispatcher() noexcept {
+    resource_wake_->disconnect();
     {
         std::lock_guard lock(mutex_);
         stopping_ = true;
     }
     wake_.notify_all();
     if (worker_.joinable()) worker_.join();
+}
+
+void NativeIoDispatcher::ResourceWakeState::notify() noexcept {
+    std::lock_guard lock(mutex);
+    if (owner) {
+        try { owner->wake_routes(); } catch (...) {}
+    }
+}
+void NativeIoDispatcher::ResourceWakeState::disconnect() noexcept {
+    std::lock_guard lock(mutex);
+    owner = nullptr;
+}
+void NativeIoDispatcher::connect_budget_wake() {
+    // Borrow only while this state lock protects the dispatcher lifetime.
+    // A weak_ptr.lock() callback could become its last owner on the native
+    // worker and destroy/join that very worker from inside a sample release.
+    auto signal = resource_wake_;
+    context_->sample_budget()->set_wake(std::make_shared<const std::function<void()>>(
+        [signal]() noexcept { signal->notify(); }));
 }
 
 void NativeIoDispatcher::validate_route(const std::shared_ptr<CompletionPort>& port) {

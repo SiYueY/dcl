@@ -112,6 +112,24 @@ int main() {
     for (auto &contender : contenders)
         contender.get();
     assert(budget->snapshot()[0] == 0);
+    {
+        unsigned notifications = 0;
+        std::weak_ptr<OwnedSampleBudget> weak = budget;
+        budget->set_wake(std::make_shared<const std::function<void()>>([weak, &notifications] {
+            ++notifications;
+            // Reentrant inspection proves notification is outside quota locks.
+            if (const auto pool = weak.lock()) (void)pool->snapshot();
+        }));
+        auto receive = OwnedSampleBudget::reserve(budget, 64);
+        assert(budget->available(64));
+        receive.shrink(16);
+        assert(budget->snapshot()[0] == 16 && notifications == 1);
+        receive.release();
+        assert(budget->snapshot()[0] == 0 && notifications == 2);
+        budget->record_drop();
+        assert(budget->snapshot()[3] == 1);
+        budget->set_wake({});
+    }
     auto survivor = OwnedSampleBudget::reserve(budget, 64);
     std::weak_ptr<OwnedSampleBudget> remaining = budget;
     budget.reset();

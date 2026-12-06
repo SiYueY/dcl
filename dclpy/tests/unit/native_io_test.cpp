@@ -109,8 +109,30 @@ int main() {
     dmw::ContextOptions options;
     options.domain_id = 208;
     auto context = std::make_shared<NativeContext>(options);
+    {
+        auto late = OwnedSampleBudget::reserve(context->sample_budget(), 1);
+        {
+            NativeIoDispatcher transient(context);
+            transient.connect_budget_wake();
+        }
+        // A retained sample may release after its dispatcher has disappeared.
+        late.release();
+        assert(context->sample_budget()->snapshot()[0] == 0);
+    }
+    for (unsigned iteration = 0; iteration < 100; ++iteration) {
+        auto transient = std::make_unique<NativeIoDispatcher>(context);
+        transient->connect_budget_wake();
+        auto bytes = OwnedSampleBudget::reserve(context->sample_budget(), 1);
+        std::thread releasing([lease = std::move(bytes)]() mutable { lease.release(); });
+        // Wake notification borrows the dispatcher, so racing its last owner
+        // cannot cause UAF or move destruction/self-join onto the worker.
+        transient.reset();
+        releasing.join();
+        assert(context->sample_budget()->snapshot()[0] == 0);
+    }
     auto wait_set = std::make_shared<NativeWaitSet>(context);
     NativeIoDispatcher dispatcher(context);
+    dispatcher.connect_budget_wake();
     auto port = dispatcher.open_route(wait_set);
     CompletionRecord record;
     record.attachment_generation = 71;
