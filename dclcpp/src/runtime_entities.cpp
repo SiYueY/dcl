@@ -7,6 +7,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -85,16 +86,7 @@ struct SubscriptionPayload {
     std::uint64_t binding_id{0};
 };
 
-struct GenericPubPayload {
-    std::shared_ptr<NodeBacking> node;
-    std::unique_ptr<dmw::GenericPublisher> dmw_pub;
-};
 
-struct GenericSubPayload {
-    std::shared_ptr<NodeBacking> node;
-    std::unique_ptr<dmw::GenericSubscriber> dmw_sub;
-    std::uint64_t binding_id{0};
-};
 
 struct ClientPayload {
     struct PendingCall {
@@ -147,6 +139,7 @@ struct ActionServerPayload {
 struct InterfaceRegistry {
     std::mutex mutex;
     std::map<std::string, InterfaceInfo> entries;
+    std::set<std::string> conflicts;
 };
 
 InterfaceRegistry& interface_registry() {
@@ -477,117 +470,15 @@ Result<std::shared_ptr<TimeJumpEvent>> Node::create_time_jump_event(JumpCallback
     return Result<std::shared_ptr<TimeJumpEvent>>::success(std::move(facade));
 }
 
-// ---------------- GenericPublisher / GenericSubscription / Interface Registry ----------------
-
-Result<void> GenericPublisher::publish(const SerializedSample& sample) {
-    auto p = payload_of<GenericPubPayload>(*this);
-    if (!p || !p->dmw_pub) {
-        return Result<void>::failure(
-            Error(ErrorCode::ParentDestroyed, "GenericPublisher is closed"));
-    }
-    return p->dmw_pub->write(sample);
-}
-
-Result<Qos> GenericPublisher::actual_qos() const {
-    auto p = payload_of<GenericPubPayload>(*this);
-    if (!p || !p->dmw_pub) {
-        return Result<Qos>::failure(
-            Error(ErrorCode::ParentDestroyed, "GenericPublisher is closed"));
-    }
-    return p->dmw_pub->actual_qos();
-}
-
-Result<Qos> GenericSubscription::actual_qos() const {
-    auto p = payload_of<GenericSubPayload>(*this);
-    if (!p || !p->dmw_sub) {
-        return Result<Qos>::failure(
-            Error(ErrorCode::ParentDestroyed, "GenericSubscription is closed"));
-    }
-    return p->dmw_sub->actual_qos();
-}
-
-Result<std::shared_ptr<GenericPublisher>> Node::create_generic_publisher(
-    std::string_view topic_name, const RuntimeType& runtime_type, const Qos& qos) {
-    auto nb = NodeAccess::backing(*this);
-    if (!nb || is_closed() || !nb->dmw_node) {
-        return Result<std::shared_ptr<GenericPublisher>>::failure(
-            Error(ErrorCode::ParentDestroyed, "Node is closed"));
-    }
-    auto gpub = nb->dmw_node->create_generic_publisher(runtime_type, topic_name, qos);
-    if (!gpub) {
-        return Result<std::shared_ptr<GenericPublisher>>::failure(std::move(gpub.error()));
-    }
-    auto p = std::make_shared<GenericPubPayload>();
-    p->node = nb;
-    p->dmw_pub = std::move(gpub.value());
-
-    auto eb = std::make_shared<EntityBacking>();
-    eb->context = nb->context;
-    eb->payload = p;
-    nb->context->register_entity(eb);
-    nb->register_child(eb);
-    eb->on_close = [p]() { p->dmw_pub.reset(); };
-
-    auto facade = std::shared_ptr<GenericPublisher>(new GenericPublisher());
-    EntityAccess::set(*facade, std::move(eb));
-    return Result<std::shared_ptr<GenericPublisher>>::success(std::move(facade));
-}
-
-Result<std::shared_ptr<GenericSubscription>> Node::create_generic_subscription(
-    std::string_view topic_name, const RuntimeType& runtime_type, const Qos& qos,
-    std::function<void(std::shared_ptr<const SerializedSample>)> callback) {
-    auto nb = NodeAccess::backing(*this);
-    if (!nb || is_closed() || !nb->dmw_node) {
-        return Result<std::shared_ptr<GenericSubscription>>::failure(
-            Error(ErrorCode::ParentDestroyed, "Node is closed"));
-    }
-    if (!callback) {
-        return Result<std::shared_ptr<GenericSubscription>>::failure(
-            Error(ErrorCode::InvalidArgument, "GenericSubscription callback must not be empty"));
-    }
-    auto gsub = nb->dmw_node->create_generic_subscriber(runtime_type, topic_name, qos);
-    if (!gsub) {
-        return Result<std::shared_ptr<GenericSubscription>>::failure(std::move(gsub.error()));
-    }
-
-    auto p = std::make_shared<GenericSubPayload>();
-    p->node = nb;
-    p->dmw_sub = std::move(gsub.value());
-    p->binding_id = g_next_binding_id.fetch_add(1, std::memory_order_relaxed);
-
-    auto eb = std::make_shared<EntityBacking>();
-    eb->context = nb->context;
-    eb->payload = p;
-    nb->context->register_entity(eb);
-    nb->register_child(eb);
-
-    auto wb = std::make_shared<WaitableBinding>();
-    wb->binding_id = p->binding_id;
-    wb->node_id = nb->node_id;
-    wb->attach_fn = [p](dmw::WaitSet& ws) { return ws.add(*p->dmw_sub); };
-    wb->dispatch_fn = [p, cb = std::move(callback)]() {
-        if (!p->dmw_sub) return;
-        auto sample = std::make_shared<SerializedSample>();
-        auto read_res = p->dmw_sub->read(*sample);
-        if (read_res && read_res.value()) {
-            cb(std::move(sample));
-        }
-    };
-    nb->register_waitable(wb);
-
-    eb->on_close = [p]() {
-        if (p->node) p->node->unregister_waitable(p->binding_id);
-        p->dmw_sub.reset();
-    };
-
-    auto facade = std::shared_ptr<GenericSubscription>(new GenericSubscription());
-    EntityAccess::set(*facade, std::move(eb));
-    return Result<std::shared_ptr<GenericSubscription>>::success(std::move(facade));
-}
+// Registered Provider enumeration.
 
 Result<std::vector<InterfaceInfo>> list_interfaces() {
     auto& reg = interface_registry();
     std::lock_guard<std::mutex> lock(reg.mutex);
+    if (!reg.conflicts.empty()) {
+        return Result<std::vector<InterfaceInfo>>::failure(
+            Error(ErrorCode::TypeMismatch, "Conflicting linked interface Providers"));
+    }
     std::vector<InterfaceInfo> out;
     out.reserve(reg.entries.size());
     for (const auto& [_, info] : reg.entries) out.push_back(info);
@@ -601,6 +492,10 @@ Result<InterfaceInfo> describe_interface(std::string_view canonical_name) {
     if (it == reg.entries.end()) {
         return Result<InterfaceInfo>::failure(
             Error(ErrorCode::NotFound, "Interface provider is not registered"));
+    }
+    if (reg.conflicts.count(it->first)) {
+        return Result<InterfaceInfo>::failure(
+            Error(ErrorCode::TypeMismatch, "Conflicting linked interface Providers"));
     }
     return Result<InterfaceInfo>::success(it->second);
 }
@@ -1362,7 +1257,9 @@ void register_parameter_type_support_provider(ParameterTypeSupportProvider provi
 
 void register_interface_provider(
     std::string canonical_name, int kind, std::string provider_id,
-    std::optional<std::string> schema_digest) {
+    std::optional<std::string> schema_digest, std::optional<std::string> wire_type_name,
+    std::optional<std::string> schema_name, std::optional<std::string> schema_encoding,
+    std::optional<std::string> schema_text) {
     auto& reg = interface_registry();
     std::lock_guard<std::mutex> lock(reg.mutex);
     InterfaceInfo info;
@@ -1370,7 +1267,22 @@ void register_interface_provider(
     info.kind = static_cast<InterfaceKind>(kind);
     info.provider_id = std::move(provider_id);
     info.schema_digest = std::move(schema_digest);
-    reg.entries[std::move(canonical_name)] = std::move(info);
+    info.wire_type_name = std::move(wire_type_name);
+    info.schema_name = std::move(schema_name);
+    info.schema_encoding = std::move(schema_encoding);
+    info.schema_text = std::move(schema_text);
+    const auto existing = reg.entries.find(canonical_name);
+    if (existing != reg.entries.end()) {
+        const auto& previous = existing->second;
+        if (previous.kind != info.kind || previous.provider_id != info.provider_id ||
+            previous.schema_digest != info.schema_digest || previous.wire_type_name != info.wire_type_name ||
+            previous.schema_name != info.schema_name || previous.schema_encoding != info.schema_encoding ||
+            previous.schema_text != info.schema_text) {
+            reg.conflicts.insert(canonical_name);
+        }
+        return;
+    }
+    reg.entries.emplace(std::move(canonical_name), std::move(info));
 }
 
 static Result<std::shared_ptr<Event>> wrap_dmw_event(

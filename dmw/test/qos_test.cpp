@@ -175,19 +175,19 @@ int main() {
 
     auto limited = ros_writer.value();
     dmw::NativeResourceLimits limits;
-    assert(dmw::impl::apply_history_count_limits(limited, limits, false));
+    assert(dmw::impl::apply_history_count_limits(limited, limits));
     assert(limited.resource_limits().max_instances == 1);
     assert(limited.resource_limits().max_samples == 10);
     assert(limited.resource_limits().max_samples_per_instance == 10);
     assert(limited.resource_limits().allocated_samples == 10);
     assert(limited.resource_limits().extra_samples == 1);
     limits.max_samples = 9;
-    assert(!dmw::impl::apply_history_count_limits(limited, limits, false));
+    assert(!dmw::impl::apply_history_count_limits(limited, limits));
     limits = {};
     limits.max_blocking_time = std::chrono::milliseconds(17);
-    assert(dmw::impl::apply_history_count_limits(limited, limits, true));
-    assert(limited.resource_limits().max_instances == 409);
-    assert(limited.resource_limits().max_samples == 4090);
+    assert(dmw::impl::apply_history_count_limits(limited, limits));
+    assert(limited.resource_limits().max_instances == 1);
+    assert(limited.resource_limits().max_samples == 10);
     assert(limited.reliability().max_blocking_time.nanosec == 17000000);
 
     const auto previous_history = qos.history();
@@ -218,11 +218,11 @@ int main() {
     assert(configured && configured.value().reliability().max_blocking_time.nanosec == 17000000);
     limits = {};
     assert(dmw::impl::apply_history_count_limits(
-        configured.value(), limits, false, qos.max_blocking_time()));
+        configured.value(), limits, qos.max_blocking_time()));
     assert(configured.value().reliability().max_blocking_time.nanosec == 17000000);
     limits.max_blocking_time = std::chrono::milliseconds(16);
     assert(!dmw::impl::apply_history_count_limits(
-        configured.value(), limits, false, qos.max_blocking_time()));
+        configured.value(), limits, qos.max_blocking_time()));
     const auto finite_at_native_sentinel =
         dmw::QosDuration::finite(std::chrono::seconds(std::numeric_limits<std::int32_t>::max()));
     assert(finite_at_native_sentinel && !dmw::impl::to_duration(finite_at_native_sentinel.value()));

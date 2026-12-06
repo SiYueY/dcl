@@ -46,10 +46,10 @@ jobs:
 
           pyi_all = extract_all(repo / "dclpy/dclpy/__init__.pyi")
           py_all = extract_all(repo / "dclpy/dclpy/__init__.py")
-          assert len(pyi_all) == 191, f"Expected 191 canonical symbols, got {len(pyi_all)}"
+          assert len(pyi_all) == 157, f"Expected 157 canonical symbols, got {len(pyi_all)}"
           assert set(py_all) == set(pyi_all), f"__all__ mismatch: {set(pyi_all) ^ set(py_all)}"
-          assert len(list((repo / "dclpy/dclpy").glob("*.pyi"))) == 19
-          print("Static boundary & 191-symbol stub parity checks PASSED")
+          assert len(list((repo / "dclpy/dclpy").glob("*.pyi"))) == 18
+          print("Static boundary & 157-symbol stub parity checks PASSED")
           PY
 
   stock-dmw-core:

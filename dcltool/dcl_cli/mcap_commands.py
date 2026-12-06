@@ -1,1186 +1,620 @@
-"""MCAP typed & raw CDR record/replay + G-MCAP keyed companion metadata (S3-11 & S3-12)."""
+"""Provider-only MCAP recording and sequential typed replay."""
+
 from __future__ import annotations
 
-import hashlib
-import json
+import math
 import os
-import pathlib
 import queue
 import re
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-import dclpy
 from dclpy.exceptions import (
     InvalidArgumentError,
-    MiddlewareError,
     NotFoundError,
     TypeMismatchError,
     UnsupportedError,
 )
+from mcap.records import Channel, Message
 
-from .commands_ext import _find_topic_wire_types, _try_resolve_static_provider
-from .exit_codes import EXIT_INTERRUPTED, EXIT_OK, EXIT_RUNTIME, EXIT_UNSUPPORTED, ToolFailure
+import dclpy
+
+from .commands_data import require_schema, resolve_topic_provider
+from .exit_codes import EXIT_INTERRUPTED, EXIT_OK
 from .formatting import emit_result
-from .mcap_codec import (
-    McapChannel,
-    McapFileContents,
+from .mcap_io import (
     McapFormatError,
-    McapWriter,
-    read_and_verify_mcap_fd,
-    verify_path_identity_unchanged,
+    McapStream,
+    McapUnsupportedError,
+    ReadLimits,
+    create_writer,
 )
-from .runtime import SessionConfig, ToolSession, normalize_name, qos_to_dict
+from .runtime import SessionConfig, ToolSession, normalize_name
 
-_DCL_PROFILE = "dcl-dds"
-_DCL_LIBRARY = "dcl-cli/1.0.0"
-_ARCHIVE_FORMAT = "1.0"
-_ARCHIVE_CODEC = "fastdds2-ddscdr-le"
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
-_EVEN_HEX_RE = re.compile(r"^(?:[0-9a-f]{2})*$")
+_HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+_U64_MAX = (1 << 64) - 1
 
 
-def _detect_cdr_representation(cdr_bytes: bytes) -> str:
-    if len(cdr_bytes) >= 2:
-        # CDR encapsulation header: byte[1] 0x00/0x01 = CDR/XCDR1, 0x06..0x0B = XCDR2
-        enc_id = cdr_bytes[1]
-        if enc_id in (0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B):
-            return "XCDR2"
-    return "XCDR1"
+def cdr_representation(data: bytes) -> str:
+    if len(data) < 4:
+        raise McapFormatError("Truncated CDR encapsulation")
+    identifier = int.from_bytes(data[:2], "big")
+    if identifier in (0, 1, 2, 3):
+        return "xcdr1"
+    if identifier in (6, 7, 8, 9, 10, 11):
+        return "xcdr2"
+    raise McapFormatError("Unknown CDR encapsulation")
 
 
-def _parse_kv_overrides(items: list[str] | None) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for item in items or []:
+def _positive(value: float | int | None, name: str) -> None:
+    if value is not None and (not math.isfinite(value) or value <= 0):
+        raise InvalidArgumentError(f"{name} must be finite and positive")
+
+
+def _overrides(items: list[str] | None) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for item in items or ():
         if "=" not in item:
-            raise InvalidArgumentError(f"Expected TOPIC=VALUE override, got '{item}'")
-        k, v = item.split("=", 1)
-        out[normalize_name(k)] = v
-    return out
+            raise InvalidArgumentError("Expected TOPIC=INTERFACE override")
+        topic, name = item.split("=", 1)
+        topic = normalize_name(topic)
+        if topic in result or not name:
+            raise InvalidArgumentError("Duplicate or empty Provider override")
+        result[topic] = name
+    return result
 
 
-def _qos_from_json(raw: str) -> dclpy.QoSProfile:
-    try:
-        doc = json.loads(raw)
-    except Exception as exc:
-        raise McapFormatError(f"Invalid dcl.qos_json: {exc}") from exc
-    if not isinstance(doc, dict):
-        raise McapFormatError("dcl.qos_json must be a JSON object")
-    hist = doc.get("history", {})
-    kind_s = str(hist.get("kind", "keep_last")).upper()
-    depth = int(hist.get("depth", 10))
-    rel_s = str(doc.get("reliability", "reliable")).upper()
-    dur_s = str(doc.get("durability", "volatile")).upper()
-    liv_s = str(doc.get("liveliness", {}).get("kind", "automatic")).upper()
-    try:
-        history = getattr(dclpy.qos.HistoryPolicy, kind_s)
-        reliability = getattr(dclpy.qos.ReliabilityPolicy, rel_s)
-        durability = getattr(dclpy.qos.DurabilityPolicy, dur_s)
-        liveliness = getattr(dclpy.qos.LivelinessPolicy, liv_s)
-    except AttributeError as exc:
-        raise UnsupportedError(f"Unrepresentable QoS policy in recording: {exc}") from exc
-
-    def _parse_dur(d: Any) -> dclpy.qos.QosDuration:
-        if not isinstance(d, dict):
-            return dclpy.qos.QosDuration.system_default()
-        k = d.get("kind", "system_default")
-        if k == "infinite":
-            return dclpy.qos.QosDuration.infinite()
-        if k == "finite":
-            return dclpy.qos.QosDuration.finite(int(d["nanoseconds"]))
-        return dclpy.qos.QosDuration.system_default()
-
-    return dclpy.QoSProfile(
-        depth=depth if history == dclpy.qos.HistoryPolicy.KEEP_LAST else 0,
-        history=history,
-        reliability=reliability,
-        durability=durability,
-        liveliness=liveliness,
-        deadline=_parse_dur(doc.get("deadline")),
-        lifespan=_parse_dur(doc.get("lifespan")),
-        liveliness_lease_duration=_parse_dur(doc.get("liveliness", {}).get("lease_duration")),
-        max_blocking_time=_parse_dur(doc.get("max_blocking_time")),
-    )
+def _timestamp(value: int) -> int:
+    if not 0 <= value <= _U64_MAX:
+        raise McapFormatError(
+            "Timestamp cannot be represented as MCAP epoch nanoseconds"
+        )
+    return value
 
 
-@dataclass
-class _TopicCaptureSpec:
+@dataclass(frozen=True)
+class _Record:
     topic: str
-    payload_kind: str  # "raw_cdr" | "typed_reencoded"
-    wire_type: str
-    keyed: bool
-    qos: dclpy.QoSProfile
-    runtime_type: dclpy.RuntimeType | None = None
-    archive_bytes: bytes | None = None
-    archive_sha256: str = ""
-    schema_name: str = ""
-    schema_encoding: str = ""
-    schema_data: bytes = b""
-    provider_cls: type | None = None
-    provider_schema_sha256: str = ""
-    effective_key_profile_ref: str | None = None
-
-
-@dataclass
-class _QueueRecord:
-    kind: str  # "data" | "lifecycle"
-    topic: str
-    log_time_ns: int
-    publish_time_ns: int
     payload: bytes
-    representation: str
-    # Atomic companion metadata for keyed Data (G-MCAP) — NEVER split across drop or rotation!
-    companion_observation: dict[str, Any] | None = None
-    lifecycle_payload: dict[str, Any] | None = None
-
-    def byte_weight(self) -> int:
-        w = len(self.payload) + 64
-        if self.companion_observation is not None:
-            w += 256
-        if self.lifecycle_payload is not None:
-            w += 256
-        return w
+    log_time: int
+    publish_time: int
 
 
-class _SegmentWriterOwner:
-    """Single writer owner handling exclusive .partial, rotation, atomic no-replace publish, and G-MCAP."""
+class _Segments:
+    """One writer owner; finalized files are atomically published without replacement."""
 
     def __init__(
         self,
-        *,
-        base_output: pathlib.Path,
-        specs: dict[str, _TopicCaptureSpec],
-        mode_name: str,
-        domain_id: int,
-        max_file_bytes: int | None,
-        max_file_duration_sec: float | None,
-        has_keyed: bool,
+        output: Path,
+        specs: dict[str, Any],
+        mode: str,
+        max_bytes: int | None,
+        max_duration: float | None,
     ) -> None:
-        self._base_output = base_output
-        self._specs = specs
-        self._mode_name = mode_name
-        self._domain_id = domain_id
-        self._max_file_bytes = max_file_bytes
-        self._max_file_duration_sec = max_file_duration_sec
-        self._has_keyed = has_keyed
+        self.output, self.specs, self.mode = output, specs, mode
+        self.max_bytes, self.max_duration = max_bytes, max_duration
+        self.index = 0
+        self.stream: Any = None
+        self.writer: Any = None
+        self.temp: Path | None = None
+        self.paths: list[str] = []
+        self.channels: dict[str, int] = {}
+        self.count = 0
+        self.started = 0.0
 
-        self._segment_idx = 0
-        self._fh: Any = None
-        self._writer: McapWriter | None = None
-        self._partial_path: pathlib.Path | None = None
-        self._final_path: pathlib.Path | None = None
-        self._seg_start_mono = 0.0
-        self._seg_start_epoch_ns = 0
-        self._last_log_time_ns = 0
-        self._clock_rollback_count = 0
-        self._data_channel_ids: dict[str, int] = {}
-        self._data_ordinals: dict[int, int] = {}
-        self._companion_channel_id: int | None = None
-        self._lifecycle_channel_id: int | None = None
-        self._companion_seq = 0
-        self._lifecycle_seq = 0
-        self.published_files: list[str] = []
-        self.written_data_records = 0
-        self.written_lifecycle_records = 0
-        self.error_count = 0
-
-    def _segment_paths(self, index: int) -> tuple[pathlib.Path, pathlib.Path]:
-        if index == 0 and self._max_file_bytes is None and self._max_file_duration_sec is None:
-            final = self._base_output
-        else:
-            stem = self._base_output.stem
-            suffix = self._base_output.suffix or ".mcap"
-            final = self._base_output.with_name(f"{stem}_{index:04d}{suffix}")
-        partial = final.with_name(final.name + ".partial")
-        return partial, final
-
-    def open_segment(self) -> None:
-        partial, final = self._segment_paths(self._segment_idx)
-        if final.exists():
-            raise InvalidArgumentError(f"Destination MCAP file already exists (no-replace): {final}")
-        partial.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            fd = os.open(str(partial), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-        except FileExistsError as exc:
-            raise MiddlewareError(f"Exclusive .partial already exists: {partial}") from exc
-        self._fh = os.fdopen(fd, "wb")
-        self._partial_path = partial
-        self._final_path = final
-        self._seg_start_mono = time.monotonic()
-        self._seg_start_epoch_ns = time.time_ns()
-        self._last_log_time_ns = 0
-        self._data_channel_ids = {}
-        self._data_ordinals = {}
-        self._companion_seq = 0
-        self._lifecycle_seq = 0
-
-        w = McapWriter(self._fh, profile=_DCL_PROFILE, library=_DCL_LIBRARY)
-        self._writer = w
-
-        # Write schemas, channels, and TypeArchive attachments BEFORE any Message!
-        written_archives: set[str] = set()
-        for topic in sorted(self._specs.keys()):
-            spec = self._specs[topic]
-            if spec.schema_encoding and spec.schema_data:
-                sid = w.register_schema(spec.schema_name, spec.schema_encoding, spec.schema_data)
-            else:
-                sid = 0
-            meta = {
-                "dcl.channel_kind": "data",
-                "dcl.payload_kind": spec.payload_kind,
-                "dcl.mode": self._mode_name,
-                "dcl.wire_type": spec.wire_type,
-                "dcl.keyed": "true" if spec.keyed else "false",
-                "dcl.archive_sha256": spec.archive_sha256,
-                "dcl.archive_format": _ARCHIVE_FORMAT if spec.archive_sha256 else "",
-                "dcl.archive_codec": _ARCHIVE_CODEC if spec.archive_sha256 else "",
-                "dcl.provider_schema_sha256": spec.provider_schema_sha256,
-                "dcl.representation": "XCDR1",
-                "dcl.qos_json": json.dumps(qos_to_dict(spec.qos), sort_keys=True),
-            }
-            cid = w.register_channel(topic, "cdr", sid, meta)
-            self._data_channel_ids[topic] = cid
-            self._data_ordinals[cid] = 0
-
-            if spec.archive_bytes and spec.archive_sha256 not in written_archives:
-                now_ns = time.time_ns()
-                w.add_attachment(
-                    log_time=now_ns,
-                    create_time=now_ns,
-                    name=f"dcl/type/{spec.archive_sha256}.dclt",
-                    media_type="application/octet-stream",
-                    data=spec.archive_bytes,
-                )
-                written_archives.add(spec.archive_sha256)
-
-        if self._has_keyed:
-            self._companion_channel_id = w.register_channel(
-                "/_dcl/keyed_data_observation",
-                "json",
-                0,
-                {
-                    "dcl.channel_kind": "keyed_data_observation",
-                    "dcl.observation_version": "1",
-                    "dcl.mode": self._mode_name,
-                },
-            )
-        else:
-            self._companion_channel_id = None
-
-        self._lifecycle_channel_id = w.register_channel(
-            "/_dcl/lifecycle",
-            "json",
-            0,
-            {
-                "dcl.channel_kind": "lifecycle",
-                "dcl.mode": self._mode_name,
-            },
+    def _target(self) -> Path:
+        if not self.index:
+            return self.output
+        return self.output.with_name(
+            f"{self.output.stem}.{self.index:04d}{self.output.suffix}"
         )
 
-    def _clamp_log_time(self, raw_ns: int) -> int:
-        if raw_ns < self._last_log_time_ns:
-            self._clock_rollback_count += 1
-            return self._last_log_time_ns
-        self._last_log_time_ns = raw_ns
-        return raw_ns
-
-    def _should_rotate(self) -> bool:
-        if self._writer is None:
-            return False
-        if self._max_file_bytes is not None and self._writer.bytes_written >= self._max_file_bytes:
-            return True
-        if (
-            self._max_file_duration_sec is not None
-            and (time.monotonic() - self._seg_start_mono) >= self._max_file_duration_sec
-        ):
-            return True
-        return False
-
-    def write_record(self, rec: _QueueRecord, *, dropped_so_far: int) -> None:
-        if self._writer is None:
-            self.open_segment()
-        # Rotate ONLY at complete (Data + companion observation) boundary!
-        if self.written_data_records > 0 and self._should_rotate():
-            self.finalize_segment(dropped_records=dropped_so_far)
-            self._segment_idx += 1
-            self.open_segment()
-
-        assert self._writer is not None
-        log_ns = self._clamp_log_time(rec.log_time_ns)
-        pub_ns = rec.publish_time_ns if rec.publish_time_ns >= 0 else log_ns
-
-        if rec.kind == "data":
-            cid = self._data_channel_ids[rec.topic]
-            ordinal = self._data_ordinals[cid]
-            self._data_ordinals[cid] = ordinal + 1
-            self._writer.add_message(
-                channel_id=cid,
-                sequence=ordinal & 0xFFFFFFFF,
-                log_time=log_ns,
-                publish_time=pub_ns,
-                data=rec.payload,
-            )
-            self.written_data_records += 1
-
-            spec = self._specs[rec.topic]
-            if spec.keyed:
-                assert self._companion_channel_id is not None
-                obs = dict(rec.companion_observation or {})
-                obs["schema_version"] = 1
-                obs["data_channel_id"] = cid
-                obs["data_ordinal"] = str(ordinal)
-                obs.setdefault("native_instance_handle_valid", False)
-                obs.setdefault("native_instance_handle", None)
-                obs.setdefault("key_hash_valid", False)
-                obs.setdefault("key_hash", None)
-                obs.setdefault("full_key_valid", False)
-                obs.setdefault("canonical_key_bytes", None)
-                obs.setdefault("effective_key_profile_ref", spec.effective_key_profile_ref)
-                obs_bytes = json.dumps(obs, sort_keys=True, separators=(",", ":")).encode("utf-8")
-                self._companion_seq += 1
-                self._writer.add_message(
-                    channel_id=self._companion_channel_id,
-                    sequence=self._companion_seq,
-                    log_time=log_ns,
-                    publish_time=log_ns,
-                    data=obs_bytes,
-                )
-        elif rec.kind == "lifecycle":
-            assert self._lifecycle_channel_id is not None
-            cid = self._data_channel_ids.get(rec.topic, 0)
-            body = dict(rec.lifecycle_payload or {})
-            body["channel_id"] = cid
-            body_bytes = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
-            self._lifecycle_seq += 1
-            self._writer.add_message(
-                channel_id=self._lifecycle_channel_id,
-                sequence=self._lifecycle_seq,
-                log_time=log_ns,
-                publish_time=pub_ns,
-                data=body_bytes,
-            )
-            self.written_lifecycle_records += 1
-
-    def finalize_segment(self, *, dropped_records: int) -> None:
-        if self._writer is None or self._fh is None or self._partial_path is None or self._final_path is None:
-            return
-        try:
-            self._writer.add_metadata(
-                "dcl.recording",
+    def open(self) -> None:
+        target = self._target()
+        if target.exists():
+            raise FileExistsError(f"Recording target already exists: {target}")
+        handle = tempfile.NamedTemporaryFile(
+            prefix=f".{target.name}.",
+            suffix=".partial",
+            dir=target.parent,
+            delete=False,
+        )
+        self.stream, self.temp = handle, Path(handle.name)
+        self.writer = create_writer(handle)
+        self.channels = {}
+        for topic, info in self.specs.items():
+            name, encoding, text = require_schema(info)
+            schema = self.writer.register_schema(name, encoding, text.encode("utf-8"))
+            self.channels[topic] = self.writer.register_channel(
+                topic,
+                "cdr",
+                schema,
                 {
-                    "format": "1",
-                    "source_revision": "1.0.0",
-                    "mode": self._mode_name,
-                    "domain": str(self._domain_id),
-                    "start_time_ns": str(self._seg_start_epoch_ns),
-                    "dropped_records": str(dropped_records),
-                    "error_count": str(self.error_count),
-                    "clock_rollback_count": str(self._clock_rollback_count),
+                    "dcl.mode": self.mode,
+                    "dcl.wire_type": info.wire_type_name,
+                    "dcl.canonical_name": info.canonical_name,
+                    "dcl.provider_schema_sha256": info.schema_digest,
+                    "dcl.representation": "xcdr1",
+                    "dcl.payload_kind": "typed_reencoded",
                 },
             )
-            self._writer.finish()
-            self._fh.flush()
-            os.fsync(self._fh.fileno())
-            self._fh.close()
-            self._fh = None
-            self._writer = None
-            # Atomic no-replace publish
-            try:
-                os.link(str(self._partial_path), str(self._final_path))
-            except FileExistsError as exc:
-                raise MiddlewareError(
-                    f"Destination already exists at publish time (preserving .partial): {self._final_path}"
-                ) from exc
-            os.unlink(str(self._partial_path))
-            try:
-                dir_fd = os.open(str(self._final_path.parent), os.O_RDONLY)
-                try:
-                    os.fsync(dir_fd)
-                finally:
-                    os.close(dir_fd)
-            except OSError as exc:
-                raise MiddlewareError(
-                    f"Directory fsync failed after publish (durability uncertain): {exc}"
-                ) from exc
-            self.published_files.append(str(self._final_path))
-        except BaseException:
-            # Preserve .partial on failure!
-            if self._fh is not None:
-                try:
-                    self._fh.close()
-                except Exception:
-                    pass
-                self._fh = None
-            self._writer = None
-            raise
+        self.count, self.started = 0, time.monotonic()
 
+    def add(self, record: _Record) -> None:
+        if self.stream is None:
+            self.open()
+        rotate = self.count and (
+            (self.max_bytes is not None and self.stream.tell() >= self.max_bytes)
+            or (
+                self.max_duration is not None
+                and time.monotonic() - self.started >= self.max_duration
+            )
+        )
+        if rotate:
+            self.finish()
+            self.index += 1
+            self.open()
+        data = bytes(record.payload)
+        if cdr_representation(data) != "xcdr1":
+            raise UnsupportedError("Only qualified XCDR1 Provider data can be recorded")
+        self.writer.add_message(
+            self.channels[record.topic], record.log_time, data, record.publish_time
+        )
+        self.count += 1
 
-def _extract_companion_observation(
-    sample: dclpy.SerializedSample,
-    spec: _TopicCaptureSpec,
-) -> dict[str, Any]:
-    """Extract G-MCAP companion observation strictly from public SerializedSample / RuntimeType APIs."""
-    info = sample.info
-    inst = sample.instance
-    raw_handle = bytes(info.instance_handle) if info.instance_handle is not None else b""
-    handle_valid = len(raw_handle) == 16 and any(b != 0 for b in raw_handle)
-    handle_hex = raw_handle.hex() if handle_valid else None
+    def finish(self) -> None:
+        if self.stream is None:
+            self.open()
+        self.writer.finish()
+        self.stream.flush()
+        os.fsync(self.stream.fileno())
+        self.stream.close()
+        target = self._target()
+        os.link(self.temp, target)  # EEXIST is a hard failure; never replace user data.
+        self.temp.unlink()
+        self.paths.append(str(target))
+        self.stream, self.writer, self.temp = None, None, None
 
-    key_hash_valid = bool(inst.has_key_hash)
-    key_hash_hex = bytes(inst.key_hash.bytes).hex() if key_hash_valid else None
-
-    full_key_valid = bool(inst.has_key and key_hash_valid)
-    canonical_key_hex = bytes(inst.key.canonical_key_bytes).hex() if full_key_valid else None
-
-    # If RuntimeType can extract the full key from the Data payload publicly, populate it
-    if not full_key_valid and spec.runtime_type is not None and spec.keyed:
-        try:
-            gkey = spec.runtime_type.extract_instance_key(sample)
-            if gkey.valid:
-                kh = bytes(gkey.key_hash.bytes)
-                cb = bytes(gkey.canonical_key_bytes)
-                key_hash_valid = len(kh) == 16
-                key_hash_hex = kh.hex() if key_hash_valid else None
-                full_key_valid = key_hash_valid and len(cb) > 0
-                canonical_key_hex = cb.hex() if full_key_valid else None
-        except Exception:
-            pass
-
-    return {
-        "native_instance_handle_valid": handle_valid,
-        "native_instance_handle": handle_hex,
-        "key_hash_valid": key_hash_valid,
-        "key_hash": key_hash_hex,
-        "full_key_valid": full_key_valid,
-        "canonical_key_bytes": canonical_key_hex,
-        "effective_key_profile_ref": spec.effective_key_profile_ref,
-    }
+    def close_partial(self) -> str | None:
+        if self.stream is not None:
+            self.stream.close()
+            self.stream = None
+        return str(self.temp) if self.temp else None
 
 
 def cmd_record(cfg: SessionConfig, args: Any) -> int:
-    topics = [normalize_name(t) for t in args.topics]
-    if not topics:
-        raise InvalidArgumentError("At least one topic is required for record")
-    output_path = pathlib.Path(args.output_path)
-    duration = getattr(args, "duration", None)
-    max_file_bytes = getattr(args, "max_file_bytes", None)
-    max_file_duration = getattr(args, "max_file_duration", None)
-    raw_only = bool(getattr(args, "raw_only", False))
-    max_records = int(getattr(args, "queue_records", 1024))
-    max_bytes = int(getattr(args, "queue_bytes", 128 * 1024 * 1024))
-    count_limit = getattr(args, "count", None)
-    type_overrides = _parse_kv_overrides(getattr(args, "type_override", None))
-    archive_overrides = _parse_kv_overrides(getattr(args, "archive_override", None))
-    keyed_overrides = {normalize_name(t) for t in (getattr(args, "keyed_topic", None) or [])}
-    key_profile_ref = getattr(args, "key_profile_ref", None)
-
-    if duration is not None and duration <= 0.0:
-        raise InvalidArgumentError("--duration must be positive")
-    if max_file_bytes is not None and max_file_bytes <= 0:
-        raise InvalidArgumentError("--max-file-bytes must be positive")
-    if max_file_duration is not None and max_file_duration <= 0.0:
-        raise InvalidArgumentError("--max-file-duration must be positive")
-    if max_records <= 0 or max_bytes <= 0:
-        raise InvalidArgumentError("Queue limits must be positive")
-
-    qos = dclpy.QoSProfile(
-        depth=64,
-        reliability=dclpy.qos.ReliabilityPolicy.RELIABLE,
-        durability=dclpy.qos.DurabilityPolicy.TRANSIENT_LOCAL
-        if getattr(args, "transient_local", False)
-        else dclpy.qos.DurabilityPolicy.VOLATILE,
+    for name in (
+        "duration",
+        "count",
+        "max_file_bytes",
+        "max_file_duration",
+        "queue_samples",
+        "queue_bytes",
+    ):
+        _positive(getattr(args, name), name)
+    output = Path(args.output_path).absolute()
+    if not output.parent.is_dir():
+        raise InvalidArgumentError("Recording parent directory does not exist")
+    if output.exists():
+        raise FileExistsError(f"Recording target already exists: {output}")
+    topics = list(dict.fromkeys(normalize_name(topic) for topic in args.topics))
+    overrides = _overrides(args.type_override)
+    if set(overrides) - set(topics):
+        raise InvalidArgumentError("Provider override refers to an unselected topic")
+    stats = dict(
+        received=0,
+        enqueued=0,
+        written=0,
+        dropped=0,
+        failed=0,
+        reader_time_fallbacks=0,
+        source_time_fallbacks=0,
     )
-
+    pending: queue.Queue[_Record | None] = queue.Queue(maxsize=args.queue_samples)
+    lock = threading.Lock()
+    state: dict[str, Any] = {
+        "bytes": 0,
+        "error": None,
+        "accepting": True,
+        "partial_path": None,
+    }
+    interrupted = False
     with ToolSession(cfg) as session:
-        snap = session.discover_graph()
-        specs: dict[str, _TopicCaptureSpec] = {}
-
+        specs: dict[str, Any] = {}
+        classes: dict[str, type] = {}
         for topic in topics:
-            arch_path = archive_overrides.get(topic)
-            explicit_t = type_overrides.get(topic)
-
-            rt: dclpy.RuntimeType | None = None
-            if arch_path:
-                archive = dclpy.TypeArchive.from_bytes(pathlib.Path(arch_path).read_bytes())
-                rt = session.context.import_type_archive(archive)
-            elif not explicit_t:
-                try:
-                    rt = session.context.resolve_topic_type(
-                        topic, timeout_sec=min(0.5, cfg.timeout_sec)
-                    )
-                except Exception:
-                    rt = None
-
-            if rt is not None:
-                arch_bytes = rt.export_archive().to_bytes()
-                arch_sha = hashlib.sha256(arch_bytes).hexdigest()
-                try:
-                    idl_text = rt.schema(dclpy.SchemaFormat.OMG_IDL).text
-                except Exception:
-                    idl_text = ""
-                is_keyed = (len(rt.key_members()) > 0) or (topic in keyed_overrides)
-                specs[topic] = _TopicCaptureSpec(
-                    topic=topic,
-                    payload_kind="raw_cdr",
-                    wire_type=rt.identity.wire_type_name,
-                    keyed=is_keyed,
-                    qos=qos,
-                    runtime_type=rt,
-                    archive_bytes=arch_bytes,
-                    archive_sha256=arch_sha,
-                    schema_name=rt.identity.wire_type_name,
-                    schema_encoding="omgidl" if idl_text else "",
-                    schema_data=idl_text.encode("utf-8") if idl_text else b"",
-                    effective_key_profile_ref=(
-                        key_profile_ref or f"dcl-key-profile:v1:{arch_sha[:16]}"
-                    )
-                    if is_keyed
-                    else None,
+            classes[topic], specs[topic] = resolve_topic_provider(
+                session, topic, overrides.get(topic)
+            )
+            require_schema(specs[topic])
+            if not _HEX64.fullmatch(specs[topic].schema_digest):
+                raise UnsupportedError(
+                    "Provider digest is not canonical DCLSCHEMA1 SHA-256"
                 )
-            else:
-                if raw_only:
-                    raise UnsupportedError(
-                        f"raw-only capture requested for '{topic}', but no qualified RuntimeType is available"
-                    )
-                wire_candidates = _find_topic_wire_types(snap, topic)
-                cand = explicit_t or (wire_candidates[0] if len(wire_candidates) == 1 else None)
-                if cand is None:
-                    raise NotFoundError(
-                        f"Cannot resolve type for '{topic}' (no RuntimeType and no unique static provider)"
-                    )
-                static = _try_resolve_static_provider(cand)
-                if static is None:
-                    raise NotFoundError(f"Static provider not installed for '{cand}'")
-                msg_cls, wire_type = static
-                logical_name = explicit_t or cand
-                info = dclpy.describe_interface(
-                    logical_name if "/" in logical_name else cand
-                ) if "/" in logical_name else None
-                if info is None:
-                    # Find by wire type name
-                    info = next(
-                        (i for i in dclpy.list_interfaces() if i.wire_type_name == wire_type),
-                        None,
-                    )
-                if info is None or not info.schema_digest:
-                    raise UnsupportedError(
-                        f"Static provider for '{wire_type}' has no verifiable schema_digest"
-                    )
-                specs[topic] = _TopicCaptureSpec(
-                    topic=topic,
-                    payload_kind="typed_reencoded",
-                    wire_type=wire_type,
-                    keyed=False,
-                    qos=qos,
-                    provider_cls=msg_cls,
-                    provider_schema_sha256=info.schema_digest,
-                )
-
-        has_keyed = any(s.keyed for s in specs.values())
-        q_lock = threading.Lock()
-        rec_queue: queue.Queue[_QueueRecord | None] = queue.Queue()
-        queued_records = 0
-        queued_bytes = 0
-        dropped_records = 0
-        admitted_records = 0
-        accepting = True
-
-        def enqueue(rec: _QueueRecord) -> None:
-            nonlocal queued_records, queued_bytes, dropped_records, admitted_records
-            w = rec.byte_weight()
-            with q_lock:
-                if not accepting:
-                    return
-                if count_limit is not None and admitted_records >= count_limit:
-                    return
-                if queued_records + 1 > max_records or queued_bytes + w > max_bytes:
-                    dropped_records += 1
-                    return
-                queued_records += 1
-                queued_bytes += w
-                admitted_records += 1
-            rec_queue.put(rec)
-
-        writer_owner = _SegmentWriterOwner(
-            base_output=output_path,
-            specs=specs,
-            mode_name=cfg.runtime_mode.name,
-            domain_id=cfg.domain_id,
-            max_file_bytes=max_file_bytes,
-            max_file_duration_sec=max_file_duration,
-            has_keyed=has_keyed,
+        segments = _Segments(
+            output,
+            specs,
+            cfg.runtime_mode.name.lower(),
+            args.max_file_bytes,
+            args.max_file_duration,
         )
-        writer_owner.open_segment()
-        writer_error: list[BaseException] = []
 
-        def writer_loop() -> None:
-            nonlocal queued_records, queued_bytes
+        def writer_owner() -> None:
+            terminal_seen = False
             try:
+                segments.open()
                 while True:
-                    item = rec_queue.get()
-                    if item is None:
+                    record = pending.get()
+                    if record is None:
+                        terminal_seen = True
                         break
-                    w = item.byte_weight()
-                    with q_lock:
-                        queued_records -= 1
-                        queued_bytes -= w
-                        cur_drops = dropped_records
-                    writer_owner.write_record(item, dropped_so_far=cur_drops)
-            except BaseException as exc:
-                writer_error.append(exc)
-
-        writer_thread = threading.Thread(target=writer_loop, name="dcl-mcap-writer", daemon=True)
-        writer_thread.start()
-
-        subs: list[Any] = []
-        try:
-            for topic, spec in specs.items():
-                if spec.payload_kind == "raw_cdr":
-                    assert spec.runtime_type is not None
-
-                    def make_gen_cb(t: str, sp: _TopicCaptureSpec):
-                        def _cb(sample: dclpy.SerializedSample) -> None:
-                            now_ns = time.time_ns()
-                            kind = sample.kind
-                            if kind != dclpy.SampleKind.DATA:
-                                inst = sample.instance
-                                kh_v = bool(inst.has_key_hash)
-                                fk_v = bool(inst.has_key and kh_v)
-                                enqueue(
-                                    _QueueRecord(
-                                        kind="lifecycle",
-                                        topic=t,
-                                        log_time_ns=now_ns,
-                                        publish_time_ns=now_ns,
-                                        payload=b"",
-                                        representation="XCDR1",
-                                        lifecycle_payload={
-                                            "kind": kind.name.lower(),
-                                            "key_hash_valid": kh_v,
-                                            "key_hash": bytes(inst.key_hash.bytes).hex() if kh_v else None,
-                                            "full_key_valid": fk_v,
-                                            "canonical_key_bytes": bytes(inst.key.canonical_key_bytes).hex() if fk_v else None,
-                                        },
-                                    )
-                                )
-                                return
-                            raw = bytes(sample.payload)
-                            pub_ns = (
-                                int(sample.info.source_timestamp.nanoseconds)
-                                if getattr(sample.info, "source_timestamp", None) is not None
-                                and int(sample.info.source_timestamp.nanoseconds) >= 0
-                                else now_ns
-                            )
-                            comp = _extract_companion_observation(sample, sp) if sp.keyed else None
-                            enqueue(
-                                _QueueRecord(
-                                    kind="data",
-                                    topic=t,
-                                    log_time_ns=now_ns,
-                                    publish_time_ns=pub_ns,
-                                    payload=raw,
-                                    representation=_detect_cdr_representation(raw),
-                                    companion_observation=comp,
-                                )
-                            )
-
-                        return _cb
-
-                    subs.append(
-                        session.node.create_generic_subscription(
-                            topic, spec.runtime_type, make_gen_cb(topic, spec), qos
-                        )
-                    )
-                else:
-                    assert spec.provider_cls is not None
-                    tid = dclpy.TopicIdentity(topic, spec.wire_type)
-
-                    def make_typed_cb(t: str, topic_id: dclpy.TopicIdentity):
-                        def _cb(msg: Any) -> None:
-                            now_ns = time.time_ns()
-                            ser = dclpy.serialize_message(msg, topic_id, context=session.context)
-                            raw = bytes(ser.payload)
-                            enqueue(
-                                _QueueRecord(
-                                    kind="data",
-                                    topic=t,
-                                    log_time_ns=now_ns,
-                                    publish_time_ns=now_ns,
-                                    payload=raw,
-                                    representation=_detect_cdr_representation(raw),
-                                )
-                            )
-
-                        return _cb
-
-                    subs.append(
-                        session.node.create_subscription(
-                            spec.provider_cls, topic, make_typed_cb(topic, tid), qos
-                        )
-                    )
-
-            deadline = None if duration is None else (time.monotonic() + float(duration))
-            while not session.interrupted and not writer_error:
-                with q_lock:
-                    if count_limit is not None and admitted_records >= count_limit:
-                        break
-                if deadline is not None:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0.0:
-                        break
-                    session.executor.spin_once(min(0.02, rem))
-                else:
-                    session.executor.spin_once(0.02)
-        finally:
-            with q_lock:
-                accepting = False
-            for s in subs:
-                try:
-                    s.close()
-                except Exception:
-                    pass
-            rec_queue.put(None)
-            writer_thread.join(timeout=10.0)
-
-        if writer_error:
-            raise writer_error[0]
-
-        writer_owner.finalize_segment(dropped_records=dropped_records)
-
-        summary = {
-            "files": writer_owner.published_files,
-            "mode": cfg.runtime_mode.name,
-            "topics": {
-                t: {
-                    "payload_kind": sp.payload_kind,
-                    "wire_type": sp.wire_type,
-                    "keyed": sp.keyed,
-                    "archive_sha256": sp.archive_sha256 or None,
-                    "provider_schema_sha256": sp.provider_schema_sha256 or None,
-                }
-                for t, sp in sorted(specs.items())
-            },
-            "written_data_records": writer_owner.written_data_records,
-            "written_lifecycle_records": writer_owner.written_lifecycle_records,
-            "dropped_records": dropped_records,
-            "interrupted": bool(session.interrupted),
-        }
-        emit_result(summary, output_format=cfg.output_format)
-
-        if session.interrupted:
-            return EXIT_INTERRUPTED
-        if dropped_records > 0:
-            raise ToolFailure(
-                exit_code=EXIT_RUNTIME,
-                category="QueueOverflow",
-                operation="record",
-                target=str(output_path),
-                diagnostic=f"Bounded recording queue dropped {dropped_records} records",
-            )
-    return EXIT_OK
-
-
-def _validate_companion_json(
-    raw: bytes,
-    *,
-    expected_channel_id: int,
-    expected_ordinal: int,
-) -> dict[str, Any]:
-    try:
-        doc = json.loads(raw.decode("utf-8"))
-    except Exception as exc:
-        raise McapFormatError(f"Invalid G-MCAP companion JSON: {exc}") from exc
-    if not isinstance(doc, dict):
-        raise McapFormatError("Companion observation must be a JSON object")
-    if doc.get("schema_version") != 1:
-        raise McapFormatError(f"Unsupported companion schema_version: {doc.get('schema_version')!r}")
-    if doc.get("data_channel_id") != expected_channel_id:
-        raise McapFormatError(
-            f"Companion data_channel_id mismatch: expected {expected_channel_id}, got {doc.get('data_channel_id')!r}"
-        )
-    if doc.get("data_ordinal") != str(expected_ordinal):
-        raise McapFormatError(
-            f"Companion data_ordinal mismatch: expected '{expected_ordinal}', got {doc.get('data_ordinal')!r}"
-        )
-
-    nh_valid = doc.get("native_instance_handle_valid")
-    nh = doc.get("native_instance_handle")
-    if type(nh_valid) is not bool:
-        raise McapFormatError("native_instance_handle_valid must be bool")
-    if nh_valid:
-        if not isinstance(nh, str) or not _HEX32_RE.match(nh):
-            raise McapFormatError("Invalid native_instance_handle hex (must be 32 lowercase hex)")
-    elif nh is not None:
-        raise McapFormatError("native_instance_handle must be null when invalid")
-
-    kh_valid = doc.get("key_hash_valid")
-    kh = doc.get("key_hash")
-    if type(kh_valid) is not bool:
-        raise McapFormatError("key_hash_valid must be bool")
-    if kh_valid:
-        if not isinstance(kh, str) or not _HEX32_RE.match(kh):
-            raise McapFormatError("Invalid key_hash hex (must be 32 lowercase hex)")
-    elif kh is not None:
-        raise McapFormatError("key_hash must be null when invalid")
-
-    fk_valid = doc.get("full_key_valid")
-    ck = doc.get("canonical_key_bytes")
-    if type(fk_valid) is not bool:
-        raise McapFormatError("full_key_valid must be bool")
-    if fk_valid:
-        if not kh_valid:
-            raise McapFormatError("full_key_valid=true requires key_hash_valid=true")
-        if not isinstance(ck, str) or not ck or not _EVEN_HEX_RE.match(ck):
-            raise McapFormatError("Invalid canonical_key_bytes hex")
-    elif ck is not None:
-        raise McapFormatError("canonical_key_bytes must be null when full_key_valid=false")
-
-    return doc
-
-
-def _preflight_segment(
-    path_str: str,
-    *,
-    expected_mode: str,
-    topic_filter: set[str] | None,
-    allowed_key_profiles: set[str] | None,
-) -> tuple[McapFileContents, dict[int, bytes], list[dict[str, Any]]]:
-    """Strictly verify one MCAP segment by pinned fd before creating any writer."""
-    if path_str.endswith(".partial"):
-        raise McapFormatError(f"Refusing to replay unfinished .partial file: {path_str}")
-    fd = os.open(path_str, os.O_RDONLY)
-    try:
-        contents = read_and_verify_mcap_fd(fd, path_str)
-    finally:
-        os.close(fd)
-
-    if contents.header.profile != _DCL_PROFILE:
-        raise McapFormatError(
-            f"Unsupported MCAP profile '{contents.header.profile}' (expected '{_DCL_PROFILE}')"
-        )
-
-    # Index & verify TypeArchive attachments
-    archives_by_sha: dict[str, bytes] = {}
-    for att in contents.attachments:
-        if att.name.startswith("dcl/type/") and att.name.endswith(".dclt"):
-            sha = att.name[len("dcl/type/") : -len(".dclt")]
-            if not _HEX64_RE.match(sha):
-                raise McapFormatError(f"Invalid archive attachment name: {att.name}")
-            computed = hashlib.sha256(att.data).hexdigest()
-            if computed != sha:
-                raise McapFormatError(
-                    f"TypeArchive attachment SHA-256 mismatch for {att.name} (computed {computed})"
-                )
-            if sha in archives_by_sha and archives_by_sha[sha] != att.data:
-                raise McapFormatError(f"Conflicting duplicate archive attachment for {sha}")
-            archives_by_sha[sha] = att.data
-
-    # Validate channels
-    companion_cids: set[int] = set()
-    lifecycle_cids: set[int] = set()
-    keyed_data_cids: set[int] = set()
-    data_cids: set[int] = set()
-    channel_archives: dict[int, bytes] = {}
-
-    for cid, ch in contents.channels.items():
-        ckind = ch.metadata.get("dcl.channel_kind")
-        if ckind == "keyed_data_observation":
-            if ch.metadata.get("dcl.observation_version") != "1" or ch.message_encoding != "json":
-                raise McapFormatError(f"Invalid companion channel {cid} metadata/encoding")
-            companion_cids.add(cid)
-            continue
-        if ckind == "lifecycle":
-            lifecycle_cids.add(cid)
-            continue
-        if ckind != "data":
-            raise McapFormatError(f"Missing or unknown dcl.channel_kind on channel {cid}: {ckind!r}")
-
-        if topic_filter is not None and ch.topic not in topic_filter:
-            continue
-
-        ch_mode = ch.metadata.get("dcl.mode", "")
-        if ch_mode != expected_mode:
-            raise TypeMismatchError(
-                f"Channel '{ch.topic}' recorded in mode '{ch_mode}', incompatible with Context mode '{expected_mode}'"
-            )
-
-        keyed_flag = ch.metadata.get("dcl.keyed")
-        if keyed_flag not in ("true", "false"):
-            raise McapFormatError(
-                f"Channel '{ch.topic}' missing valid dcl.keyed ('true'|'false'), got {keyed_flag!r}"
-            )
-        if keyed_flag == "true":
-            keyed_data_cids.add(cid)
-        data_cids.add(cid)
-
-        pkind = ch.metadata.get("dcl.payload_kind")
-        arch_sha = ch.metadata.get("dcl.archive_sha256", "")
-        arch_fmt = ch.metadata.get("dcl.archive_format", "")
-        arch_codec = ch.metadata.get("dcl.archive_codec", "")
-
-        if pkind == "raw_cdr":
-            if not _HEX64_RE.match(arch_sha) or arch_fmt != _ARCHIVE_FORMAT or arch_codec != _ARCHIVE_CODEC:
-                raise McapFormatError(
-                    f"raw_cdr channel '{ch.topic}' missing valid archive metadata"
-                )
-            if arch_sha not in archives_by_sha:
-                raise McapFormatError(
-                    f"raw_cdr channel '{ch.topic}' references missing archive {arch_sha}"
-                )
-            channel_archives[cid] = archives_by_sha[arch_sha]
-        elif pkind == "typed_reencoded":
-            if arch_sha or arch_fmt or arch_codec:
-                raise McapFormatError(
-                    f"typed_reencoded channel '{ch.topic}' must not claim TypeArchive metadata"
-                )
-            psha = ch.metadata.get("dcl.provider_schema_sha256", "")
-            if not _HEX64_RE.match(psha):
-                raise McapFormatError(
-                    f"typed_reencoded channel '{ch.topic}' missing valid dcl.provider_schema_sha256"
-                )
-        else:
-            raise McapFormatError(f"Unknown dcl.payload_kind '{pkind}' on channel '{ch.topic}'")
-
-        # Validate QoS JSON upfront
-        _qos_from_json(ch.metadata.get("dcl.qos_json", "{}"))
-
-    # Strict physical-order scan for G-MCAP companion correlation & lifecycle accounting
-    ordinals: dict[int, int] = {cid: 0 for cid in contents.channels}
-    pending_keyed: tuple[int, int] | None = None
-    lifecycle_events: list[dict[str, Any]] = []
-
-    for msg in contents.messages:
-        cid = msg.channel_id
-        if cid not in contents.channels:
-            raise McapFormatError(f"Message references unknown channel_id {cid}")
-        ch = contents.channels[cid]
-        ckind = ch.metadata.get("dcl.channel_kind")
-
-        if pending_keyed is not None:
-            exp_cid, exp_ord = pending_keyed
-            if ckind != "keyed_data_observation":
-                raise McapFormatError(
-                    f"Missing G-MCAP companion observation immediately after keyed Data "
-                    f"(channel {exp_cid}, ordinal {exp_ord})"
-                )
-            obs = _validate_companion_json(
-                msg.data, expected_channel_id=exp_cid, expected_ordinal=exp_ord
-            )
-            # Verify effective key profile compatibility for selected keyed channels
-            if exp_cid in keyed_data_cids:
-                prof_ref = obs.get("effective_key_profile_ref")
-                if not prof_ref:
-                    raise UnsupportedError(
-                        f"Keyed channel {exp_cid} lacks verified effective_key_profile_ref"
-                    )
-                if allowed_key_profiles is not None and prof_ref not in allowed_key_profiles:
-                    raise UnsupportedError(
-                        f"Keyed profile '{prof_ref}' not compatible with approved replay profiles"
-                    )
-            pending_keyed = None
-            continue
-
-        if ckind == "keyed_data_observation":
-            raise McapFormatError(
-                "Orphan or duplicate G-MCAP companion observation without preceding keyed Data"
-            )
-        if ckind == "lifecycle":
-            try:
-                ev = json.loads(msg.data.decode("utf-8"))
+                    try:
+                        if state["error"] is None:
+                            segments.add(record)
+                            stats["written"] += 1
+                        else:
+                            stats["failed"] += 1
+                    except Exception as exc:
+                        with lock:
+                            state["error"] = state["error"] or exc
+                        stats["failed"] += 1
+                    finally:
+                        with lock:
+                            state["bytes"] -= len(record.payload)
+                        record = None
+                if state["error"] is None:
+                    segments.finish()
             except Exception as exc:
-                raise McapFormatError(f"Invalid lifecycle record JSON: {exc}") from exc
-            lifecycle_events.append(ev)
-            continue
-        if ckind == "data":
-            ord_now = ordinals[cid]
-            ordinals[cid] = ord_now + 1
-            if ch.metadata.get("dcl.keyed") == "true":
-                pending_keyed = (cid, ord_now)
+                with lock:
+                    state["error"] = state["error"] or exc
+                # Keep draining after an open/finalize failure so teardown can
+                # always enqueue the terminal marker without a blocked producer.
+                while not terminal_seen:
+                    record = pending.get()
+                    if record is None:
+                        terminal_seen = True
+                        break
+                    with lock:
+                        state["bytes"] -= len(record.payload)
+                    stats["failed"] += 1
+                    record = None
+            finally:
+                state["partial_path"] = str(segments.temp) if segments.temp else None
+                try:
+                    state["partial_path"] = segments.close_partial()
+                except Exception as exc:
+                    with lock:
+                        state["error"] = state["error"] or exc
 
-    if pending_keyed is not None:
-        exp_cid, exp_ord = pending_keyed
-        raise McapFormatError(
-            f"Truncated G-MCAP pair at end of segment: missing companion for channel {exp_cid}, ordinal {exp_ord}"
+        worker = threading.Thread(target=writer_owner, name="dcl-mcap-writer")
+        worker.start()
+        subscriptions: list[Any] = []
+
+        def make_callback(topic: str) -> Any:
+            identity = dclpy.TopicIdentity(topic, specs[topic].wire_type_name)
+
+            def callback(message: Any, info: Any) -> None:
+                observed_wall = time.time_ns()
+                with lock:
+                    if not state["accepting"] or state["error"] is not None:
+                        return
+                    if args.count is not None and stats["enqueued"] >= args.count:
+                        return
+                    stats["received"] += 1
+                try:
+                    sample = dclpy.serialize_message(
+                        message, identity, context=session.context
+                    )
+                    size = len(sample.payload)
+                    reader = (
+                        int(info.reader_timestamp)
+                        if info.reader_timestamp_valid
+                        else observed_wall
+                    )
+                    source = (
+                        int(info.writer_timestamp)
+                        if info.writer_timestamp_valid
+                        else reader
+                    )
+                    log_time, publish_time = _timestamp(reader), _timestamp(source)
+                    with lock:
+                        if state["bytes"] + size > args.queue_bytes or pending.full():
+                            stats["dropped"] += 1
+                            return
+                        # Reserve application-owned queue bytes before copying.
+                        # This is distinct physical storage from DMW backing.
+                        state["bytes"] += size
+                    try:
+                        data = bytes(sample.payload)
+                        record = _Record(topic, data, log_time, publish_time)
+                    except Exception:
+                        with lock:
+                            state["bytes"] -= size
+                        raise
+                    with lock:
+                        try:
+                            pending.put_nowait(record)
+                        except queue.Full:
+                            state["bytes"] -= size
+                            stats["dropped"] += 1
+                            return
+                        stats[
+                            "reader_time_fallbacks"
+                        ] += not info.reader_timestamp_valid
+                        stats[
+                            "source_time_fallbacks"
+                        ] += not info.writer_timestamp_valid
+                        stats["enqueued"] += 1
+                except Exception as exc:
+                    with lock:
+                        stats["failed"] += 1
+                        state["error"] = state["error"] or exc
+
+            return callback
+
+        try:
+            qos = dclpy.Qos.keep_last(64)
+            if args.transient_local:
+                qos.set_durability(dclpy.DurabilityKind.TRANSIENT_LOCAL)
+            for topic in topics:
+                subscriptions.append(
+                    session.node.create_subscription(
+                        classes[topic],
+                        topic,
+                        make_callback(topic),
+                        qos,
+                        with_message_info=True,
+                    )
+                )
+            deadline = (
+                time.monotonic() + args.duration if args.duration is not None else None
+            )
+            while state["error"] is None and not session.interrupted:
+                if args.count is not None and stats["enqueued"] >= args.count:
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                session.executor.spin_once(
+                    min(0.05, max(0.0, deadline - time.monotonic()))
+                    if deadline
+                    else 0.05
+                )
+            interrupted = session.interrupted
+        except KeyboardInterrupt:
+            interrupted = True
+        except Exception as exc:
+            state["error"] = state["error"] or exc
+        finally:
+            with lock:
+                state["accepting"] = False
+            for subscription in subscriptions:
+                try:
+                    subscription.close()
+                except Exception as exc:
+                    state["error"] = state["error"] or exc
+            pending.put(None)
+            worker.join()
+        emit_result(
+            {
+                **stats,
+                "payload_kind": "typed_reencoded",
+                "files": segments.paths,
+                "complete": state["error"] is None,
+                "partial": state["error"] is not None,
+                "partial_file": state["partial_path"],
+                "interrupted": interrupted,
+                "first_error": str(state["error"]) if state["error"] else None,
+                "timestamp_fallback_scope": "enqueued",
+            },
+            output_format=cfg.output_format,
         )
+        if state["error"] is not None:
+            raise state["error"]
+    return EXIT_INTERRUPTED if interrupted else EXIT_OK
 
-    return contents, channel_archives, lifecycle_events
+
+def _verify_channel(
+    stream: McapStream, channel: Channel, mode: str
+) -> tuple[type, Any]:
+    required = (
+        "dcl.mode",
+        "dcl.wire_type",
+        "dcl.canonical_name",
+        "dcl.provider_schema_sha256",
+        "dcl.representation",
+        "dcl.payload_kind",
+    )
+    metadata = channel.metadata
+    if any(not metadata.get(key) for key in required):
+        raise McapFormatError("Channel lacks required Provider identity metadata")
+    if channel.topic != normalize_name(channel.topic):
+        raise McapFormatError("Channel topic must be a canonical logical name")
+    if metadata["dcl.mode"] != mode:
+        raise TypeMismatchError(
+            "Replay RuntimeMode conflicts with selected recording channel"
+        )
+    if (
+        metadata["dcl.representation"] != "xcdr1"
+        or metadata["dcl.payload_kind"] != "typed_reencoded"
+    ):
+        raise UnsupportedError(
+            "Unsupported payload kind or unqualified CDR representation"
+        )
+    info = dclpy.describe_interface(metadata["dcl.canonical_name"])
+    cls = dclpy.resolve_interface(info.canonical_name)
+    name, encoding, text = require_schema(info)
+    schema = stream.schemas[channel.schema_id]
+    if (
+        info.kind != dclpy.InterfaceKind.MESSAGE
+        or info.wire_type_name != metadata["dcl.wire_type"]
+        or not _HEX64.fullmatch(metadata["dcl.provider_schema_sha256"])
+        or info.schema_digest != metadata["dcl.provider_schema_sha256"]
+        or (schema.name, schema.encoding, schema.data)
+        != (name, encoding, text.encode("utf-8"))
+    ):
+        raise TypeMismatchError(
+            "Recorded wire name, digest or Schema conflicts with installed Provider"
+        )
+    return cls, info
 
 
 def cmd_replay(cfg: SessionConfig, args: Any) -> int:
-    files = list(args.files)
-    if not files:
-        raise InvalidArgumentError("At least one MCAP file is required for replay")
-    rate = float(getattr(args, "rate", 1.0))
-    start_offset = float(getattr(args, "start_offset", 0.0))
-    duration = getattr(args, "duration", None)
-    topic_filter = (
-        {normalize_name(t) for t in args.topic}
-        if getattr(args, "topic", None)
-        else None
-    )
-    allowed_key_profiles = (
-        set(args.allow_keyed_profile)
-        if getattr(args, "allow_keyed_profile", None)
-        else None
-    )
-
-    if not (rate > 0.0 and rate != float("inf")):
-        raise InvalidArgumentError("--rate must be finite and positive")
-    if start_offset < 0.0:
-        raise InvalidArgumentError("--start-offset must be non-negative")
-    if duration is not None and duration <= 0.0:
-        raise InvalidArgumentError("--duration must be positive")
-
-    # 1. FULL PREFLIGHT across ALL segments BEFORE creating any DDS writer!
-    segments: list[tuple[McapFileContents, dict[int, bytes], list[dict[str, Any]]]] = []
-    all_lifecycle_events: list[dict[str, Any]] = []
-    for fpath in files:
-        seg = _preflight_segment(
-            fpath,
-            expected_mode=cfg.runtime_mode.name,
-            topic_filter=topic_filter,
-            allowed_key_profiles=allowed_key_profiles,
-        )
-        segments.append(seg)
-        all_lifecycle_events.extend(seg[2])
-
+    _positive(args.rate, "rate")
+    _positive(args.duration, "duration")
+    if not math.isfinite(args.start_offset) or args.start_offset < 0:
+        raise InvalidArgumentError("start-offset must be finite and non-negative")
+    limits = ReadLimits(file_bytes=args.max_input_file_bytes)
+    filters = {normalize_name(topic) for topic in args.topic or ()}
+    published = 0
+    incomplete = False
+    integrity: list[dict[str, Any]] = []
     with ToolSession(cfg) as session:
-        # 2. Prepare publishers transactionally (rollback all if any channel fails!)
-        publishers: dict[tuple[int, int], tuple[str, Any, Any, dclpy.TopicIdentity, str]] = {}
-        created_pubs: list[Any] = []
         try:
-            for seg_idx, (contents, channel_archives, _) in enumerate(segments):
-                for cid, ch in contents.channels.items():
-                    if ch.metadata.get("dcl.channel_kind") != "data":
-                        continue
-                    if topic_filter is not None and ch.topic not in topic_filter:
-                        continue
-                    qos = _qos_from_json(ch.metadata["dcl.qos_json"])
-                    pkind = ch.metadata["dcl.payload_kind"]
-                    wire_type = ch.metadata["dcl.wire_type"]
-                    tid = dclpy.TopicIdentity(ch.topic, wire_type)
-
-                    if pkind == "raw_cdr":
-                        arch = dclpy.TypeArchive.from_bytes(channel_archives[cid])
-                        rt = session.context.import_type_archive(arch)
-                        if rt.identity.wire_type_name != wire_type:
-                            raise TypeMismatchError(
-                                f"Archive wire type '{rt.identity.wire_type_name}' != channel '{wire_type}'"
+            for filename in args.files:
+                with open(filename, "rb") as file:
+                    original = os.fstat(file.fileno())
+                    preflight = McapStream(file, limits, validate_crcs=False)
+                    selected: dict[int, tuple[Channel, type, Any]] = {}
+                    # Metadata planning is streaming and bounded, not a payload
+                    # cache. All selected modes/Providers are checked before
+                    # the first endpoint is created; CRCs are checked on replay.
+                    for record in preflight.records():
+                        if isinstance(record, Channel) and (
+                            not filters or record.topic in filters
+                        ):
+                            cls, info = _verify_channel(
+                                preflight, record, cfg.runtime_mode.name.lower()
                             )
-                        pub = session.node.create_generic_publisher(ch.topic, rt, qos)
-                        created_pubs.append(pub)
-                        publishers[(seg_idx, cid)] = ("raw_cdr", pub, rt, tid, "")
-                    else:
-                        psha = ch.metadata["dcl.provider_schema_sha256"]
-                        static = _try_resolve_static_provider(wire_type)
-                        if static is None:
-                            raise NotFoundError(
-                                f"Static provider required for typed_reencoded channel '{ch.topic}' ({wire_type})"
-                            )
-                        msg_cls, _ = static
-                        info = next(
-                            (i for i in dclpy.list_interfaces() if i.wire_type_name == wire_type),
-                            None,
+                            selected[record.id] = (record, cls, info)
+                    if not selected:
+                        raise NotFoundError(
+                            "No selected Provider channels in recording"
                         )
-                        if info is None or info.schema_digest != psha:
-                            raise TypeMismatchError(
-                                f"Provider schema_digest mismatch for '{ch.topic}': "
-                                f"recorded={psha}, local={info.schema_digest if info else None}"
+                    current = os.fstat(file.fileno())
+                    if (current.st_size, current.st_mtime_ns, current.st_ino) != (
+                        original.st_size,
+                        original.st_mtime_ns,
+                        original.st_ino,
+                    ):
+                        raise McapFormatError("MCAP changed during metadata planning")
+                    file.seek(0)
+                    stream = McapStream(file, limits)
+                    publishers: dict[int, Any] = {}
+                    first_log: int | None = None
+                    previous_log: int | None = None
+                    target = time.monotonic()
+                    try:
+                        for channel_id, (channel, cls, _) in selected.items():
+                            publishers[channel_id] = session.node.create_publisher(
+                                cls, channel.topic
                             )
-                        pub = session.node.create_publisher(msg_cls, ch.topic, qos)
-                        created_pubs.append(pub)
-                        publishers[(seg_idx, cid)] = ("typed_reencoded", pub, msg_cls, tid, psha)
-
-            # 3. Verify TOCTOU file identity right before starting replay!
-            for contents, _, _ in segments:
-                verify_path_identity_unchanged(contents.path, contents.file_identity)
-
-            # Give peers a brief discovery window if requested
-            if cfg.discover_sec > 0.0:
-                session.spin_for(min(0.2, cfg.discover_sec))
-
-            # 4. Merge Data messages across segments by (log_time, seg_idx, record_idx)
-            merged: list[tuple[int, int, int, Any]] = []
-            for seg_idx, (contents, _, _) in enumerate(segments):
-                for rec_idx, msg in enumerate(contents.messages):
-                    if (seg_idx, msg.channel_id) in publishers:
-                        merged.append((msg.log_time, seg_idx, rec_idx, msg))
-            merged.sort(key=lambda item: (item[0], item[1], item[2]))
-
-            sent_count = 0
-            if merged:
-                first_log_ns = merged[0][0]
-                offset_ns = int(start_offset * 1e9)
-                dur_ns = None if duration is None else int(duration * 1e9)
-                steady_start = time.monotonic()
-
-                for log_ns, seg_idx, _, msg in merged:
-                    if session.interrupted:
-                        break
-                    rel_ns = log_ns - first_log_ns
-                    if rel_ns < offset_ns:
-                        continue
-                    if dur_ns is not None and (rel_ns - offset_ns) > dur_ns:
-                        break
-                    # Absolute steady schedule; late samples sent immediately without resetting baseline
-                    target_mono = steady_start + ((rel_ns - offset_ns) / 1e9) / rate
-                    now_mono = time.monotonic()
-                    if target_mono > now_mono:
-                        session.spin_for(target_mono - now_mono)
-                    if session.interrupted:
-                        break
-
-                    # Re-check TOCTOU identity if needed on segment boundary
-                    verify_path_identity_unchanged(
-                        segments[seg_idx][0].path, segments[seg_idx][0].file_identity
-                    )
-
-                    pkind, pub, type_obj, tid, psha = publishers[(seg_idx, msg.channel_id)]
-                    if pkind == "raw_cdr":
-                        owned = session.context.make_owned_payload(msg.data)
-                        sample = type_obj.make_data_sample(tid, owned)
-                        pub.publish(sample)
-                    else:
-                        typed_msg = dclpy.deserialize_message(
-                            msg.data,
-                            type_obj,
-                            context=session.context,
-                            topic_identity=tid,
-                            recorded_schema_digest=psha,
-                        )
-                        pub.publish(typed_msg)
-                    sent_count += 1
-        finally:
-            for pub in created_pubs:
-                try:
-                    pub.close()
-                except Exception:
-                    pass
-
-        result_doc = {
-            "files": files,
-            "mode": cfg.runtime_mode.name,
-            "sent_data_records": sent_count,
-            "skipped_lifecycle_records": len(all_lifecycle_events),
-            "lifecycle_events": all_lifecycle_events,
-            "interrupted": bool(session.interrupted),
-        }
-        emit_result(result_doc, output_format=cfg.output_format)
-
-        if session.interrupted:
-            return EXIT_INTERRUPTED
-        if all_lifecycle_events:
-            raise ToolFailure(
-                exit_code=EXIT_UNSUPPORTED,
-                category="UnsupportedLifecycleReplay",
-                operation="replay",
-                target=",".join(files),
-                diagnostic=(
-                    f"Skipped {len(all_lifecycle_events)} lifecycle (dispose/unregister) record(s); "
-                    "V1 GenericPublisher does not replay lifecycle operations"
-                ),
+                        ready_deadline = time.monotonic() + cfg.discover_sec
+                        while publishers and any(
+                            pub.matched_subscriber_count() == 0
+                            for pub in publishers.values()
+                        ):
+                            remaining = ready_deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            session.executor.spin_once(min(0.05, remaining))
+                            if session.interrupted:
+                                raise KeyboardInterrupt()
+                        for record in stream.records():
+                            if (
+                                not isinstance(record, Message)
+                                or record.channel_id not in selected
+                            ):
+                                continue
+                            channel, cls, info = selected[record.channel_id]
+                            if stream.channels[record.channel_id] != channel:
+                                raise McapFormatError(
+                                    "Channel changed between planning and replay"
+                                )
+                            if first_log is None:
+                                first_log = record.log_time
+                            elapsed = (record.log_time - first_log) / 1e9
+                            if elapsed < args.start_offset:
+                                continue
+                            if (
+                                args.duration is not None
+                                and elapsed > args.start_offset + args.duration
+                            ):
+                                incomplete = True
+                                break
+                            if (
+                                cdr_representation(record.data)
+                                != channel.metadata["dcl.representation"]
+                            ):
+                                raise TypeMismatchError(
+                                    "CDR encapsulation disagrees with Channel"
+                                )
+                            message = dclpy.deserialize_message(
+                                record.data,
+                                cls,
+                                context=session.context,
+                                topic_identity=dclpy.TopicIdentity(
+                                    channel.topic, info.wire_type_name
+                                ),
+                                recorded_schema_digest=info.schema_digest,
+                            )
+                            if previous_log is not None:
+                                target += (
+                                    max(0, record.log_time - previous_log)
+                                    / 1e9
+                                    / args.rate
+                                )
+                            previous_log = record.log_time
+                            while time.monotonic() < target:
+                                session.executor.spin_once(
+                                    min(0.05, max(0.0, target - time.monotonic()))
+                                )
+                                if session.interrupted:
+                                    raise KeyboardInterrupt()
+                            if session.interrupted:
+                                raise KeyboardInterrupt()
+                            publishers[record.channel_id].publish(message)
+                            published += 1
+                        integrity.append(dict(stream.integrity))
+                        current = os.fstat(file.fileno())
+                        if (current.st_size, current.st_mtime_ns) != (
+                            original.st_size,
+                            original.st_mtime_ns,
+                        ):
+                            raise McapFormatError("MCAP changed while replaying")
+                    finally:
+                        for publisher in publishers.values():
+                            publisher.close()
+                if incomplete:
+                    break
+        except BaseException as exc:
+            emit_result(
+                {
+                    "published": published,
+                    "failed": 1,
+                    "partial": published > 0,
+                    "complete": False,
+                    "first_error": str(exc),
+                    "integrity": integrity,
+                },
+                output_format=cfg.output_format,
             )
+            if isinstance(exc, McapUnsupportedError):
+                raise UnsupportedError(str(exc)) from exc
+            raise
+    emit_result(
+        {
+            "published": published,
+            "failed": 0,
+            "partial": incomplete,
+            "complete": not incomplete,
+            "integrity": integrity,
+            "domain_id": cfg.domain_id,
+            "runtime_mode": cfg.runtime_mode.name,
+        },
+        output_format=cfg.output_format,
+    )
     return EXIT_OK

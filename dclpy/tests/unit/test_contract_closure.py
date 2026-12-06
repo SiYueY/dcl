@@ -1,7 +1,7 @@
 """DCLPY Contract Closure Verification Suite (C3 + C4 + C6).
 
-Verifies exact runtime parity against the frozen canonical `.pyi` stubs (191 symbols in
-`__init__.pyi` + all 18 submodules) and tests every closed P0/P1 client library contract.
+Verifies exact runtime parity against the frozen canonical `.pyi` stubs (157 symbols in
+`__init__.pyi` + canonical submodules) and tests every closed P0/P1 client library contract.
 """
 from __future__ import annotations
 
@@ -25,8 +25,6 @@ from dclpy import (
     HistoryKind,
     HistoryPolicy,
     InvalidStateError,
-    LocatorKey,
-    LocatorKind,
     Logger,
     NativeResourceLimits,
     Parameter,
@@ -58,14 +56,14 @@ def test_frozen_pyi_exact_all_and_submodule_parity():
             for t in node.targets:
                 if isinstance(t, ast.Name) and t.id == "__all__":
                     oracle_all = [e.value for e in node.value.elts if isinstance(e, ast.Constant)]
-    assert len(oracle_all) == 191
+    assert len(oracle_all) == 157
     assert set(dclpy.__all__) == set(oracle_all)
     missing_runtime = [name for name in oracle_all if not hasattr(dclpy, name)]
     assert missing_runtime == [], f"Missing runtime symbols on dclpy: {missing_runtime}"
 
-    # Verify all 18 submodule .pyi files correspond to importable runtime submodules
+    # Verify all canonical submodule .pyi files correspond to importable runtime submodules
     pyi_submodules = sorted(p.stem for p in pkg_dir.glob("*.pyi") if p.stem != "__init__")
-    assert len(pyi_submodules) == 18
+    assert set(pyi_submodules) == {'publisher', 'event', 'executor', 'asyncio_executor', 'serialization', 'qos', 'graph', 'exceptions', 'client', 'context', 'node', 'action', 'service', 'timer', 'future', 'subscription', 'parameter'}
     for sub in pyi_submodules:
         mod = importlib.import_module(f"dclpy.{sub}")
         sub_tree = ast.parse((pkg_dir / f"{sub}.pyi").read_text(encoding="utf-8"))
@@ -110,7 +108,7 @@ def test_context_options_resource_usage_and_qos_compatibility():
     dep.transport = TransportPolicy.UDPV4
     limits = NativeResourceLimits()
     limits.max_samples = 2048
-    policy = ResourcePolicy(max_lookup_jobs=8)
+    policy = ResourcePolicy(max_callback_tasks=8)
 
     with Context(
         domain_id=185,
@@ -134,7 +132,6 @@ def test_context_options_resource_usage_and_qos_compatibility():
             "tombstones",
             "early_responses",
             "goal_records",
-            "lookup_jobs",
             "callback_tasks",
             "service_tasks",
             "execute_tasks",
@@ -168,10 +165,6 @@ def test_context_options_resource_usage_and_qos_compatibility():
         assert q_ok.history().depth == 5
         assert check_qos_compatibility(q_ok, q_req_explicit).compatibility == QosCompatibility.COMPATIBLE
 
-        # LocatorKey check
-        loc = LocatorKey.create(LocatorKind.UDPV4, b"\x00" * 12 + bytes([127, 0, 0, 1]), 7400)
-        assert loc.kind == LocatorKind.UDPV4
-        assert loc.port == 7400
     assert ctx.is_shutdown()
 
 

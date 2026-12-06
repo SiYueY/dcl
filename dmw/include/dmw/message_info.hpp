@@ -1,7 +1,6 @@
 #ifndef DMW_MESSAGE_INFO_HPP_
 #define DMW_MESSAGE_INFO_HPP_
 
-#include <array>
 #include <cstdint>
 #include "dmw/gid.hpp"
 
@@ -16,8 +15,6 @@ struct MessageInfo {
     bool writer_timestamp_valid{false};
     bool reader_timestamp_valid{false};
     bool writer_sequence_valid{false};
-    std::array<std::uint8_t, 16> instance_handle{};
-    bool instance_handle_valid{false};
 };
 
 }  // namespace dmw

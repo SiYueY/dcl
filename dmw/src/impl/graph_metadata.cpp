@@ -1,5 +1,4 @@
 #include "impl/graph_metadata.hpp"
-#include "impl/native_payload_operation.hpp"
 #include "impl/graph_metadata_codec.hpp"
 #include "impl/graph_names.hpp"
 
@@ -435,7 +434,7 @@ std::optional<std::uint64_t> GraphMetadataTransport::publish_snapshot_once(
             return std::nullopt;
         }
         NativeSample sample(*type_, NativeSample::Kind::TypedInput, &snapshot, size);
-        NativePayloadOperation payload_operation;
+
         if (writer_->write(&sample, eprosima::fastdds::dds::HANDLE_NIL) !=
             eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK) {
             return std::nullopt;

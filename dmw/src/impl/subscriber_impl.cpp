@@ -69,9 +69,7 @@ Result<bool> Subscriber::Impl::read(void* message, MessageInfo& info) {
         // Treat that ambiguous value as unavailable.
         const bool source_available = sample_info.source_timestamp.seconds() != 0 ||
                                       sample_info.source_timestamp.fraction() != 0;
-        info = impl::to_message_info(
-            sample_info, dmw::impl::MessageTypeAccess::codec(type_)->m_isGetKeyDefined,
-            source_available);
+        info = impl::to_message_info(sample_info, source_available);
         return Result<bool>::success(true);
     }
     return Result<bool>::success(false);

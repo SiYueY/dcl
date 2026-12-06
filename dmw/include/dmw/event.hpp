@@ -10,8 +10,6 @@
 
 namespace dmw {
 
-class GenericPublisher;
-class GenericSubscriber;
 class Publisher;
 class Subscriber;
 class WaitSet;
@@ -34,8 +32,6 @@ public:
     Result<bool> take(EventInfo& info);
 
 private:
-    friend class GenericPublisher;
-    friend class GenericSubscriber;
     friend class Publisher;
     friend class Subscriber;
     friend class WaitSet;

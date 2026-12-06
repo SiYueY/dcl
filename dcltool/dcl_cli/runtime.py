@@ -25,7 +25,6 @@ class SessionConfig:
     discover_sec: float = 0.5
     include_hidden: bool = False
     debug: bool = False
-    enable_statistics: bool = False
     cli_args: tuple[str, ...] = ()
 
 
@@ -117,21 +116,13 @@ class ToolSession:
         self._prev_sigint: Any = None
         self._sigint_installed = False
 
-        obs = None
-        if config.enable_statistics:
-            obs = dclpy.ObservabilityOptions()
-            obs.collect_native_statistics = True
-            obs.publish_local_statistics = True
-            obs.metrics = dclpy.MetricKindMask.all()
-
         self.context = dclpy.Context(
             domain_id=config.domain_id,
             runtime_mode=config.runtime_mode,
-            args=list(config.cli_args) if config.cli_args else None,
-            observability=obs,
+            arguments=config.cli_args,
         )
         node_name = f"_dclcli_{os.getpid()}_{next(_NODE_SEQ)}"
-        self.node = dclpy.Node(node_name, context=self.context)
+        self.node = self.context.create_node(node_name)
         self.executor = dclpy.SingleThreadedExecutor(self.context)
         self.executor.add_node(self.node)
 

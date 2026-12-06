@@ -105,21 +105,9 @@ add_library(dmw SHARED
     src/impl/type_identity_relations.cpp
     src/impl/native_sample.cpp
     src/impl/payload_admission.cpp
-    src/impl/extension_runtime.cpp
-    src/impl/observability_runtime.cpp
-    src/impl/type_archive_codec.cpp
-    src/impl/type_model.cpp
-    src/impl/type_registry.cpp
-    src/observability.cpp
+    src/impl/serialized_payload_budget.cpp
     src/owned_payload.cpp
-    src/generic_instance_key.cpp
     src/serialized_sample.cpp
-    src/type_archive.cpp
-    src/runtime_type.cpp
-    src/dynamic_value.cpp
-    src/generic_conversion.cpp
-    src/generic_publisher.cpp
-    src/generic_subscriber.cpp
     src/client.cpp
     src/impl/client_impl.cpp
     src/event.cpp
@@ -305,33 +293,6 @@ if(BUILD_TESTING)
     target_link_libraries(dmw_graph_metadata_codec_test PRIVATE dmw::dmw fastcdr)
     add_test(NAME dmw.graph_metadata_codec COMMAND dmw_graph_metadata_codec_test)
     set_tests_properties(dmw.graph_metadata_codec PROPERTIES LABELS "unit" TIMEOUT 30)
-    add_executable(dmw_generic_runtime_test test/generic_runtime_test.cpp)
-    target_include_directories(dmw_generic_runtime_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(dmw_generic_runtime_test PRIVATE dmw::fastdds_binding fastcdr)
-    add_test(NAME dmw.generic_runtime COMMAND dmw_generic_runtime_test)
-    set_tests_properties(dmw.generic_runtime PROPERTIES
-        ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
-        LABELS "unit;integration;generic" TIMEOUT 60)
-
-    add_executable(dmw_type_archive_test test/type_archive_test.cpp)
-    target_include_directories(dmw_type_archive_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(dmw_type_archive_test PRIVATE dmw::fastdds_binding fastcdr OpenSSL::Crypto)
-    add_test(NAME dmw.type_archive COMMAND dmw_type_archive_test)
-    set_tests_properties(dmw.type_archive PROPERTIES
-        ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
-        LABELS "unit;integration;generic;archive" TIMEOUT 60)
-
-    add_executable(dmw_observability_test
-        test/observability_test.cpp
-        src/impl/observability_runtime.cpp
-        src/impl/extension_runtime.cpp
-    )
-    target_include_directories(dmw_observability_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(dmw_observability_test PRIVATE dmw::fastdds_binding fastcdr)
-    add_test(NAME dmw.observability COMMAND dmw_observability_test)
-    set_tests_properties(dmw.observability PROPERTIES
-        ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
-        LABELS "unit;integration;observability" TIMEOUT 60)
     target_link_libraries(dmw_message_type_test PRIVATE dmw::fastdds_binding)
     add_test(NAME dmw.message_type COMMAND dmw_message_type_test)
     set_tests_properties(dmw.message_type PROPERTIES LABELS "unit")

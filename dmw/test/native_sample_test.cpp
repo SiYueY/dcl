@@ -187,7 +187,6 @@ void roundtrip(
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     assert(info.writer_sequence_valid);
-    assert(!info.instance_handle_valid);
     if (pair_witness) {
         // The registration can learn a pair without mutating either public
         // snapshot, and retired facts must not authorize a fresh registration.

@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 import dclpy
 
-from . import commands_core, commands_ext, mcap_commands
+from . import commands_core, commands_data, mcap_commands
 from .exit_codes import EXIT_OK, EXIT_USAGE, ToolFailure, classify_exception, emit_error
 from .runtime import SessionConfig
 
@@ -76,11 +76,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Include hidden/internal DCL/ROS entities",
     )
     parser.add_argument(
-        "--enable-statistics",
-        action="store_true",
-        help="Enable observability statistics collection on tool Context",
-    )
-    parser.add_argument(
         "--debug",
         action="store_true",
         help="Include exception tracebacks in error diagnostics",
@@ -96,9 +91,6 @@ def build_parser() -> argparse.ArgumentParser:
     p = s_node.add_parser("info", help="Show endpoints of a logical node")
     p.add_argument("node", help="Logical node FQN")
     p.set_defaults(handler=commands_core.cmd_node_info, op="node info", target_attr="node")
-    p = s_node.add_parser("stats", help="Query observability statistics for a node")
-    p.add_argument("node", help="Logical node FQN")
-    p.set_defaults(handler=commands_ext.cmd_node_stats, op="node stats", target_attr="node")
 
     # --- topic ---
     p_topic = sub.add_parser("topic", help="Inspect and interact with topics")
@@ -111,51 +103,38 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(handler=commands_core.cmd_topic_info, op="topic info", target_attr="topic")
     p = s_topic.add_parser("idl", help="Show verified OMG IDL schema for a topic")
     p.add_argument("topic", help="Logical topic name")
-    p.add_argument("--archive", default=None, help="Optional TypeArchive file for cold inspection")
-    p.set_defaults(handler=commands_ext.cmd_topic_idl, op="topic idl", target_attr="topic")
-    p = s_topic.add_parser("keys", help="Show verified key members for a topic")
-    p.add_argument("topic", help="Logical topic name")
-    p.add_argument("--archive", default=None, help="Optional TypeArchive file for cold inspection")
-    p.set_defaults(handler=commands_ext.cmd_topic_keys, op="topic keys", target_attr="topic")
-    p = s_topic.add_parser("echo", help="Subscribe and print topic samples (typed or generic fallback)")
+    p.set_defaults(handler=commands_data.cmd_topic_idl, op="topic idl", target_attr="topic")
+
+    p = s_topic.add_parser("echo", help="Subscribe and print topic samples with installed Provider")
     p.add_argument("topic", help="Logical topic name")
     p.add_argument("--type", default=None, help="Optional explicit interface type")
-    p.add_argument("--archive", default=None, help="Optional TypeArchive file for generic decode")
     p.add_argument("--count", type=int, default=None, help="Stop after N samples")
     p.add_argument("--duration", type=float, default=None, help="Stop after duration in seconds")
     p.add_argument("--raw", action="store_true", help="Output raw CDR bytes without decoding")
     p.add_argument("--transient-local", action="store_true", help="Use TRANSIENT_LOCAL durability")
-    p.set_defaults(handler=commands_ext.cmd_topic_echo, op="topic echo", target_attr="topic")
-    p = s_topic.add_parser("pub", help="Publish samples to a topic (typed or generic fallback)")
+    p.set_defaults(handler=commands_data.cmd_topic_echo, op="topic echo", target_attr="topic")
+    p = s_topic.add_parser("pub", help="Publish samples to a topic with installed Provider")
     p.add_argument("topic", help="Logical topic name")
     p.add_argument("type", help="Interface or wire type name")
     p.add_argument("value", nargs="?", default="{}", help="YAML/JSON payload")
     p.add_argument("--once", action="store_true", help="Publish once and exit")
     p.add_argument("--times", type=int, default=1, help="Number of samples to publish (default: 1)")
     p.add_argument("--rate", type=float, default=1.0, help="Publish rate in Hz (default: 1.0)")
-    p.add_argument("--archive", default=None, help="Optional TypeArchive file for generic publish")
     p.add_argument("--transient-local", action="store_true", help="Use TRANSIENT_LOCAL durability")
-    p.set_defaults(handler=commands_ext.cmd_topic_pub, op="topic pub", target_attr="topic")
+    p.set_defaults(handler=commands_data.cmd_topic_pub, op="topic pub", target_attr="topic")
     p = s_topic.add_parser("hz", help="Measure topic arrival rate locally")
     p.add_argument("topic", help="Logical topic name")
     p.add_argument("--type", default=None, help="Optional explicit interface type")
-    p.add_argument("--archive", default=None, help="Optional TypeArchive file")
     p.add_argument("--count", type=int, default=None, help="Sample count limit")
     p.add_argument("--duration", type=float, default=None, help="Measurement duration in seconds")
-    p.set_defaults(handler=commands_ext.cmd_topic_hz, op="topic hz", target_attr="topic")
+    p.set_defaults(handler=commands_data.cmd_topic_hz, op="topic hz", target_attr="topic")
     p = s_topic.add_parser("bw", help="Measure topic bandwidth locally")
     p.add_argument("topic", help="Logical topic name")
     p.add_argument("--type", default=None, help="Optional explicit interface type")
-    p.add_argument("--archive", default=None, help="Optional TypeArchive file")
     p.add_argument("--count", type=int, default=None, help="Sample count limit")
     p.add_argument("--duration", type=float, default=None, help="Measurement duration in seconds")
-    p.set_defaults(handler=commands_ext.cmd_topic_bw, op="topic bw", target_attr="topic")
-    p = s_topic.add_parser("latency", help="Query topic latency statistics")
-    p.add_argument("topic", help="Logical topic name")
-    p.set_defaults(handler=commands_ext.cmd_topic_latency, op="topic latency", target_attr="topic")
-    p = s_topic.add_parser("loss", help="Query topic packet/byte loss statistics")
-    p.add_argument("topic", help="Logical topic name")
-    p.set_defaults(handler=commands_ext.cmd_topic_loss, op="topic loss", target_attr="topic")
+    p.set_defaults(handler=commands_data.cmd_topic_bw, op="topic bw", target_attr="topic")
+
 
     # --- service ---
     p_srv = sub.add_parser("service", help="Inspect and call services")
@@ -234,19 +213,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.set_defaults(handler=commands_core.cmd_doctor, op="doctor", target_attr=None)
 
     # --- record ---
-    p_rec = sub.add_parser("record", help="Record topics to MCAP (raw CDR or typed_reencoded)")
+    p_rec = sub.add_parser("record", help="Record topics to MCAP (Provider typed_reencoded)")
     p_rec.add_argument("topics", nargs="+", help="Logical topic name(s) to record")
     p_rec.add_argument("--output", dest="output_path", required=True, help="Output MCAP file path")
     p_rec.add_argument("--duration", type=float, default=None, help="Recording duration in seconds")
     p_rec.add_argument("--count", type=int, default=None, help="Stop after N admitted records")
     p_rec.add_argument("--max-file-bytes", type=int, default=None, help="Rotate segment after bytes")
     p_rec.add_argument("--max-file-duration", type=float, default=None, help="Rotate segment after seconds")
-    p_rec.add_argument("--raw-only", action="store_true", help="Require qualified RuntimeType raw CDR; do not downgrade")
     p_rec.add_argument("--type", dest="type_override", action="append", default=None, help="Explicit TOPIC=INTERFACE override")
-    p_rec.add_argument("--archive", dest="archive_override", action="append", default=None, help="Explicit TOPIC=ARCHIVE_PATH override")
-    p_rec.add_argument("--keyed-topic", action="append", default=None, help="Mark topic as keyed for G-MCAP companion capture")
-    p_rec.add_argument("--key-profile-ref", default=None, help="Verified effective key profile reference")
-    p_rec.add_argument("--queue-records", type=int, default=1024, help="Bounded queue record limit (default: 1024)")
+    p_rec.add_argument("--queue-records", dest="queue_samples", type=int, default=1024, help="Bounded queue record limit (default: 1024)")
     p_rec.add_argument("--queue-bytes", type=int, default=128 * 1024 * 1024, help="Bounded queue byte limit (default: 128 MiB)")
     p_rec.add_argument("--transient-local", action="store_true", help="Subscribe with TRANSIENT_LOCAL durability")
     p_rec.set_defaults(handler=mcap_commands.cmd_record, op="record", target_attr="output_path")
@@ -258,7 +233,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--start-offset", type=float, default=0.0, help="Skip leading seconds (default: 0.0)")
     p_rep.add_argument("--duration", type=float, default=None, help="Maximum playback duration in seconds")
     p_rep.add_argument("--topic", action="append", default=None, help="Filter topic(s) to replay")
-    p_rep.add_argument("--allow-keyed-profile", action="append", default=None, help="Approved effective key profile ref(s)")
+    p_rep.add_argument("--max-input-file-bytes", type=int, default=68719476736)
     p_rep.set_defaults(handler=mcap_commands.cmd_replay, op="replay", target_attr=None)
 
     return parser
@@ -300,7 +275,6 @@ def main(argv: list[str] | None = None) -> int:
             discover_sec=float(args.discover_timeout),
             include_hidden=bool(args.include_hidden),
             debug=debug,
-            enable_statistics=bool(args.enable_statistics),
         )
         op = getattr(args, "op", "cli")
         t_attr = getattr(args, "target_attr", None)

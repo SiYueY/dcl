@@ -8,7 +8,6 @@
 #include "dmw/wait_result.hpp"
 #include "impl/context_impl.hpp"
 #include "impl/action_impl.hpp"
-#include "impl/generic_subscriber_impl.hpp"
 #include "impl/graph_impl.hpp"
 #include "impl/time_jump_event_impl.hpp"
 #include "impl/timer_impl.hpp"
@@ -29,10 +28,6 @@ Result<WaitableRegistration> WaitSet::add(GuardCondition& value) {
 }
 
 Result<WaitableRegistration> WaitSet::add(Subscriber& value) {
-    return impl_->add(value.impl_->wait_state(), WaitableKind::Subscriber);
-}
-
-Result<WaitableRegistration> WaitSet::add(GenericSubscriber& value) {
     return impl_->add(value.impl_->wait_state(), WaitableKind::Subscriber);
 }
 

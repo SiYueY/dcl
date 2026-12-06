@@ -54,8 +54,10 @@ def compute_dclschema1_digest(sources: dict[str, bytes]) -> str:
     hasher = hashlib.sha256()
     hasher.update(b"DCLSCHEMA1")
     for rel_path in sorted(sources.keys()):
-        if ".." in Path(rel_path).parts or rel_path.startswith("/"):
-            raise ValueError(f"Path traversal forbidden in schema closure: {rel_path}")
+        if (not rel_path or "\\" in rel_path or rel_path.startswith("/")
+                or any(part in {"", ".", ".."} for part in rel_path.split("/"))
+                or "\0" in rel_path):
+            raise ValueError(f"Invalid canonical schema path: {rel_path}")
         raw = sources[rel_path].replace(b"\r\n", b"\n").replace(b"\r", b"\n")
         path_bytes = rel_path.encode("utf-8")
         hasher.update(struct.pack("<I", len(path_bytes)))
@@ -74,6 +76,7 @@ class Package:
     actions: list[Action] = field(default_factory=list)
     includes: set[str] = field(default_factory=set)
     dependencies: set[str] = field(default_factory=set)
+    source_includes: dict[str, tuple[str, ...]] = field(default_factory=dict)
     idl_files: dict[str, Path] = field(default_factory=dict)
     top_level_messages: list[Message] = field(default_factory=list)
     top_level_services: list[Service] = field(default_factory=list)
@@ -109,6 +112,15 @@ def read_package(directory: Path) -> Package:
             f"{package.name}/{group}/detail/{stem}__rosidl_typesupport_fastrtps_cpp.hpp",
         })
         content = parse_idl_file(IdlLocator(directory, relative)).content
+        locators = tuple(element.locator for element in content.elements if isinstance(element, Include))
+        package.source_includes[relative.as_posix()] = locators
+        for locator in locators:
+            parts = locator.split("/")
+            if (len(parts) != 3 or any(part in {"", ".", ".."} for part in parts)
+                    or "\\" in locator or not locator.endswith(".idl")):
+                raise ValueError(f"Invalid ROSIDL source include: {locator}")
+            if parts[0] != package.name:
+                package.dependencies.add(parts[0])
         for element in content.elements:
             if isinstance(element, Message):
                 package.add_message(element)
@@ -140,6 +152,23 @@ def read_package(directory: Path) -> Package:
     return package
 
 
+def collect_source_closure(package: Package, path: Path, loaded: dict[str, Package],
+                           sources: dict[str, bytes]) -> None:
+    relative = path.relative_to(package.directory).as_posix()
+    canonical = package.name + "/" + relative
+    if canonical in sources:
+        return
+    if not path.is_file():
+        raise ValueError(f"Missing ROSIDL source: {canonical}")
+    sources[canonical] = path.read_bytes()
+    for locator in package.source_includes.get(relative, ()):
+        dependency, relative_path = locator.split("/", 1)
+        target = loaded.get(dependency)
+        if target is None:
+            raise ValueError(f"Missing source dependency package: {dependency}")
+        collect_source_closure(target, target.directory / relative_path, loaded, sources)
+
+
 def collect_closure_for_message(
     msg: Message, loaded: dict[str, Package], sources: dict[str, bytes], visited: set[str]
 ) -> None:
@@ -149,21 +178,39 @@ def collect_closure_for_message(
         return
     visited.add(cname)
     pkg = loaded.get(nt.namespaces[0])
+    if pkg is None or cname not in pkg.idl_files:
+        raise ValueError(f"Missing ROSIDL source for {cname}")
     if pkg and cname in pkg.idl_files:
         idl_path = pkg.idl_files[cname]
-        rel = f"{pkg.name}/{idl_path.relative_to(pkg.directory).as_posix()}"
-        if rel not in sources:
-            sources[rel] = idl_path.read_bytes()
+        collect_source_closure(pkg, idl_path, loaded, sources)
     for member in msg.structure.members:
         element = member.type
         while isinstance(element, AbstractNestedType):
             element = element.value_type
         if isinstance(element, NamespacedType):
             dep_pkg = loaded.get(element.namespaces[0])
+            if dep_pkg is None:
+                raise ValueError(f"Missing dependency package: {element.namespaces[0]}")
             if dep_pkg:
                 dep_msg = dep_pkg.messages.get(cpp_key(element))
-                if dep_msg is not None:
-                    collect_closure_for_message(dep_msg, loaded, sources, visited)
+                if dep_msg is None:
+                    raise ValueError(f"Missing ROSIDL dependency: {element}")
+                collect_closure_for_message(dep_msg, loaded, sources, visited)
+
+
+def schema_bundle_for_message(msg: Message, loaded: dict[str, Package]) -> tuple[str, str, str]:
+    sources: dict[str, bytes] = {}
+    collect_closure_for_message(msg, loaded, sources, set())
+    name = canonical_name(msg.structure.namespaced_type)
+    if name + ".idl" not in sources:
+        raise ValueError(f"Missing root ROSIDL source: {name}")
+    parts = []
+    for path in sorted(sources, key=lambda value: value.encode("utf-8")):
+        if not path.endswith(".idl"):
+            raise ValueError(f"ROS2 IDL bundle requires .idl sources: {path}")
+        text = sources[path].replace(b"\r\n", b"\n").replace(b"\r", b"\n").decode("utf-8")
+        parts.append("=" * 80 + "\nIDL: " + path[:-4] + "\n" + text + "\n")
+    return name, "ros2idl", "".join(parts)
 
 
 def digest_for_message(msg: Message, loaded: dict[str, Package]) -> str:
@@ -673,22 +720,25 @@ dclcpp::Result<std::size_t> measure_ros_sample(const Sample& sample) {
         nt = msg.structure.namespaced_type
         cname = canonical_name(nt)
         digest = digest_for_message(msg, loaded)
-        cpp.append(
-            f'        dclcpp::api_private::register_interface_provider("{cname}", 0, "{package.name}_dcl", "{digest}");'
-        )
+        bundle = schema_bundle_for_message(msg, loaded)
+        wire = f"{nt.namespaces[0]}::{nt.namespaces[1]}::dds_::{nt.name}_"
+        values = [cname, package.name + "_dcl", digest, wire, *bundle]
+        quoted = [json.dumps(value, ensure_ascii=False) for value in values]
+        cpp.append("        dclcpp::api_private::register_interface_provider("
+                   + quoted[0] + ", 0, " + ", ".join(quoted[1:]) + ");")
     for svc in package.top_level_services:
         nt = svc.namespaced_type
         cname = canonical_name(nt)
         digest = digest_for_service(svc, loaded)
         cpp.append(
-            f'        dclcpp::api_private::register_interface_provider("{cname}", 1, "{package.name}_dcl", "{digest}");'
+            f'        dclcpp::api_private::register_interface_provider("{cname}", 1, "{package.name}_dcl", "{digest}", std::nullopt, std::nullopt, std::nullopt, std::nullopt);'
         )
     for act in package.actions:
         nt = act.namespaced_type
         cname = canonical_name(nt)
         digest = digest_for_action(act, loaded)
         cpp.append(
-            f'        dclcpp::api_private::register_interface_provider("{cname}", 2, "{package.name}_dcl", "{digest}");'
+            f'        dclcpp::api_private::register_interface_provider("{cname}", 2, "{package.name}_dcl", "{digest}", std::nullopt, std::nullopt, std::nullopt, std::nullopt);'
         )
 
     if package.name == "rcl_interfaces":

@@ -7,7 +7,7 @@ name = "dcl-cli"
 version = "1.0.0"
 description = "Official DCL command-line tool built strictly on the public DCLPY API"
 requires-python = ">=3.10"
-dependencies = ["PyYAML>=5.4"]
+dependencies = ["PyYAML>=5.4", "mcap==1.7.0"]
 
 [project.scripts]
 dcl = "dcl_cli.main:main"

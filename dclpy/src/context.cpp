@@ -34,9 +34,7 @@ void bind_context(py::module_& module) {
         .def_readwrite("runtime_mode", &dmw::ContextOptions::runtime_mode)
         .def_readwrite("arguments", &dmw::ContextOptions::arguments)
         .def_readwrite("deployment", &dmw::ContextOptions::deployment)
-        .def_readwrite("native_limits", &dmw::ContextOptions::native_limits)
-        .def_readwrite("extension_resources", &dmw::ContextOptions::extension_resources)
-        .def_readwrite("observability", &dmw::ContextOptions::observability);
+        .def_readwrite("native_limits", &dmw::ContextOptions::native_limits);
     py::class_<NativeContext, std::shared_ptr<NativeContext>>(module, "_Context")
         .def(py::init<const dmw::ContextOptions&>(), py::call_guard<py::gil_scoped_release>())
         .def("stop_admission", &NativeContext::stop_admission,

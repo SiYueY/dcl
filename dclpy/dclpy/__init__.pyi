@@ -55,42 +55,15 @@ class GoalResponse(Enum):
 class CancelResponse(Enum):
     REJECT = 0
     ACCEPT = 1
-class SchemaFormat(Enum):
-    OMG_IDL = 0
-class TypeArchiveCodec(IntEnum):
-    FAST_DDS2_COMPAT_DDS_CDR_LE = 1
 class InterfaceKind(Enum):
     MESSAGE = 0
     SERVICE = 1
     ACTION = 2
-class MetricKind(IntEnum):
-    HISTORY_LATENCY = 0
-    NETWORK_LATENCY = 1
-    PUBLICATION_THROUGHPUT = 2
-    SUBSCRIPTION_THROUGHPUT = 3
-    RTPS_PACKETS_SENT = 4
-    RTPS_BYTES_SENT = 5
-    RTPS_PACKETS_LOST = 6
-    RTPS_BYTES_LOST = 7
-    RESENT_DATA = 8
-    HEARTBEAT_COUNT = 9
-    ACKNACK_COUNT = 10
-    NACKFRAG_COUNT = 11
-    GAP_COUNT = 12
-    DATA_COUNT = 13
-    PDP_PACKETS = 14
-    EDP_PACKETS = 15
-    DISCOVERY_TIME = 16
-    SAMPLE_DATA_FRAGMENTS = 17
 class TypeIdentityLevel(Enum):
     NAME_ONLY = 0
     MINIMAL = 1
     COMPLETE = 2
     COMPLETE_AND_MINIMAL = 3
-class SampleKind(Enum):
-    DATA = 0
-    DISPOSE = 1
-    UNREGISTER = 2
 class ParameterType(IntEnum):
     NOT_SET = 0
     BOOL = 1
@@ -221,6 +194,9 @@ class NativeResourceLimits:
     max_blocking_time: int = 100000000
     max_serialized_bytes: int = 16777216
     max_live_serialized_payload_bytes: int = 134217728
+
+
+
     max_nodes: int = 256
     max_endpoints: int = 4096
     max_discovered_participants: int = 1024
@@ -236,209 +212,18 @@ class EffectiveDeployment:
     profile_digest: str
     native_limits: NativeResourceLimits
 @dataclass(frozen=True)
-class ExtensionResourcePolicy:
-    max_type_registry_entries: int = 4096
-    max_type_resolution_inflight: int = 64
-    max_type_resolution_waiters: int = 256
-    max_type_dependencies_per_root: int = 1024
-    max_type_identifier_bytes: int = 4096
-    max_type_object_bytes: int = 1048576
-    max_type_archive_entries: int = 1024
-    max_type_archive_bytes: int = 16777216
-    max_schema_bytes: int = 1048576
-    max_schema_cache_bytes: int = 16777216
-    max_generic_payload_bytes: int = 16777216
-    max_generic_key_bytes: int = 65536
-    generic_payload_pool_bytes: int = 134217728
-    max_live_generic_key_bytes: int = 16777216
-    max_dynamic_value_depth: int = 64
-    max_dynamic_sequence_elements: int = 1048576
-    max_dynamic_value_bytes: int = 33554432
-    max_live_archive_bytes: int = 67108864
-    max_live_dynamic_value_bytes: int = 134217728
-    max_live_type_descriptor_bytes: int = 67108864
-@dataclass(frozen=True)
-class ObservabilityOptions:
-    collect_native_statistics: bool = False
-    publish_local_statistics: bool = False
-    metrics: frozenset[MetricKind] = ...
-    history_duration: int = 60000000000
-    stale_after: int = 10000000000
-    max_series: int = 256
-    max_samples_per_series: int = 256
-    max_query_bins: int = 1024
-    max_query_workspace_bytes: int = 16777216
-class ExtensionDiagnostics:
-    @property
-    def type_registry_entries(self) -> int: ...
-    @property
-    def type_registry_high_watermark(self) -> int: ...
-    @property
-    def type_resolution_inflight(self) -> int: ...
-    @property
-    def type_resolution_success(self) -> int: ...
-    @property
-    def type_resolution_timeout(self) -> int: ...
-    @property
-    def type_resolution_failure(self) -> int: ...
-    @property
-    def type_conflict_count(self) -> int: ...
-    @property
-    def type_archive_export_bytes(self) -> int: ...
-    @property
-    def type_archive_import_bytes(self) -> int: ...
-    @property
-    def type_archive_reject_count(self) -> int: ...
-    @property
-    def generic_payload_bytes_current(self) -> int: ...
-    @property
-    def generic_payload_bytes_high_watermark(self) -> int: ...
-    @property
-    def generic_payload_allocation_failures(self) -> int: ...
-    @property
-    def generic_key_bytes_current(self) -> int: ...
-    @property
-    def generic_key_bytes_high_watermark(self) -> int: ...
-    @property
-    def generic_key_allocation_failures(self) -> int: ...
-    @property
-    def generic_samples_taken(self) -> int: ...
-    @property
-    def generic_samples_written(self) -> int: ...
-    @property
-    def metric_series_count(self) -> int: ...
-    @property
-    def metric_series_high_watermark(self) -> int: ...
-    @property
-    def statistics_samples_received(self) -> int: ...
-    @property
-    def statistics_samples_dropped(self) -> int: ...
-    @property
-    def statistics_unmapped_samples(self) -> int: ...
-    @property
-    def statistics_unsupported_queries(self) -> int: ...
-class MetricAggregation(Enum):
-    RAW = 0
-    LATEST = 1
-    COUNT = 2
-    MEAN = 3
-    MIN = 4
-    MAX = 5
-@dataclass(frozen=True)
-class MetricQuery:
-    kind: MetricKind
-    target: MetricTarget
-    window: int = 1000000000
-    aggregation: MetricAggregation = MetricAggregation.RAW
-    bins: int = 0
-class LocatorKind(Enum):
-    UDPV4 = 0
-    UDPV6 = 1
-    TCPV4 = 2
-    TCPV6 = 3
-    SHARED_MEMORY = 4
-    OTHER = 5
-class LocatorKey:
-    def __init__(self, _factory: NoReturn, /) -> None: ...
-    @staticmethod
-    def create(kind: LocatorKind, address: bytes, port: int, opaque_kind: int = 0) -> LocatorKey: ...
-    @property
-    def kind(self) -> LocatorKind: ...
-    @property
-    def address(self) -> bytes: ...
-    @property
-    def port(self) -> int: ...
-    @property
-    def opaque_kind(self) -> int: ...
-class MetricTargetKind(Enum):
-    PARTICIPANT = 0
-    WRITER = 1
-    READER = 2
-    ENDPOINT_PAIR = 3
-    PARTICIPANT_LOCATOR = 4
-    DISCOVERY_PAIR = 5
-class MetricTarget:
-    def __init__(self, _factory: NoReturn, /) -> None: ...
-    @staticmethod
-    def participant(gid: bytes) -> MetricTarget: ...
-    @staticmethod
-    def writer(gid: bytes) -> MetricTarget: ...
-    @staticmethod
-    def reader(gid: bytes) -> MetricTarget: ...
-    @staticmethod
-    def endpoint_pair(writer_gid: bytes, reader_gid: bytes) -> MetricTarget: ...
-    @staticmethod
-    def participant_locator(gid: bytes, locator: LocatorKey) -> MetricTarget: ...
-    @staticmethod
-    def discovery_pair(source: bytes, target: bytes) -> MetricTarget: ...
-    @property
-    def kind(self) -> MetricTargetKind: ...
-    @property
-    def source(self) -> bytes: ...
-    @property
-    def target(self) -> bytes | None: ...
-    @property
-    def locator(self) -> LocatorKey | None: ...
-class MetricAvailability(Enum):
-    AVAILABLE = 0
-    NOT_ENABLED = 1
-    UNSUPPORTED = 2
-    INSUFFICIENT_DATA = 3
-    STALE = 4
-class MetricValueKind(Enum):
-    FLOAT64 = 0
-    UINT64 = 1
-class MetricUnit(Enum):
-    NANOSECONDS = 0
-    BYTES_PER_SECOND = 1
-    COUNT = 2
-    BYTES = 3
-class MetricValue:
-    def __init__(self, _factory: NoReturn, /) -> None: ...
-    @property
-    def kind(self) -> MetricValueKind: ...
-    @property
-    def unit(self) -> MetricUnit: ...
-    def as_float64(self) -> float: ...
-    def as_uint64(self) -> int: ...
-@dataclass(frozen=True)
-class SteadyTimePoint:
-    nanoseconds: int
-@dataclass(frozen=True)
-class MetricSample:
-    kind: MetricKind
-    target: MetricTarget
-    value: MetricValue
-    observed_at: SteadyTimePoint
-@dataclass(frozen=True)
-class MetricBin:
-    begin: SteadyTimePoint
-    end: SteadyTimePoint
-    value: MetricValue | None
-    source_sample_count: int
-@dataclass(frozen=True)
-class StatisticsSnapshot:
-    availability: MetricAvailability
-    kind: MetricKind
-    target: MetricTarget
-    aggregation: MetricAggregation
-    window_begin: SteadyTimePoint
-    window_end: SteadyTimePoint
-    raw_samples: tuple[MetricSample, ...]
-    bins: tuple[MetricBin, ...]
-    diagnostic: str
-@dataclass(frozen=True)
 class ResourceCounter:
     current: int
     high_watermark: int
     rejects: int
     drops: int
-ResourceKind = Literal["io_tickets", "pending_operations", "owned_payload_bytes", "goal_storage_bytes", "await_bridges", "future_callbacks", "tombstones", "early_responses", "goal_records", "lookup_jobs", "callback_tasks", "service_tasks", "execute_tasks"]
+ResourceKind = Literal["io_tickets", "pending_operations", "owned_payload_bytes", "goal_storage_bytes", "await_bridges", "future_callbacks", "tombstones", "early_responses", "goal_records", "callback_tasks", "service_tasks", "execute_tasks"]
 ResourceUsage = Mapping[ResourceKind, ResourceCounter]
 class BuildInfo(TypedDict):
     dclpy_version: str
     dclpy_interface_abi: int
     dmw_version: str
+
     dmw_soversion: str
     python_version: str
     python_abi: str
@@ -538,7 +323,11 @@ class InterfaceInfo:
     kind: InterfaceKind
     provider_id: str
     schema_digest: str | None
-    availability: bool
+    availability: str
+    wire_type_name: str | None
+    schema_name: str | None
+    schema_encoding: str | None
+    schema_text: str | None
 @dataclass(frozen=True)
 class TopicIdentity:
     topic_name: str
@@ -559,33 +348,6 @@ class TypeIdentity:
     def minimal_identifier(self) -> TypeIdentifierValue | None: ...
     @property
     def complete_identifier(self) -> TypeIdentifierValue | None: ...
-@dataclass(frozen=True)
-class TypeSchema:
-    format: SchemaFormat
-    text: str
-@dataclass(frozen=True)
-class MemberInfo:
-    id: int
-    name: str
-    key: bool
-    type_identifier: TypeIdentifierValue
-class KeyHash:
-    @property
-    def bytes(self) -> bytes: ...
-class GenericInstanceKey:
-    def __init__(self, _factory: NoReturn, /) -> None: ...
-    @property
-    def type(self) -> TypeIdentity: ...
-    @property
-    def canonical_key_bytes(self) -> bytes: ...
-    @property
-    def key_hash(self) -> KeyHash: ...
-class GenericInstanceIdentity:
-    def __init__(self, _factory: NoReturn, /) -> None: ...
-    @property
-    def key_hash(self) -> KeyHash | None: ...
-    @property
-    def key(self) -> GenericInstanceKey | None: ...
 class MessageInfo:
     @property
     def writer_gid(self) -> bytes: ...
@@ -601,10 +363,6 @@ class MessageInfo:
     def reader_timestamp_valid(self) -> bool: ...
     @property
     def writer_sequence_valid(self) -> bool: ...
-    @property
-    def instance_handle(self) -> bytes: ...
-    @property
-    def instance_handle_valid(self) -> bool: ...
 class DataRepresentation(Enum):
     XCDR1 = 0
     XCDR2 = 1
@@ -628,8 +386,6 @@ class OwnedPayload:
 class SerializedSample:
     def __init__(self, _factory: NoReturn, /) -> None: ...
     @property
-    def kind(self) -> SampleKind: ...
-    @property
     def type(self) -> TypeIdentity: ...
     @property
     def topic(self) -> TopicIdentity: ...
@@ -638,77 +394,7 @@ class SerializedSample:
     @property
     def info(self) -> MessageInfo: ...
     @property
-    def instance(self) -> GenericInstanceIdentity: ...
-    @property
     def provider_schema_digest(self) -> str | None: ...
-    def decode(self, runtime_type: RuntimeType) -> DynamicValue: ...
-class TypeArchive:
-    def __init__(self, _factory: NoReturn, /) -> None: ...
-    @property
-    def codec(self) -> TypeArchiveCodec: ...
-    @property
-    def format_major(self) -> int: ...
-    @property
-    def format_minor(self) -> int: ...
-    @property
-    def root_identity(self) -> TypeIdentity: ...
-    def to_bytes(self) -> bytes: ...
-    @classmethod
-    def from_bytes(cls, data: bytes | memoryview, limits: ExtensionResourcePolicy = ...) -> TypeArchive: ...
-class RuntimeType:
-    def __init__(self, _factory: NoReturn, /) -> None: ...
-    @property
-    def identity(self) -> TypeIdentity: ...
-    def schema(self, format: SchemaFormat) -> TypeSchema: ...
-    def members(self) -> tuple[MemberInfo, ...]: ...
-    def key_members(self) -> tuple[MemberInfo, ...]: ...
-    def export_archive(self) -> TypeArchive: ...
-    def make_data_sample(self, topic_identity: TopicIdentity, owned_payload: OwnedPayload) -> SerializedSample: ...
-    def extract_instance_key(self, value: SerializedSample | DynamicValue) -> GenericInstanceKey: ...
-    def encode(self, topic_identity: TopicIdentity, value: DynamicValue) -> SerializedSample: ...
-class DynamicKind(Enum):
-    BOOLEAN = 0
-    SIGNED_INTEGER = 1
-    UNSIGNED_INTEGER = 2
-    FLOATING_POINT = 3
-    STRING = 4
-    ENUM = 5
-    STRUCT = 6
-    ARRAY = 7
-    SEQUENCE = 8
-class DynamicValue:
-    @property
-    def kind(self) -> DynamicKind: ...
-    @property
-    def root_type_identity(self) -> TypeIdentity: ...
-    def as_int64(self) -> int: ...
-    def as_uint64(self) -> int: ...
-    def as_double(self) -> float: ...
-    def as_bool(self) -> bool: ...
-    def as_string(self) -> str: ...
-    def __init__(self, _factory: NoReturn, /) -> None: ...
-    def to_builtin(self) -> BuiltinValue: ...
-    def size(self) -> int: ...
-    def member(self, name_or_id: str | int) -> DynamicValue: ...
-    def element(self, index: int) -> DynamicValue: ...
-class DynamicValueBuilder:
-    def __init__(self, _factory: NoReturn, /) -> None: ...
-    @classmethod
-    def create(cls, runtime_type: RuntimeType) -> DynamicValueBuilder: ...
-    def set(self, path: Sequence[MemberPathElement], value: DynamicValue) -> None: ...
-    def resize(self, path: Sequence[MemberPathElement], size: int) -> None: ...
-    def append(self, path: Sequence[MemberPathElement], value: DynamicValue) -> None: ...
-    def set_bool(self, path: Sequence[MemberPathElement], value: bool) -> None: ...
-    def set_int64(self, path: Sequence[MemberPathElement], value: int) -> None: ...
-    def set_uint64(self, path: Sequence[MemberPathElement], value: int) -> None: ...
-    def set_double(self, path: Sequence[MemberPathElement], value: float) -> None: ...
-    def set_string(self, path: Sequence[MemberPathElement], value: str) -> None: ...
-    def append_bool(self, path: Sequence[MemberPathElement], value: bool) -> None: ...
-    def append_int64(self, path: Sequence[MemberPathElement], value: int) -> None: ...
-    def append_uint64(self, path: Sequence[MemberPathElement], value: int) -> None: ...
-    def append_double(self, path: Sequence[MemberPathElement], value: float) -> None: ...
-    def append_string(self, path: Sequence[MemberPathElement], value: str) -> None: ...
-    def build(self) -> DynamicValue: ...
 class Future(Generic[T]):
     def __init__(self, _factory: NoReturn, /) -> None: ...
     def done(self) -> bool: ...
@@ -725,7 +411,7 @@ class Entity:
     def is_closed(self) -> bool: ...
     def shutdown_info(self) -> ShutdownInfo: ...
 class Context:
-    def __init__(self, domain_id: int = 0, runtime_mode: RuntimeMode = RuntimeMode.ROS2, arguments: Sequence[str] = (), deployment: DeploymentOptions = ..., extension_resources: ExtensionResourcePolicy = ..., observability: ObservabilityOptions = ..., resource_policy: ResourcePolicy = ..., native_limits: NativeResourceLimits = ...) -> None: ...
+    def __init__(self, domain_id: int = 0, runtime_mode: RuntimeMode = RuntimeMode.ROS2, arguments: Sequence[str] = (), deployment: DeploymentOptions = ..., resource_policy: ResourcePolicy = ..., native_limits: NativeResourceLimits = ...) -> None: ...
     def create_node(self, name: str, namespace: str = "/", arguments: Sequence[str] = (), allow_undeclared_parameters: bool = False, enable_parameter_services: bool = True, enable_parameter_events: bool = True, *, parameter_overrides: Sequence[Parameter] = ()) -> Node: ...
     def request_shutdown(self) -> None: ...
     def shutdown(self, timeout: Timeout = None) -> None: ...
@@ -735,15 +421,7 @@ class Context:
     def create_clock(self, clock_type: ClockType) -> Clock: ...
     def create_graph_event(self) -> GraphEvent: ...
     def graph_snapshot(self) -> GraphSnapshot: ...
-    def resolve_runtime_type(self, identity: TypeIdentity, timeout_sec: Timeout = None) -> RuntimeType: ...
-    def resolve_topic_type(self, topic_name: str, timeout_sec: Timeout = None) -> RuntimeType: ...
-    def resolve_runtime_type_async(self, identity: TypeIdentity, timeout_sec: Timeout = None, *, executor: SingleThreadedExecutor | AsyncIOExecutor | None = None) -> Future[RuntimeType]: ...
-    def resolve_topic_type_async(self, topic_name: str, timeout_sec: Timeout = None, *, executor: SingleThreadedExecutor | AsyncIOExecutor | None = None) -> Future[RuntimeType]: ...
-    def import_type_archive(self, archive: TypeArchive) -> RuntimeType: ...
     def make_owned_payload(self, data: bytes | memoryview) -> OwnedPayload: ...
-    def metric_targets(self, metric_kind: MetricKind) -> tuple[MetricTarget, ...]: ...
-    def query_statistics(self, query: MetricQuery) -> StatisticsSnapshot: ...
-    def extension_diagnostics(self) -> ExtensionDiagnostics: ...
     def build_info(self) -> BuildInfo: ...
     def effective_deployment(self) -> EffectiveDeployment: ...
     def resource_usage(self) -> ResourceUsage: ...
@@ -818,14 +496,6 @@ class Event(Entity):
 class GuardCondition(Entity):
     def __init__(self, _factory: NoReturn, /) -> None: ...
     def trigger(self) -> None: ...
-class GenericPublisher(Entity):
-    def __init__(self, _factory: NoReturn, /) -> None: ...
-    def publish(self, sample: SerializedSample) -> None: ...
-    def publish_async(self, sample: SerializedSample) -> Future[None]: ...
-    def actual_qos(self) -> Qos: ...
-class GenericSubscription(Entity):
-    def __init__(self, _factory: NoReturn, /) -> None: ...
-    def actual_qos(self) -> Qos: ...
 class Parameter:
     def __init__(self, name: str, value: ParameterInput, *, parameter_type: ParameterType | None = None) -> None: ...
     @property
@@ -893,6 +563,7 @@ class ActionClient(Entity, Generic[G, R, F]):
     def __init__(self, node: Node, action_type: ActionType[G, R, F], action_name: str) -> None: ...
     def wait_for_server(self, timeout_sec: Timeout = None) -> bool: ...
     def send_goal_async(self, goal: G, feedback_callback: Callable[[FeedbackMessage[F]], None | Awaitable[None]] | None = None, goal_id: bytes | None = None, *, operation_timeout_sec: Timeout = None) -> Future[ClientGoalHandle[R]]: ...
+
 class ActionServer(Entity, Generic[G, R, F]):
     def __init__(self, node: Node, action_type: ActionType[G, R, F], action_name: str, execute_callback: Callable[[ServerGoalHandle[G,R,F]], R | Awaitable[R]], *, goal_callback: Callable[[G], GoalResponse] | None = None, cancel_callback: Callable[[ServerGoalHandle[G,R,F]], CancelResponse] | None = None) -> None: ...
 class Node(Entity):
@@ -920,8 +591,6 @@ class Node(Entity):
     def create_graph_event(self, callback: Callable[[GraphChangeInfo], None | Awaitable[None]]) -> GraphEvent: ...
     def create_guard_condition(self, callback: Callable[[], None | Awaitable[None]]) -> GuardCondition: ...
     def graph_snapshot(self) -> GraphSnapshot: ...
-    def create_generic_subscription(self, topic_name: str, runtime_type: RuntimeType, callback: Callable[[SerializedSample], None | Awaitable[None]], qos_profile: Qos) -> GenericSubscription: ...
-    def create_generic_publisher(self, topic_name: str, runtime_type: RuntimeType, qos_profile: Qos) -> GenericPublisher: ...
     def declare_parameter(self, name: str, value: ParameterInput, descriptor: ParameterDescriptor | None = None, *, ignore_override: bool = False, parameter_type: ParameterType | None = None) -> Parameter: ...
     def undeclare_parameter(self, name: str) -> None: ...
     def get_parameter(self, name: str) -> Parameter: ...
@@ -981,7 +650,6 @@ class ResourcePolicy:
     tombstone_ttl_sec: float = 60.0
     max_early_responses: int = 4096
     max_goal_records: int = 4096
-    max_lookup_jobs: int = 16
     max_callback_tasks: int = 64
     max_service_tasks_per_service: int = 8
     max_execute_tasks_per_server: int = 8
@@ -1050,11 +718,6 @@ class FloatingPointRange:
     from_value: float
     to_value: float
     step: float
-class MemberPathElement:
-    @staticmethod
-    def member(member_id: int) -> MemberPathElement: ...
-    @staticmethod
-    def index(index: int) -> MemberPathElement: ...
 F_co = TypeVar("F_co", covariant=True)
 class FeedbackMessage(Protocol[F_co]):
     @property
@@ -1143,6 +806,7 @@ class ParameterDescriptorMessage(Protocol):
     def dynamic_typing(self) -> bool: ...
 class DescribeParametersResponse(Protocol):
     @property
+
     def descriptors(self) -> Sequence[ParameterDescriptorMessage]: ...
 class ParameterListResultMessage(Protocol):
     @property
@@ -1207,9 +871,6 @@ __all__ = [
     "DescribeParametersResponse",
     "DiscoveryMode",
     "DurabilityKind",
-    "DynamicKind",
-    "DynamicValue",
-    "DynamicValueBuilder",
     "EffectiveDeployment",
     "EndpointKind",
     "Entity",
@@ -1218,16 +879,10 @@ __all__ = [
     "EventInfo",
     "EventType",
     "ExecutorStoppedError",
-    "ExtensionDiagnostics",
-    "ExtensionResourcePolicy",
     "FastDdsProfileRef",
     "FeedbackMessage",
     "FloatingPointRange",
     "Future",
-    "GenericInstanceIdentity",
-    "GenericInstanceKey",
-    "GenericPublisher",
-    "GenericSubscription",
     "GetParameterTypesResponse",
     "GetParametersResponse",
     "GetResultResponse",
@@ -1249,28 +904,12 @@ __all__ = [
     "InvalidArgumentError",
     "InvalidNameError",
     "InvalidStateError",
-    "KeyHash",
     "ListParametersResponse",
     "LivelinessChangedInfo",
     "LivelinessKind",
     "LivelinessLostInfo",
-    "LocatorKey",
-    "LocatorKind",
-    "MemberInfo",
-    "MemberPathElement",
     "MessageInfo",
     "MessageLostInfo",
-    "MetricAggregation",
-    "MetricAvailability",
-    "MetricBin",
-    "MetricKind",
-    "MetricQuery",
-    "MetricSample",
-    "MetricTarget",
-    "MetricTargetKind",
-    "MetricUnit",
-    "MetricValue",
-    "MetricValueKind",
     "MiddlewareError",
     "NativeResourceLimits",
     "NetworkEndpoint",
@@ -1278,7 +917,6 @@ __all__ = [
     "NodeGraphInfo",
     "NotFoundError",
     "NotRegisteredError",
-    "ObservabilityOptions",
     "OwnedPayload",
     "Parameter",
     "ParameterCallbackHandle",
@@ -1306,9 +944,6 @@ __all__ = [
     "ResourcePolicy",
     "ResourceUsage",
     "RuntimeMode",
-    "RuntimeType",
-    "SampleKind",
-    "SchemaFormat",
     "SerializedSample",
     "ServerGoalHandle",
     "Service",
@@ -1323,8 +958,6 @@ __all__ = [
     "ShutdownInfo",
     "ShutdownState",
     "SingleThreadedExecutor",
-    "StatisticsSnapshot",
-    "SteadyTimePoint",
     "Subscription",
     "TimeJumpEvent",
     "TimeJumpInfo",
@@ -1338,13 +971,10 @@ __all__ = [
     "TopicGraphInfo",
     "TopicIdentity",
     "TransportPolicy",
-    "TypeArchive",
-    "TypeArchiveCodec",
     "TypeIdentifierValue",
     "TypeIdentity",
     "TypeIdentityLevel",
     "TypeMismatchError",
-    "TypeSchema",
     "UnsupportedError",
     "UuidMessage",
     "Logger",

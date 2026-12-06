@@ -4,8 +4,6 @@
 
 #include "impl/node_impl.hpp"
 #include "impl/client_impl.hpp"
-#include "impl/generic_publisher_impl.hpp"
-#include "impl/generic_subscriber_impl.hpp"
 #include "impl/publisher_impl.hpp"
 #include "impl/server_impl.hpp"
 #include "impl/subscriber_impl.hpp"
@@ -78,16 +76,6 @@ Result<std::unique_ptr<Publisher>> Node::create_publisher(
 Result<std::unique_ptr<Subscriber>> Node::create_subscriber(
     const MessageType& type, std::string_view name, const Qos& qos) {
     return impl_->create_subscriber(type, name, qos);
-}
-
-Result<std::unique_ptr<GenericPublisher>> Node::create_generic_publisher(
-    const RuntimeType& type, std::string_view topic_name, const Qos& qos) {
-    return impl_->create_generic_publisher(type, topic_name, qos);
-}
-
-Result<std::unique_ptr<GenericSubscriber>> Node::create_generic_subscriber(
-    const RuntimeType& type, std::string_view topic_name, const Qos& qos) {
-    return impl_->create_generic_subscriber(type, topic_name, qos);
 }
 
 Result<std::unique_ptr<Client>> Node::create_client(

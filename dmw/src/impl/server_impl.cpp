@@ -1,6 +1,5 @@
 #include "impl/server_impl.hpp"
 #include "impl/payload_admission.hpp"
-#include "impl/native_payload_operation.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -448,10 +447,10 @@ impl::ResponseWriteOutcome Server::Impl::write_claimed_response_detailed(
     try {
         impl::NativeSample sample(
             response_type_, impl::NativeSample::Kind::TypedInput, response, admitted.value());
-        impl::NativePayloadOperation payload_operation;
+
         const auto written = response_writer_->write(&sample, params);
         sample.rethrow_allocation();
-        payload_operation.rethrow_allocation();
+
         if (written) {
             if (release_pending_request(request_id))
                 request_wait_state_->set_blocking_enabled(true);

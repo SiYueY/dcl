@@ -5,27 +5,16 @@
 
 #include "dmw/clock.hpp"
 #include "dmw/context.hpp"
-#include "dmw/dynamic_value.hpp"
-#include "dmw/extension_diagnostics.hpp"
-#include "dmw/extension_resource_policy.hpp"
-#include "dmw/generic_conversion.hpp"
-#include "dmw/generic_instance_key.hpp"
-#include "dmw/generic_publisher.hpp"
-#include "dmw/generic_subscriber.hpp"
 #include "dmw/graph.hpp"
 #include "dmw/graph_event.hpp"
 #include "dmw/guard_condition.hpp"
 #include "dmw/node.hpp"
-#include "dmw/observability.hpp"
 #include "dmw/owned_payload.hpp"
 #include "dmw/parameter.hpp"
-#include "dmw/runtime_type.hpp"
 #include "dmw/serialized_sample.hpp"
 #include "dmw/timer.hpp"
 #include "dmw/topic_identity.hpp"
-#include "dmw/type_archive.hpp"
 #include "dmw/type_identity.hpp"
-#include "dmw/type_schema.hpp"
 #include "dmw/wait_set.hpp"
 
 int main() {
@@ -83,25 +72,6 @@ int main() {
     const std::uint8_t sample_bytes[4] = {0x00, 0x01, 0x00, 0x00};
     auto owned = context.value()->make_owned_payload(dmw::ByteView{sample_bytes, 4});
     assert(owned && owned.value().size() == 4);
-
-    auto res_tok = context.value()->prepare_type_resolution();
-    assert(res_tok);
-    assert(context.value()->interrupt_type_resolution(res_tok.value()));
-    assert(context.value()->interrupt_type_resolutions());
-
-    auto targets = context.value()->metric_targets(dmw::MetricKind::HistoryLatency);
-    assert(targets && targets.value().empty());
-    dmw::Gid dummy_gid{};
-    dummy_gid.data[0] = 1;
-    dmw::MetricQuery mq;
-    mq.kind = dmw::MetricKind::DataCount;
-    mq.target = dmw::MetricTarget::writer(dummy_gid).value();
-    mq.aggregation = dmw::MetricAggregation::Raw;
-    mq.bins = 0;
-    auto snap = context.value()->query_statistics(mq);
-    assert(snap && snap.value().availability == dmw::MetricAvailability::NotEnabled);
-    const auto ext_diag = context.value()->extension_diagnostics();
-    assert(ext_diag.metric_series_count == 0);
 
     assert(context.value()->shutdown());
     auto busy = context.value()->finalize();

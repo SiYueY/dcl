@@ -42,7 +42,9 @@ def test_installed_headers_abi_and_zero_leak_closure():
     # 1. DMW installed public headers (55) + zero Fast DDS/Fast CDR/rclcpp leak
     dmw_inc = DMW_INSTALL / "include" / "dmw"
     dmw_headers = sorted(p.name for p in dmw_inc.glob("*.hpp"))
-    assert len(dmw_headers) >= 54, f"Expected >=54 DMW headers, got {len(dmw_headers)}"
+    expected_dmw = sorted(p.name for p in (REPO_ROOT / "dmw/include/dmw").glob("*.hpp"))
+    assert dmw_headers == expected_dmw
+    assert not {"runtime_type.hpp", "generic_subscriber.hpp", "type_archive.hpp", "observability.hpp"} & set(dmw_headers)
     forbidden_inc = re.compile(r'#\s*include\s*[<"](fastdds|fastrtps|fastcdr|rclcpp|rcl)/')
     for h in dmw_inc.glob("*.hpp"):
         txt = h.read_text(encoding="utf-8")
@@ -51,7 +53,8 @@ def test_installed_headers_abi_and_zero_leak_closure():
     # 2. DCLCPP installed headers (25) + zero Fast DDS/Fast CDR/rclcpp leak
     cpp_inc = DCLCPP_INSTALL / "include" / "dclcpp"
     cpp_headers = sorted(p.name for p in cpp_inc.glob("*.hpp"))
-    assert len(cpp_headers) == 25, f"Expected 25 DCLCPP headers, got {len(cpp_headers)}"
+    assert cpp_headers == sorted(p.name for p in (REPO_ROOT / "dclcpp/include/dclcpp").glob("*.hpp"))
+    assert "serialization.hpp" in cpp_headers and "generic.hpp" not in cpp_headers
     for h in cpp_inc.rglob("*.hpp"):
         txt = h.read_text(encoding="utf-8")
         assert not forbidden_inc.search(txt), f"Leak in DCLCPP header {h}"

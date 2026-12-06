@@ -5,7 +5,6 @@
 #include <optional>
 #include <string_view>
 
-#include "dmw/generic_instance_key.hpp"
 #include "dmw/message_info.hpp"
 #include "dmw/owned_payload.hpp"
 #include "dmw/topic_identity.hpp"
@@ -18,12 +17,6 @@ namespace detail {
 class SerializedSampleAccess;
 }  // namespace detail
 
-enum class SampleKind {
-    Data,
-    Dispose,
-    Unregister
-};
-
 class DMW_PUBLIC SerializedSample {
 public:
     SerializedSample() noexcept = default;
@@ -35,8 +28,6 @@ public:
 
     bool valid() const noexcept;
 
-    SampleKind kind() const noexcept;
-
     const TypeIdentity& type() const noexcept;
 
     const TopicIdentity& topic() const noexcept;
@@ -44,8 +35,6 @@ public:
     const OwnedPayload& payload() const noexcept;
 
     const MessageInfo& info() const noexcept;
-
-    const GenericInstanceIdentity& instance() const noexcept;
 
     // Present only for the static typed CDR bridge; not XTypes identity proof.
     std::optional<std::string_view> provider_schema_digest() const noexcept;
@@ -55,8 +44,7 @@ private:
 
     class Impl;
 
-    explicit SerializedSample(std::shared_ptr<const Impl> impl) noexcept
-    : impl_(std::move(impl)) {}
+    explicit SerializedSample(std::shared_ptr<const Impl> impl) noexcept : impl_(std::move(impl)) {}
 
     std::shared_ptr<const Impl> impl_;
 };

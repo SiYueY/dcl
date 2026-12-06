@@ -1,8 +1,6 @@
 #ifndef DMW_IMPL_MESSAGE_INFO_HPP_
 #define DMW_IMPL_MESSAGE_INFO_HPP_
 
-#include <algorithm>
-
 #include <fastdds/dds/subscriber/SampleInfo.hpp>
 
 #include "dmw/message_info.hpp"
@@ -21,7 +19,7 @@ inline bool assign_timestamp(
 }
 
 inline MessageInfo to_message_info(
-    const eprosima::fastdds::dds::SampleInfo& source, bool keyed,
+    const eprosima::fastdds::dds::SampleInfo& source,
     bool source_timestamp_available) noexcept {
     MessageInfo result;
     if (source_timestamp_available)
@@ -39,11 +37,6 @@ inline MessageInfo to_message_info(
     const auto& sequence = identity.sequence_number();
     result.writer_sequence_valid = sequence.high >= 0;
     if (result.writer_sequence_valid) result.to_writer_sequence = to_writer_sequence(sequence);
-    result.instance_handle_valid = keyed && source.instance_handle.isDefined();
-    if (result.instance_handle_valid)
-        std::copy_n(
-            static_cast<const unsigned char*>(source.instance_handle.value),
-            result.instance_handle.size(), result.instance_handle.begin());
     return result;
 }
 

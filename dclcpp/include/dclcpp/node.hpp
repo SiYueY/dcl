@@ -10,7 +10,7 @@
 #include <dclcpp/parameter.hpp>
 #include <dclcpp/action_client.hpp>
 #include <dclcpp/action_server.hpp>
-#include <dclcpp/generic.hpp>
+#include <dclcpp/serialization.hpp>
 #include <dclcpp/options.hpp>
 #include <dclcpp/graph.hpp>
 #include <dclcpp/type_support.hpp>
@@ -735,18 +735,7 @@ public:
     Result<std::vector<dmw::TopicEndpointInfo>> get_subscriptions_info_by_topic(std::string_view topic) const;
     Logger get_logger() const;
 
-    Result<std::shared_ptr<GenericSubscription>>
-    create_generic_subscription(
-        std::string_view topic_name,
-        const RuntimeType& runtime_type,
-        const Qos& qos,
-        std::function<void(std::shared_ptr<const SerializedSample>)> callback);
 
-    Result<std::shared_ptr<GenericPublisher>>
-    create_generic_publisher(
-        std::string_view topic_name,
-        const RuntimeType& runtime_type,
-        const Qos& qos);
 
 private:
     template<class M> Result<std::shared_ptr<Subscription<M>>> create_subscription_impl(

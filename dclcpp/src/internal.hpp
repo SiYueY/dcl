@@ -24,7 +24,7 @@
 #include <dclcpp/event.hpp>
 #include <dclcpp/executor.hpp>
 #include <dclcpp/future.hpp>
-#include <dclcpp/generic.hpp>
+#include <dclcpp/serialization.hpp>
 #include <dclcpp/logger.hpp>
 #include <dclcpp/node.hpp>
 #include <dclcpp/options.hpp>
@@ -38,8 +38,6 @@
 #include <dmw/clock.hpp>
 #include <dmw/context.hpp>
 #include <dmw/event.hpp>
-#include <dmw/generic_publisher.hpp>
-#include <dmw/generic_subscriber.hpp>
 #include <dmw/graph_event.hpp>
 #include <dmw/guard_condition.hpp>
 #include <dmw/node.hpp>

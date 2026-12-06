@@ -11,15 +11,13 @@
 #include <fastdds/dds/domain/DomainParticipant.hpp>
 #include <fastdds/dds/domain/DomainParticipantFactory.hpp>
 #include <fastdds/dds/domain/qos/DomainParticipantQos.hpp>
-#include <fastdds/rtps/attributes/HistoryAttributes.h>
 #include <fastdds/dds/topic/Topic.hpp>
 #include <fastdds/dds/topic/TypeSupport.hpp>
 
 #include "dmw/error.hpp"
 #include "dmw/fastdds/message_type.hpp"
 #include "impl/context.hpp"
-#include "impl/extension_runtime.hpp"
-#include "impl/generic_sample_access.hpp"
+#include "impl/serialized_sample_access.hpp"
 #include "impl/history_limits.hpp"
 #include "impl/identity.hpp"
 #include "impl/process_lifetime.hpp"
@@ -31,7 +29,6 @@
 #include "impl/remap.hpp"
 #include "impl/node_impl.hpp"
 #include "impl/parameter_store.hpp"
-#include "impl/runtime_type_access.hpp"
 #include "impl/type_identity.hpp"
 #include "impl/timer_impl.hpp"
 #include "impl/realtime_monitor.hpp"
@@ -146,10 +143,8 @@ Context::Context(
     eprosima::fastdds::dds::DataWriterQos writer_qos_baseline,
     eprosima::fastdds::dds::DataReaderQos reader_qos_baseline,
     std::shared_ptr<DiscoveryGraph> discovery_graph, std::shared_ptr<ContextOutcome> outcome,
-    EffectiveDeployment deployment, std::shared_ptr<ExtensionRuntime> extension_runtime,
-    std::shared_ptr<TypeRegistry> type_registry,
-    std::shared_ptr<TypeIdentityRelations> identity_relations,
-    std::shared_ptr<ObservabilityRuntime> observability_runtime)
+    EffectiveDeployment deployment,
+    std::shared_ptr<TypeIdentityRelations> identity_relations)
 : factory_(factory),
   participant_(participant),
   publisher_(publisher),
@@ -162,24 +157,12 @@ Context::Context(
   identity_relations_(
       identity_relations ? std::move(identity_relations)
                          : std::make_shared<TypeIdentityRelations>()),
-  extension_runtime_(
-      extension_runtime ? std::move(extension_runtime)
-                        : std::make_shared<ExtensionRuntime>(
-                              ExtensionResourcePolicy{}, deployment_.native_limits)),
-  type_registry_(std::move(type_registry)),
-  observability_runtime_(std::move(observability_runtime)),
+  payload_budget_(std::make_shared<SerializedPayloadBudget>(
+      deployment_.native_limits.max_serialized_bytes,
+      deployment_.native_limits.max_live_serialized_payload_bytes)),
   discovery_graph_(std::move(discovery_graph)),
   outcome_(outcome ? std::move(outcome) : std::make_shared<ContextOutcome>()) {
-    if (!type_registry_) {
-        static std::atomic<std::uint64_t> next_fallback_context_id{1000000ULL};
-        type_registry_ = std::make_shared<TypeRegistry>(
-            next_fallback_context_id.fetch_add(1, std::memory_order_acq_rel), extension_runtime_,
-            std::make_shared<TypeIdentityRelations>());
-    }
-    if (!observability_runtime_) {
-        observability_runtime_ = std::make_shared<ObservabilityRuntime>(
-            0, ObservabilityOptions{}, runtime_mode_, extension_runtime_, discovery_graph_);
-    }
+
 }
 
 Context::~Context() noexcept {
@@ -196,7 +179,6 @@ void Context::destroy(Context* context) noexcept {
 
 void Context::finalize_native() noexcept {
     std::lock_guard teardown_lock(teardown_mutex_);
-    if (observability_runtime_) observability_runtime_->stop_and_drain();
     // Metadata cleanup can itself report a native fault. Its root transfer
     // uses native_root_mutex_, independently of this finalization owner.
     close_graph_metadata_transport();
@@ -412,10 +394,14 @@ Result<eprosima::fastdds::dds::DataWriterQos> Context::writer_qos(
     if (dmw::impl::MessageTypeAccess::codec(type)->m_isGetKeyDefined)
         return decltype(qos)::failure(
             Error(ErrorCode::Unsupported, "Keyed publication is outside V1"));
+    // Unbounded Provider m_typeSize is only an initial allocation hint. Pure
+    // DDS defaults must permit growth just as the ROS-compatible path does.
+    if (!dmw::impl::MessageTypeAccess::codec(type)->is_bounded()) {
+        qos.value().endpoint().history_memory_policy =
+            eprosima::fastrtps::rtps::PREALLOCATED_WITH_REALLOC_MEMORY_MODE;
+    }
     auto result = apply_history_count_limits(
-        qos.value(), deployment_.native_limits,
-        dmw::impl::MessageTypeAccess::codec(type)->m_isGetKeyDefined,
-        requested.max_blocking_time());
+        qos.value(), deployment_.native_limits, requested.max_blocking_time());
     if (!result) return decltype(qos)::failure(std::move(result.error()));
     return qos;
 }
@@ -428,48 +414,14 @@ Result<eprosima::fastdds::dds::DataReaderQos> Context::reader_qos(
     if (dmw::impl::MessageTypeAccess::codec(type)->m_isGetKeyDefined)
         return decltype(qos)::failure(
             Error(ErrorCode::Unsupported, "Keyed receive is outside V1"));
-    auto result = apply_history_count_limits(
-        qos.value(), deployment_.native_limits,
-        dmw::impl::MessageTypeAccess::codec(type)->m_isGetKeyDefined,
-        requested.max_blocking_time());
-    if (!result) return decltype(qos)::failure(std::move(result.error()));
-    return qos;
-}
-
-Result<eprosima::fastdds::dds::DataWriterQos> Context::generic_writer_qos(
-    const RuntimeType& type, const Qos& requested) const {
-    const auto& model = detail::RuntimeTypeAccess::model(type);
-    if (!model) {
-        return Result<eprosima::fastdds::dds::DataWriterQos>::failure(
-            Error(ErrorCode::InvalidArgument, "RuntimeType model is unavailable"));
-    }
-    auto qos = to_writer_qos(requested, runtime_mode_, writer_qos_baseline_);
-    if (!qos) return qos;
-    if (model->has_key_members()) {
-        return decltype(qos)::failure(
-            Error(ErrorCode::Unsupported, "Keyed publication is outside V1"));
+    // Unbounded Provider m_typeSize is only an initial allocation hint. Pure
+    // DDS defaults must permit growth just as the ROS-compatible path does.
+    if (!dmw::impl::MessageTypeAccess::codec(type)->is_bounded()) {
+        qos.value().endpoint().history_memory_policy =
+            eprosima::fastrtps::rtps::PREALLOCATED_WITH_REALLOC_MEMORY_MODE;
     }
     auto result = apply_history_count_limits(
-        qos.value(), deployment_.native_limits, false, requested.max_blocking_time());
-    if (!result) return decltype(qos)::failure(std::move(result.error()));
-    return qos;
-}
-
-Result<eprosima::fastdds::dds::DataReaderQos> Context::generic_reader_qos(
-    const RuntimeType& type, const Qos& requested) const {
-    const auto& model = detail::RuntimeTypeAccess::model(type);
-    if (!model) {
-        return Result<eprosima::fastdds::dds::DataReaderQos>::failure(
-            Error(ErrorCode::InvalidArgument, "RuntimeType model is unavailable"));
-    }
-    auto qos = to_reader_qos(requested, runtime_mode_, reader_qos_baseline_);
-    if (!qos) return qos;
-    if (model->has_key_members()) {
-        return decltype(qos)::failure(
-            Error(ErrorCode::Unsupported, "Keyed receive is outside V1"));
-    }
-    auto result = apply_history_count_limits(
-        qos.value(), deployment_.native_limits, false, requested.max_blocking_time());
+        qos.value(), deployment_.native_limits, requested.max_blocking_time());
     if (!result) return decltype(qos)::failure(std::move(result.error()));
     return qos;
 }
@@ -568,8 +520,6 @@ void Context::request_shutdown() noexcept {
         shutdown_.store(true, std::memory_order_release);
         outcome_->begin_shutdown();
     }
-    if (type_registry_) type_registry_->shutdown();
-    if (observability_runtime_) observability_runtime_->stop_and_drain();
 
     decltype(shutdown_children_) children;
     {
@@ -674,7 +624,6 @@ void Context::unregister_shutdown_callback(std::uint64_t id) noexcept {
 }
 
 Result<TypeRegistration> Context::acquire_type(const MessageType& type) {
-    if (type_registry_) type_registry_->observe_static_type(type);
     const std::string type_name(type.type_name());
     const auto pubsub_type = dmw::fastdds::MessageTypeAdapter::pubsub_type(type);
     eprosima::fastdds::dds::TypeSupport native_support;
@@ -700,14 +649,7 @@ Result<TypeRegistration> Context::acquire_type(const MessageType& type) {
                 return Result<TypeRegistration>::failure(
                     Error(ErrorCode::TypeMismatch, "DDS wire type name has a different structure"));
             }
-            if (type_it->second.is_generic) {
-                if (match != TypeIdentityMatch::Same) {
-                    return Result<TypeRegistration>::failure(Error(
-                        ErrorCode::TypeMismatch,
-                        "Typed endpoint cannot share generic type without provable identity match"));
-                }
-            } else if (
-                (!type_it->second.pubsub_type || *type_it->second.pubsub_type != pubsub_type) &&
+            if ((!type_it->second.pubsub_type || *type_it->second.pubsub_type != pubsub_type) &&
                 match != TypeIdentityMatch::Same) {
                 return Result<TypeRegistration>::failure(
                     Error(ErrorCode::TypeMismatch, "DDS wire type name has a different binding"));
@@ -717,8 +659,7 @@ Result<TypeRegistration> Context::acquire_type(const MessageType& type) {
             if (existing->m_isGetKeyDefined != incoming->m_isGetKeyDefined)
                 return Result<TypeRegistration>::failure(
                     Error(ErrorCode::TypeMismatch, "DDS type key profile differs"));
-            if (!type_it->second.is_generic &&
-                (incoming->m_typeSize > existing->m_typeSize ||
+            if ((incoming->m_typeSize > existing->m_typeSize ||
                  incoming->is_bounded() != existing->is_bounded()))
                 return Result<TypeRegistration>::failure(Error(
                     ErrorCode::Unsupported, "Provider exceeds the registered capacity contract"));
@@ -771,109 +712,10 @@ Result<TypeRegistration> Context::acquire_type(const MessageType& type) {
     return Result<TypeRegistration>::success(TypeRegistration(this, type_name));
 }
 
-Result<TypeRegistration> Context::acquire_generic_type(const RuntimeType& type) {
-    const auto& id = type.identity();
-    if (!id.valid() || id.level() == TypeIdentityLevel::NameOnly) {
-        return Result<TypeRegistration>::failure(Error(
-            ErrorCode::InvalidArgument,
-            "Generic endpoint requires a resolved non-NameOnly TypeIdentity"));
-    }
-    const auto& model = detail::RuntimeTypeAccess::model(type);
-    if (!model) {
-        return Result<TypeRegistration>::failure(
-            Error(ErrorCode::InvalidArgument, "RuntimeType model is unavailable"));
-    }
-    const std::string type_name(id.wire_type_name());
-    eprosima::fastdds::dds::TypeSupport native_support;
-    {
-        std::unique_lock lock(type_registry_mutex_);
-        while (true) {
-            if (!identity_relations_->consistent(id)) {
-                return Result<TypeRegistration>::failure(
-                    Error(ErrorCode::TypeMismatch, "Complete/Minimal identity pair conflicts"));
-            }
-            const auto type_it = registered_types_.find(type_name);
-            if (type_it == registered_types_.end()) {
-                registered_types_.emplace(
-                    type_name,
-                    RegisteredType(
-                        type, deployment_.native_limits.max_serialized_bytes, identity_relations_));
-                native_support = registered_types_.at(type_name).native_support;
-                break;
-            }
-            const auto match =
-                identity_relations_->compare(*type_it->second.identity_facts, id, id);
-            if (match != TypeIdentityMatch::Same) {
-                return Result<TypeRegistration>::failure(
-                    Error(ErrorCode::TypeMismatch, "DDS wire type name has a different structure"));
-            }
-            if (type_it->second.native_support->m_isGetKeyDefined != model->has_key_members()) {
-                return Result<TypeRegistration>::failure(
-                    Error(ErrorCode::TypeMismatch, "DDS type key profile differs"));
-            }
-            if (type_it->second.phase == RegistryEntryPhase::Active) {
-                if (!identity_relations_->learn(*type_it->second.identity_facts, id)) {
-                    return Result<TypeRegistration>::failure(
-                        Error(ErrorCode::TypeMismatch, "Complete/Minimal identity pair conflicts"));
-                }
-                ++type_it->second.endpoint_reference_count;
-                return Result<TypeRegistration>::success(TypeRegistration(this, type_name));
-            }
-            if (type_it->second.phase == RegistryEntryPhase::Orphaned) {
-                return Result<TypeRegistration>::failure(
-                    Error(ErrorCode::DDSError, "DDS type registration context is indeterminate"));
-            }
-            type_registry_cv_.wait(lock);
-        }
-    }
-
-    eprosima::fastrtps::types::ReturnCode_t result;
-    try {
-        result = participant_->register_type(native_support);
-    } catch (...) {
-        {
-            std::lock_guard lock(type_registry_mutex_);
-            const auto type_it = registered_types_.find(type_name);
-            if (type_it != registered_types_.end()) {
-                type_it->second.phase = RegistryEntryPhase::Orphaned;
-            }
-        }
-        type_registry_cv_.notify_all();
-        record_native_fault();
-        throw;
-    }
-
-    {
-        std::lock_guard lock(type_registry_mutex_);
-        const auto type_it = registered_types_.find(type_name);
-        if (result == eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK) {
-            type_it->second.phase = RegistryEntryPhase::Active;
-            type_it->second.endpoint_reference_count = 1;
-        } else {
-            registered_types_.erase(type_it);
-        }
-    }
-    type_registry_cv_.notify_all();
-    if (result != eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK) {
-        return Result<TypeRegistration>::failure(
-            to_error(result, "Fast DDS failed to register the generic type"));
-    }
-    return Result<TypeRegistration>::success(TypeRegistration(this, type_name));
-}
-
 Result<Topic> Context::acquire_topic(
     const MessageType& type, const std::string& dds_topic_name, const Qos&) {
     const std::string type_name(type.type_name());
     auto type_registration = acquire_type(type);
-    if (!type_registration) return Result<Topic>::failure(std::move(type_registration.error()));
-    return acquire_topic_with_registration(
-        std::move(type_registration.value()), type_name, dds_topic_name);
-}
-
-Result<Topic> Context::acquire_generic_topic(
-    const RuntimeType& type, const std::string& dds_topic_name, const Qos&) {
-    const std::string type_name(type.identity().wire_type_name());
-    auto type_registration = acquire_generic_type(type);
     if (!type_registration) return Result<Topic>::failure(std::move(type_registration.error()));
     return acquire_topic_with_registration(
         std::move(type_registration.value()), type_name, dds_topic_name);
@@ -1062,14 +904,6 @@ Result<std::unique_ptr<Context>> Context::Impl::create(const ContextOptions& opt
             Error(ErrorCode::Unsupported, "ROS2 runtime requires a humble or jazzy DMW_ROS_PROFILE"));
     }
 #endif
-    auto ext_policy_valid = impl::validate_extension_resource_policy(options.extension_resources);
-    if (!ext_policy_valid) {
-        return Result<std::unique_ptr<Context>>::failure(std::move(ext_policy_valid.error()));
-    }
-    auto obs_valid = impl::validate_observability_options(options.observability);
-    if (!obs_valid) {
-        return Result<std::unique_ptr<Context>>::failure(std::move(obs_valid.error()));
-    }
     auto reservation = impl::ProcessLifetime::instance().reserve_root();
     if (!reservation) {
         return Result<std::unique_ptr<Context>>::failure(
@@ -1085,50 +919,10 @@ Result<std::unique_ptr<Context>> Context::Impl::create(const ContextOptions& opt
     }
     qos.wire_protocol().builtin.typelookup_config.use_client = false;
     qos.wire_protocol().builtin.typelookup_config.use_server = false;
-    impl::apply_local_statistics_qos(qos, options.observability);
 
-    static std::atomic<std::uint64_t> next_context_id{1};
-    const std::uint64_t context_id = next_context_id.fetch_add(1, std::memory_order_acq_rel);
     auto identity_relations = std::make_shared<impl::TypeIdentityRelations>();
-    auto extension_runtime = std::make_shared<impl::ExtensionRuntime>(
-        options.extension_resources, options.native_limits);
-    auto type_registry = std::make_shared<impl::TypeRegistry>(
-        context_id, extension_runtime, std::make_shared<impl::TypeIdentityRelations>());
-    const std::weak_ptr<impl::TypeRegistry> weak_type_registry = type_registry;
-
     auto discovery_graph = std::make_shared<impl::DiscoveryGraph>();
-    auto observability_runtime = std::make_shared<impl::ObservabilityRuntime>(
-        context_id, options.observability, options.runtime_mode, extension_runtime,
-        discovery_graph);
-    const std::weak_ptr<impl::ObservabilityRuntime> weak_observability = observability_runtime;
-    auto participant_listener = std::make_unique<impl::DiscoveryListener>(
-        discovery_graph,
-        [weak_type_registry](
-            const TypeIdentity& id, const eprosima::fastrtps::types::TypeInformation* info) {
-            if (auto reg = weak_type_registry.lock()) {
-                reg->observe_discovered_type(id, info);
-            }
-        },
-        [weak_observability](
-            const eprosima::fastrtps::rtps::GUID_t& guid,
-            const eprosima::fastrtps::ResourceLimitedVector<eprosima::fastrtps::rtps::Locator_t>&
-                default_unicast,
-            const eprosima::fastrtps::ResourceLimitedVector<eprosima::fastrtps::rtps::Locator_t>&
-                meta_unicast,
-            bool removed) {
-            if (auto obs = weak_observability.lock()) {
-                std::vector<LocatorKey> locs;
-                if (!removed) {
-                    for (const auto& l : default_unicast) {
-                        if (auto k = impl::locator_key_from_rtps(l)) locs.push_back(k.value());
-                    }
-                    for (const auto& l : meta_unicast) {
-                        if (auto k = impl::locator_key_from_rtps(l)) locs.push_back(k.value());
-                    }
-                }
-                obs->observe_participant_locators(impl::to_gid(guid), locs, removed);
-            }
-        });
+    auto participant_listener = std::make_unique<impl::DiscoveryListener>(discovery_graph);
     participant_listener->activate();
 
     eprosima::fastdds::dds::DomainParticipantFactory* factory;
@@ -1181,8 +975,7 @@ Result<std::unique_ptr<Context>> Context::Impl::create(const ContextOptions& opt
             factory, participant, publisher, subscriber, options.domain_id, options.runtime_mode,
             std::move(writer_qos_baseline), std::move(reader_qos_baseline),
             std::move(discovery_graph), reservation.outcome(),
-            std::move(deployment.value().effective), std::move(extension_runtime),
-            std::move(type_registry), std::move(identity_relations), observability_runtime),
+            std::move(deployment.value().effective), std::move(identity_relations)),
         &impl::Context::destroy);
     // The listener was installed atomically with participant creation.  Only
     // after Context allocation succeeds do we transfer callback ownership.
@@ -1193,17 +986,6 @@ Result<std::unique_ptr<Context>> Context::Impl::create(const ContextOptions& opt
     auto metadata = context->install_graph_metadata_transport();
     if (!metadata) {
         return Result<std::unique_ptr<Context>>::failure(std::move(metadata.error()));
-    }
-    {
-        std::vector<LocatorKey> local_locs;
-        for (const auto& l : qos.wire_protocol().default_unicast_locator_list) {
-            if (auto k = impl::locator_key_from_rtps(l)) local_locs.push_back(k.value());
-        }
-        for (const auto& l : qos.wire_protocol().builtin.metatrafficUnicastLocatorList) {
-            if (auto k = impl::locator_key_from_rtps(l)) local_locs.push_back(k.value());
-        }
-        observability_runtime->start_collector(
-            factory, options.domain_id, qos, impl::to_gid(participant->guid()), local_locs);
     }
     auto impl = std::make_unique<Impl>(context, options.arguments);
     auto facade = std::unique_ptr<Context>(new Context(std::move(impl)));
@@ -1358,81 +1140,6 @@ Result<std::unique_ptr<GuardCondition>> Context::Impl::create_guard_condition(
         operation, std::unique_ptr<GuardCondition>(new GuardCondition(std::move(guard_impl))));
 }
 
-Result<TypeResolutionToken> Context::Impl::prepare_type_resolution() const {
-    const auto operation = context_->try_acquire_operation();
-    if (!operation) {
-        return Result<TypeResolutionToken>::failure(
-            Error(ErrorCode::ContextShutdown, "Context is shut down"));
-    }
-    return context_->type_registry()->prepare_resolution();
-}
-
-Result<RuntimeType> Context::Impl::resolve_runtime_type(
-    const TypeIdentity& identity, WaitTimeout timeout) {
-    const auto operation = context_->try_acquire_operation();
-    if (!operation) {
-        return Result<RuntimeType>::failure(
-            Error(ErrorCode::ContextShutdown, "Context is shut down"));
-    }
-    auto token = context_->type_registry()->prepare_resolution();
-    if (!token) return Result<RuntimeType>::failure(std::move(token.error()));
-    return context_->type_registry()->resolve_runtime_type(
-        identity, timeout, &token.value());
-}
-
-Result<RuntimeType> Context::Impl::resolve_runtime_type(
-    const TypeIdentity& identity, WaitTimeout timeout, const TypeResolutionToken& token) {
-    const auto operation = context_->try_acquire_operation();
-    if (!operation) {
-        return Result<RuntimeType>::failure(
-            Error(ErrorCode::ContextShutdown, "Context is shut down"));
-    }
-    return context_->type_registry()->resolve_runtime_type(
-        identity, timeout, &token);
-}
-
-Result<RuntimeType> Context::Impl::resolve_topic_type(
-    std::string_view topic_name, WaitTimeout timeout) {
-    const auto operation = context_->try_acquire_operation();
-    if (!operation) {
-        return Result<RuntimeType>::failure(
-            Error(ErrorCode::ContextShutdown, "Context is shut down"));
-    }
-    auto token = context_->type_registry()->prepare_resolution();
-    if (!token) return Result<RuntimeType>::failure(std::move(token.error()));
-    return context_->type_registry()->resolve_topic_type(
-        *context_->discovery_graph(), context_->runtime_mode(), topic_name, timeout, &token.value());
-}
-
-Result<RuntimeType> Context::Impl::resolve_topic_type(
-    std::string_view topic_name, WaitTimeout timeout, const TypeResolutionToken& token) {
-    const auto operation = context_->try_acquire_operation();
-    if (!operation) {
-        return Result<RuntimeType>::failure(
-            Error(ErrorCode::ContextShutdown, "Context is shut down"));
-    }
-    return context_->type_registry()->resolve_topic_type(
-        *context_->discovery_graph(), context_->runtime_mode(), topic_name, timeout, &token);
-}
-
-Result<void> Context::Impl::interrupt_type_resolution(const TypeResolutionToken& token) {
-    return context_->type_registry()->interrupt_resolution(token);
-}
-
-Result<void> Context::Impl::interrupt_type_resolutions() {
-    context_->type_registry()->interrupt_all();
-    return Result<void>::success();
-}
-
-Result<RuntimeType> Context::Impl::import_type_archive(const TypeArchive& archive) {
-    const auto operation = context_->try_acquire_operation();
-    if (!operation) {
-        return Result<RuntimeType>::failure(
-            Error(ErrorCode::ContextShutdown, "Context is shut down"));
-    }
-    return context_->type_registry()->import_type_archive(archive);
-}
-
 Result<SerializedSample> Context::Impl::serialize_message(
     const MessageType& type, const TopicIdentity& topic, const void* message) try {
     if (message == nullptr) {
@@ -1448,7 +1155,6 @@ Result<SerializedSample> Context::Impl::serialize_message(
         return Result<SerializedSample>::failure(
             Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
-    context_->type_registry()->observe_static_type(type);
 
     const auto& codec = impl::MessageTypeAccess::codec(type);
     const std::size_t max_bytes =
@@ -1472,7 +1178,7 @@ Result<SerializedSample> Context::Impl::serialize_message(
     }
 
     auto reservation =
-        impl::BudgetPool::reserve(context_->extension_runtime()->payload_pool(), size);
+        impl::SerializedPayloadBudget::reserve(context_->payload_budget(), size);
     if (!reservation) return Result<SerializedSample>::failure(std::move(reservation.error()));
     std::vector<std::uint8_t> buffer(size);
     eprosima::fastrtps::rtps::SerializedPayload_t payload;
@@ -1504,11 +1210,8 @@ Result<SerializedSample> Context::Impl::serialize_message(
     if (const auto d = type.schema_digest()) {
         digest = std::string(*d);
     }
-    const bool static_bridge_only = (type.identity().level() == TypeIdentityLevel::NameOnly);
     return Result<SerializedSample>::success(detail::SerializedSampleAccess::create(
-        SampleKind::Data, type.identity(), topic, std::move(owned.value()), MessageInfo{},
-        detail::GenericInstanceKeyAccess::create_empty_identity(), std::move(digest),
-        static_bridge_only));
+        type.identity(), topic, std::move(owned.value()), MessageInfo{}, std::move(digest)));
 } catch (const std::bad_alloc&) {
     return Result<SerializedSample>::failure(
         Error(ErrorCode::ResourceExhausted, "Cannot allocate serialized payload"));
@@ -1523,10 +1226,10 @@ Result<void> Context::Impl::deserialize_message(
         return Result<void>::failure(
             Error(ErrorCode::InvalidArgument, "Destination pointer must not be null"));
     }
-    if (!sample.valid() || sample.kind() != SampleKind::Data) {
+    if (!sample.valid()) {
         return Result<void>::failure(Error(
             ErrorCode::InvalidArgument,
-            "SerializedSample must be valid with SampleKind::Data"));
+            "SerializedSample must contain valid Data"));
     }
     if (sample.topic().wire_type_name != type.type_name()) {
         return Result<void>::failure(Error(
@@ -1653,19 +1356,7 @@ Result<OwnedPayload> Context::Impl::make_owned_payload(ByteView serialized_paylo
             Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
     return detail::OwnedPayloadAccess::create(
-        serialized_payload, context_->extension_runtime()->payload_pool());
-}
-
-Result<std::vector<MetricTarget>> Context::Impl::metric_targets(MetricKind kind) const {
-    return context_->observability_runtime()->metric_targets(kind);
-}
-
-Result<StatisticsSnapshot> Context::Impl::query_statistics(const MetricQuery& query) const {
-    return context_->observability_runtime()->query_statistics(query);
-}
-
-ExtensionDiagnostics Context::Impl::extension_diagnostics() const noexcept {
-    return context_->extension_runtime()->snapshot();
+        serialized_payload, context_->payload_budget());
 }
 
 }  // namespace dmw

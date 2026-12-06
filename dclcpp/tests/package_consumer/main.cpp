@@ -22,6 +22,13 @@ int main() {
     auto exec = dclcpp::value_or_throw(dclcpp::SingleThreadedExecutor::create(ctx));
     dclcpp::value_or_throw(exec->add_node(node));
 
+    const auto provider = dclcpp::value_or_throw(dclcpp::describe_interface("std_msgs/msg/String"));
+    assert(provider.wire_type_name && *provider.wire_type_name == "std_msgs::msg::dds_::String_");
+    assert(provider.schema_digest && provider.schema_digest->size() == 64);
+    assert(provider.schema_name && *provider.schema_name == "std_msgs/msg/String");
+    assert(provider.schema_encoding && *provider.schema_encoding == "ros2idl");
+    assert(provider.schema_text && provider.schema_text->find("IDL: std_msgs/msg/String\n") != std::string::npos);
+
     // 1. Official installed std_msgs_dcl provider (Publisher + Subscription)
     std::string received;
     auto sub = dclcpp::value_or_throw(node->create_subscription<std_msgs::msg::String>(

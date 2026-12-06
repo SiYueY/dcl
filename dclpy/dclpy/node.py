@@ -305,17 +305,7 @@ class Node:
             with_message_info=with_message_info,
         )
 
-    def create_generic_publisher(self, topic_name: str, runtime_type: Any, qos_profile: Any) -> Any:
-        from .extensions import GenericPublisher
 
-        return GenericPublisher(self, topic_name, runtime_type, qos_profile)
-
-    def create_generic_subscription(
-        self, topic_name: str, runtime_type: Any, callback: Any, qos_profile: Any
-    ) -> Any:
-        from .extensions import GenericSubscription
-
-        return GenericSubscription(self, topic_name, runtime_type, callback, qos_profile)
 
     def create_timer(
         self,

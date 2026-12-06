@@ -18,22 +18,12 @@ public:
 
 Result<std::shared_ptr<Clock>> create_clock(dmw::ClockType);
 // Context facade：直接委托 DMW common semantic
-Result<RuntimeType> resolve_runtime_type(
-    const TypeIdentity&, WaitTimeout);
 
-Result<RuntimeType> resolve_topic_type(
-    std::string_view topic_name, WaitTimeout);
 
-Result<RuntimeType> import_type_archive(
-    const TypeArchive&);
 
-Result<StatisticsSnapshot> query_statistics(
-    const MetricQuery&) const;
 
 
 Result<OwnedPayload> make_owned_payload(ByteView);
-Result<std::vector<MetricTarget>> metric_targets(MetricKind) const;
-ExtensionDiagnostics extension_diagnostics() const noexcept;
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
     Context(Context&&) = delete;

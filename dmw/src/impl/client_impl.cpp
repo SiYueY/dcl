@@ -1,6 +1,5 @@
 #include "impl/client_impl.hpp"
 #include "impl/payload_admission.hpp"
-#include "impl/native_payload_operation.hpp"
 
 #include <memory>
 #include <new>
@@ -57,13 +56,10 @@ Result<RequestId> Client::Impl::write_request(const void* request) {
     if (!admitted) return Result<RequestId>::failure(std::move(admitted.error()));
     impl::NativeSample sample(
         request_type_, impl::NativeSample::Kind::TypedInput, request, admitted.value());
-    impl::NativePayloadOperation payload_operation;
+
     const auto written = request_writer_->write(&sample, params);
     sample.rethrow_allocation();
-    payload_operation.rethrow_allocation();
-    if (payload_operation.failure() == impl::NativePayloadOperation::Failure::Quota)
-        return Result<RequestId>::failure(
-            Error(ErrorCode::ResourceExhausted, "Native payload budget exhausted"));
+
     if (!written)
         return Result<RequestId>::failure(
             Error(ErrorCode::DDSError, "Fast DDS request write failed"));

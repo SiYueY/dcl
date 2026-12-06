@@ -44,7 +44,6 @@ ResourceKind = Literal[
     "tombstones",
     "early_responses",
     "goal_records",
-    "lookup_jobs",
     "callback_tasks",
     "service_tasks",
     "execute_tasks",
@@ -60,7 +59,6 @@ _ALL_RESOURCE_KINDS: tuple[ResourceKind, ...] = (
     "tombstones",
     "early_responses",
     "goal_records",
-    "lookup_jobs",
     "callback_tasks",
     "service_tasks",
     "execute_tasks",
@@ -90,7 +88,6 @@ class ResourcePolicy:
     tombstone_ttl_sec: float = 60.0
     max_early_responses: int = 4096
     max_goal_records: int = 4096
-    max_lookup_jobs: int = 16
     max_callback_tasks: int = 64
     max_service_tasks_per_service: int = 8
     max_execute_tasks_per_server: int = 8
@@ -112,8 +109,6 @@ class Context:
         runtime_mode: Any = _native.RuntimeMode.ROS2,
         arguments: Sequence[str] = (),
         deployment: Any = None,
-        extension_resources: Any = None,
-        observability: Any = None,
         resource_policy: ResourcePolicy | None = None,
         native_limits: Any = None,
         *,
@@ -139,10 +134,6 @@ class Context:
             options.deployment = deployment
         if native_limits is not None:
             options.native_limits = native_limits
-        if observability is not None:
-            options.observability = observability
-        if extension_resources is not None:
-            options.extension_resources = extension_resources
         self._runtime_mode = runtime_mode
         self._resource_policy = resource_policy if resource_policy is not None else ResourcePolicy()
         self._native = _native._Context(options)
@@ -156,7 +147,6 @@ class Context:
         self._shutdown_result: Future[bool] | None = None
         self._coordinator_thread: threading.Thread | None = None
         self._dispatcher = None
-        self._lookup_lane = None
         self._shutdown_owners: tuple[Any, ...] = ()
         self._shutdown_start_error: BaseException | None = None
         self._resource_high_watermarks: dict[ResourceKind, int] = {k: 0 for k in _ALL_RESOURCE_KINDS}
@@ -190,7 +180,6 @@ class Context:
     def resource_usage(self) -> ResourceUsage:
         with self._lock:
             owners = tuple(self._owners)
-            lookup_lane = self._lookup_lane
         pending_ops = 0
         cb_tasks = 0
         srv_tasks = 0
@@ -207,24 +196,16 @@ class Context:
                         exec_tasks += int(cnt)
                     else:
                         cb_tasks += int(cnt)
-        lookup_jobs = 0
-        if lookup_lane is not None:
-            try:
-                lookup_jobs = int(lookup_lane._queue.qsize())
-            except Exception:
-                lookup_jobs = 0
-        diag = self.extension_diagnostics()
         currents: dict[ResourceKind, int] = {
             "io_tickets": pending_ops,
             "pending_operations": pending_ops,
-            "owned_payload_bytes": int(getattr(diag, "generic_payload_bytes_current", 0)),
+            "owned_payload_bytes": 0,
             "goal_storage_bytes": 0,
             "await_bridges": 0,
             "future_callbacks": 0,
             "tombstones": 0,
             "early_responses": 0,
             "goal_records": 0,
-            "lookup_jobs": lookup_jobs,
             "callback_tasks": cb_tasks,
             "service_tasks": srv_tasks,
             "execute_tasks": exec_tasks,
@@ -283,68 +264,18 @@ class Context:
     def shutdown_info(self) -> Any:
         return _native._ctx_shutdown_info(self._native)
 
-    def _get_lookup_lane(self) -> Any:
-        with self._lock:
-            self._check_open()
-            if self._lookup_lane is None:
-                from .extensions import _TypeLookupLane
 
-                self._lookup_lane = _TypeLookupLane(
-                    self, max_jobs=self._resource_policy.max_lookup_jobs
-                )
-            return self._lookup_lane
 
-    def resolve_runtime_type(self, identity: Any, timeout_sec: float | None = None) -> Any:
-        self._check_open()
-        return _native._ctx_resolve_runtime_type(self._native, identity, _timeout(timeout_sec))
 
-    def resolve_topic_type(self, topic_name: str, timeout_sec: float | None = None) -> Any:
-        self._check_open()
-        return _native._ctx_resolve_topic_type(self._native, topic_name, _timeout(timeout_sec))
 
-    def resolve_runtime_type_async(
-        self, identity: Any, timeout_sec: float | None = 5.0, *, executor: Any = None
-    ) -> Future[Any]:
-        self._check_open()
-        if executor is None or getattr(executor, "context", None) is not self:
-            raise InvalidStateError("resolve_runtime_type_async requires an executor of this Context")
-        lane = self._get_lookup_lane()
-        return lane.submit(
-            lambda tok, rem: _native._ctx_resolve_runtime_type_token(self._native, identity, rem, tok),
-            executor,
-            _timeout(timeout_sec),
-        )
 
-    def resolve_topic_type_async(
-        self, topic_name: str, timeout_sec: float | None = 5.0, *, executor: Any = None
-    ) -> Future[Any]:
-        self._check_open()
-        if executor is None or getattr(executor, "context", None) is not self:
-            raise InvalidStateError("resolve_topic_type_async requires an executor of this Context")
-        lane = self._get_lookup_lane()
-        return lane.submit(
-            lambda tok, rem: _native._ctx_resolve_topic_type_token(self._native, topic_name, rem, tok),
-            executor,
-            _timeout(timeout_sec),
-        )
-
-    def import_type_archive(self, archive: Any) -> Any:
-        self._check_open()
-        return _native._ctx_import_type_archive(self._native, archive)
 
     def make_owned_payload(self, data: bytes | bytearray | memoryview) -> Any:
         self._check_open()
         return _native._ctx_make_owned_payload(self._native, data)
 
-    def metric_targets(self, metric_kind: Any) -> tuple[Any, ...]:
-        self._check_open()
-        return tuple(_native._ctx_metric_targets(self._native, metric_kind))
 
-    def query_statistics(self, query: Any) -> Any:
-        return _native._ctx_query_statistics(self._native, query)
 
-    def extension_diagnostics(self) -> Any:
-        return _native._ctx_extension_diagnostics(self._native)
 
     def ok(self) -> bool:
         with self._lock:
@@ -451,10 +382,7 @@ class Context:
         for owner in owners:
             await owner._shutdown_join()
         with self._lock:
-            lookup_lane = self._lookup_lane
             dispatcher = self._dispatcher
-        if lookup_lane is not None:
-            await asyncio.to_thread(lookup_lane.shutdown)
         if dispatcher is not None:
             await asyncio.to_thread(dispatcher.shutdown)
         await asyncio.to_thread(self._native.finish_shutdown)

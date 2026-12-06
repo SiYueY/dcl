@@ -14,7 +14,6 @@
 #include "impl/return_code.hpp"
 #include "impl/native_sample.hpp"
 #include "impl/payload_admission.hpp"
-#include "impl/native_payload_operation.hpp"
 
 namespace dmw {
 
@@ -39,13 +38,10 @@ Result<void> Publisher::Impl::write(const void* message) {
     if (!admitted) return Result<void>::failure(std::move(admitted.error()));
     impl::NativeSample sample(
         type_, impl::NativeSample::Kind::TypedInput, message, admitted.value());
-    impl::NativePayloadOperation payload_operation;
+
     const auto result = writer_->write(&sample, eprosima::fastdds::dds::HANDLE_NIL);
     sample.rethrow_allocation();
-    payload_operation.rethrow_allocation();
-    if (payload_operation.failure() == impl::NativePayloadOperation::Failure::Quota)
-        return Result<void>::failure(
-            Error(ErrorCode::ResourceExhausted, "Native payload budget exhausted"));
+
     if (result != eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK)
         return Result<void>::failure(impl::to_error(result, "Fast DDS DataWriter write failed"));
     return Result<void>::success();

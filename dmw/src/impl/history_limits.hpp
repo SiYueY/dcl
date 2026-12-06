@@ -10,11 +10,11 @@
 
 namespace dmw::impl {
 
-// This derives count limits only. Fixed payload capacity and aggregate byte
-// reservations are separate type/role-dependent obligations.
+// Native History count limits remain official QoS. DMW-owned immutable
+// CDR backing is charged separately; no native History byte cap is promised.
 template <class NativeQos>
 Result<void> apply_history_count_limits(
-    NativeQos& qos, const NativeResourceLimits& limits, bool keyed,
+    NativeQos& qos, const NativeResourceLimits& limits,
     QosDuration requested_blocking = QosDuration::system_default()) {
     auto valid = validate_native_limits(limits);
     if (!valid) return valid;
@@ -30,8 +30,7 @@ Result<void> apply_history_count_limits(
     const std::size_t per_instance =
         keep_last ? static_cast<std::size_t>(qos.history().depth)
                   : std::min(limits.max_samples_per_instance, limits.max_samples);
-    const std::size_t instances =
-        keyed ? std::min(limits.max_instances, limits.max_samples / per_instance) : 1;
+    const std::size_t instances = 1;  // V1 endpoints are unkeyed.
     const std::size_t samples = instances * per_instance;
     auto& resource = qos.resource_limits();
     resource.max_samples = static_cast<std::int32_t>(samples);

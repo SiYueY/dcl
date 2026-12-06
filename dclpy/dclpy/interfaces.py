@@ -28,6 +28,9 @@ class InterfaceInfo:
     schema_digest: Optional[str] = None
     availability: str = "available"
     wire_type_name: Optional[str] = None
+    schema_name: Optional[str] = None
+    schema_encoding: Optional[str] = None
+    schema_text: Optional[str] = None
 
 
 def _iter_manifest_files() -> list[tuple[str, Path]]:
@@ -137,13 +140,20 @@ def describe_interface(canonical_name: str) -> InterfaceInfo:
             f"Duplicate interface providers for {canonical_name}: {', '.join(providers)}"
         )
     doc, item = entries[0]
+    cls = resolve_interface(canonical_name)
+    bundle = tuple(item.get(key) for key in ("schema_name", "schema_encoding", "schema_text"))
+    embedded = getattr(cls, "__dclpy_schema_bundle__", None)
+    if any(value is not None for value in bundle):
+        if (not all(isinstance(value, str) and value for value in bundle)
+                or embedded is None or tuple(embedded) != bundle):
+            raise TypeMismatchError("Provider manifest schema bundle disagrees with compiled Provider")
+    elif embedded is not None:
+        raise TypeMismatchError("Provider manifest omits the compiled schema bundle")
     return InterfaceInfo(
-        canonical_name=canonical_name,
-        kind=_parse_kind(item["kind"]),
-        provider_id=str(doc.get("provider_id", "")),
-        schema_digest=item.get("schema_digest"),
-        availability="available",
-        wire_type_name=item.get("wire_type_name"),
+        canonical_name=canonical_name, kind=_parse_kind(item["kind"]),
+        provider_id=str(doc.get("provider_id", "")), schema_digest=item.get("schema_digest"),
+        availability="available", wire_type_name=item.get("wire_type_name"),
+        schema_name=bundle[0], schema_encoding=bundle[1], schema_text=bundle[2],
     )
 
 
@@ -174,6 +184,8 @@ def resolve_interface(canonical_name: str) -> type:
         if kind is InterfaceKind.MESSAGE:
             handle = registry.message(cls)
             actual_digest = handle.schema_digest
+            if item.get("wire_type_name") != handle.wire_type_name:
+                raise TypeMismatchError("Provider manifest wire type disagrees with compiled descriptor")
             del handle
         elif kind is InterfaceKind.SERVICE:
             handle = registry.service(cls)

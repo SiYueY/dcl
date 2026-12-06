@@ -91,9 +91,6 @@ Result<void> Context::Backing::request_shutdown() {
             if (auto e = w.lock()) live_execs.push_back(std::move(e));
         }
     }
-    if (dmw_context) {
-        (void)dmw_context->interrupt_type_resolutions();
-    }
     for (auto& e : live_execs) {
         (void)e->request_shutdown();
     }
@@ -255,57 +252,12 @@ Result<dmw::EffectiveDeployment> Context::effective_deployment() const {
     return backing_->dmw_context->effective_deployment();
 }
 
-Result<RuntimeType> Context::resolve_runtime_type(const TypeIdentity& id, WaitTimeout timeout) {
-    if (!backing_ || !backing_->dmw_context) {
-        return Result<RuntimeType>::failure(
-            Error(ErrorCode::InvalidState, "Context has no backing"));
-    }
-    return backing_->dmw_context->resolve_runtime_type(id, timeout);
-}
-
-Result<RuntimeType> Context::resolve_topic_type(std::string_view topic_name, WaitTimeout timeout) {
-    if (!backing_ || !backing_->dmw_context) {
-        return Result<RuntimeType>::failure(
-            Error(ErrorCode::InvalidState, "Context has no backing"));
-    }
-    return backing_->dmw_context->resolve_topic_type(topic_name, timeout);
-}
-
-Result<RuntimeType> Context::import_type_archive(const TypeArchive& archive) {
-    if (!backing_ || !backing_->dmw_context) {
-        return Result<RuntimeType>::failure(
-            Error(ErrorCode::InvalidState, "Context has no backing"));
-    }
-    return backing_->dmw_context->import_type_archive(archive);
-}
-
-Result<StatisticsSnapshot> Context::query_statistics(const MetricQuery& query) const {
-    if (!backing_ || !backing_->dmw_context) {
-        return Result<StatisticsSnapshot>::failure(
-            Error(ErrorCode::InvalidState, "Context has no backing"));
-    }
-    return backing_->dmw_context->query_statistics(query);
-}
-
 Result<OwnedPayload> Context::make_owned_payload(ByteView bytes) {
     if (!backing_ || !backing_->dmw_context) {
         return Result<OwnedPayload>::failure(
             Error(ErrorCode::InvalidState, "Context has no backing"));
     }
     return backing_->dmw_context->make_owned_payload(bytes);
-}
-
-Result<std::vector<MetricTarget>> Context::metric_targets(MetricKind kind) const {
-    if (!backing_ || !backing_->dmw_context) {
-        return Result<std::vector<MetricTarget>>::failure(
-            Error(ErrorCode::InvalidState, "Context has no backing"));
-    }
-    return backing_->dmw_context->metric_targets(kind);
-}
-
-ExtensionDiagnostics Context::extension_diagnostics() const noexcept {
-    if (!backing_ || !backing_->dmw_context) return ExtensionDiagnostics{};
-    return backing_->dmw_context->extension_diagnostics();
 }
 
 namespace api_private {

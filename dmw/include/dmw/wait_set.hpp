@@ -17,7 +17,6 @@ class ActionServer;
 class Client;
 class Context;
 class Event;
-class GenericSubscriber;
 class GraphEvent;
 class GuardCondition;
 class Server;
@@ -41,8 +40,6 @@ public:
 
     /// Register a non-owned waitable; it may belong to at most one WaitSet.
     Result<WaitableRegistration> add(Subscriber& subscriber);
-    /// GenericSubscriber reports WaitableKind::Subscriber and kWaitableReadyBit.
-    Result<WaitableRegistration> add(GenericSubscriber& subscriber);
     Result<WaitableRegistration> add(Client& client);
     Result<WaitableRegistration> add(Server& server);
     Result<WaitableRegistration> add(Timer& timer);

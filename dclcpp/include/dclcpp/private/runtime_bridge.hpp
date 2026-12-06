@@ -157,7 +157,9 @@ DCLCPP_PUBLIC Result<void> entity_post_to_owner(
 // Static interface registry helper for generated providers
 DCLCPP_PUBLIC void register_interface_provider(
     std::string canonical_name, int kind, std::string provider_id,
-    std::optional<std::string> schema_digest);
+    std::optional<std::string> schema_digest, std::optional<std::string> wire_type_name,
+    std::optional<std::string> schema_name, std::optional<std::string> schema_encoding,
+    std::optional<std::string> schema_text);
 
 // Runtime parameter type-support hook registered by libdclcpp_rcl_interfaces_dcl
 // (keeps libdclcpp.so DT_NEEDED completely free of Fast DDS / Fast CDR).

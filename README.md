@@ -2,15 +2,17 @@
 
 DDS Client Libraries — 基于 Fast DDS 的轻量级 C++17 / Python 通信库与命令行工具，提供语言无关的通信运行时（DMW）及符合各语言习惯的公开客户端接口。
 
-支持 Topic、Service、Action、Graph、Clock/Timer、QoS、Parameter（含 6 个标准远程参数服务与 `/parameter_events`）、WaitSet、RuntimeType / Generic Data、TypeArchive Format 1.0、Observability 统计门面与 MCAP 0.1 / G-MCAP 录制回放；已在 **x86_64 Ubuntu 22.04 / ROS 2 Humble / 受控 Fast DDS 2.6.12** 与 **x86_64 Ubuntu 24.04 / ROS 2 Jazzy / 受控 Fast DDS 2.14.7** 双构建线完成四层实现、公开 API 合同收口、跨容器 UDPv4 四组合互操作及 Sanitizer 验证（`arm64` 实机、外部 `2.6.9` 现场对端及用户 G-API Final Sign-off 见 [发布资格报告](docs/RELEASE_QUALIFICATION.md) §6）。
+现行设计基线为 DI-V1-R2：Topic、Service、Action、Graph、Clock/Timer、QoS、Parameter、WaitSet 和 Event 等 Typed Core，配合已安装 Provider 的类型查询与 CDR 序列化。C++ 提供编译期 Typed API；Python 支持按名称发现和选择已安装 Provider。Tool 通过公开 Python API 使用 Provider，并使用官方 MCAP SDK。
+
+当前为工程实施候选。已通过的定向测试与未资格环境分别记录在 [项目状态](https://app.notion.com/p/41cda2b2a80f81318a3ce1995f1c3ec9) 和 [发布资格报告](docs/RELEASE_QUALIFICATION.md)；不继承历史受控 SDK 的发布资格。
 
 ## 模块
 
 | 模块 | 目录 | 职责 |
 | --- | --- | --- |
-| **DMW** | `dmw/` | C++17 通信运行时（`dmw::dmw`, `libdmw.so.1.0.0`）、协议状态机、TypeRegistry、TypeArchive、Observability 与原生资源安全边界 |
+| **DMW** | `dmw/` | C++17 通信运行时（`dmw::dmw`, `libdmw.so.1.0.0`）、协议状态机、真实 native registration、Graph identity 和 owned CDR 资源边界 |
 | **DCLCPP** | `dclcpp/` | 零 Fast DDS / Fast CDR / `rclcpp` 泄露的 C++17 客户端库（`dclcpp::dclcpp`, `libdclcpp.so.1.0.0`）+ 7 个官方 ROSIDL C++ Provider（`dclcpp::*_dcl`），提供类型安全 Topic/Service/Action/Remote Parameter/Executor/Future 与扩展门面 |
-| **DCLPY** | `dclpy/` | CPython 3.10–3.12 客户端库（`dclpy 1.0.0` + 19 个规范 `.pyi` 类型存根 + 7 个标准 ROSIDL V1 ABI Provider 包），提供冻结的 191 符号公开 API、`SingleThreadedExecutor`、`AsyncIOExecutor`、`AsyncParametersClient` 与公开 CDR / Generic 扩展门面 |
+| **DCLPY** | `dclpy/` | CPython 客户端库（`dclpy 1.0.0` + 18 个 `.pyi` 文件 + 7 个标准 ROSIDL Provider 包），157 个目标导出、Executor、远程参数与 Provider CDR；完整签名与安装资格由 R06/R07 验证 |
 | **DCL Tool** | `dcltool/` | 严格仅依赖 `dclpy` 公开 API 的官方 `dcl` CLI（`node` / `topic` / `service` / `action` / `param` / `interface` / `doctor` / `record` / `replay`） |
 
 ## 权威设计与交付文档

@@ -15,12 +15,7 @@ void bind_subscription(py::module_& module) {
         .def_readonly("to_writer_sequence", &dmw::MessageInfo::to_writer_sequence)
         .def_readonly("writer_timestamp_valid", &dmw::MessageInfo::writer_timestamp_valid)
         .def_readonly("reader_timestamp_valid", &dmw::MessageInfo::reader_timestamp_valid)
-        .def_readonly("writer_sequence_valid", &dmw::MessageInfo::writer_sequence_valid)
-        .def_property_readonly("instance_handle", [](const dmw::MessageInfo& info) {
-            return py::bytes(reinterpret_cast<const char*>(info.instance_handle.data()),
-                             info.instance_handle.size());
-        })
-        .def_readonly("instance_handle_valid", &dmw::MessageInfo::instance_handle_valid);
+        .def_readonly("writer_sequence_valid", &dmw::MessageInfo::writer_sequence_valid);
     auto subscriber = py::class_<NativeSubscription, NativeWaitable, std::shared_ptr<NativeSubscription>>(module, "_Subscription");
     subscriber.def(py::init<std::shared_ptr<NativeNode>, std::shared_ptr<const MessageBindingHandle>,
                            const std::string&, const dmw::Qos&>(),

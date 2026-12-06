@@ -130,6 +130,9 @@ install(FILES
 )
 
 if(BUILD_TESTING)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        add_compile_options(-UNDEBUG)
+    endif()
     add_executable(dclcpp_core_test tests/core_test.cpp)
     target_link_libraries(dclcpp_core_test PRIVATE dclcpp::dclcpp)
     if(DCLCPP_HAS_STANDARD_PROVIDERS)

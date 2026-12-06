@@ -39,20 +39,6 @@ public:
     Result<GraphSnapshot> graph_snapshot() const;
     Result<std::unique_ptr<WaitSet>> create_wait_set(const WaitSetOptions& options);
 
-    Result<TypeResolutionToken> prepare_type_resolution() const;
-    Result<RuntimeType> resolve_runtime_type(
-        const TypeIdentity& identity, WaitTimeout timeout);
-    Result<RuntimeType> resolve_runtime_type(
-        const TypeIdentity& identity, WaitTimeout timeout,
-        const TypeResolutionToken& token);
-    Result<RuntimeType> resolve_topic_type(
-        std::string_view topic_name, WaitTimeout timeout);
-    Result<RuntimeType> resolve_topic_type(
-        std::string_view topic_name, WaitTimeout timeout,
-        const TypeResolutionToken& token);
-    Result<void> interrupt_type_resolution(const TypeResolutionToken& token);
-    Result<void> interrupt_type_resolutions();
-    Result<RuntimeType> import_type_archive(const TypeArchive& archive);
     Result<SerializedSample> serialize_message(
         const MessageType& type, const TopicIdentity& topic, const void* message);
     Result<void> deserialize_message(
@@ -61,9 +47,6 @@ public:
         const MessageType& type, const TopicIdentity& topic, ByteView cdr,
         std::string_view recorded_schema_digest, void* destination);
     Result<OwnedPayload> make_owned_payload(ByteView serialized_payload);
-    Result<std::vector<MetricTarget>> metric_targets(MetricKind kind) const;
-    Result<StatisticsSnapshot> query_statistics(const MetricQuery& query) const;
-    ExtensionDiagnostics extension_diagnostics() const noexcept;
 
 private:
     std::shared_ptr<impl::Context> context_;

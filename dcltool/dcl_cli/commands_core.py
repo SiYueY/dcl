@@ -704,7 +704,6 @@ def cmd_doctor(cfg: SessionConfig, args: Any) -> int:
     interfaces = dclpy.list_interfaces()
     with ToolSession(cfg) as session:
         dep = session.context.effective_deployment()
-        diag = session.context.extension_diagnostics()
         usage = session.context.resource_usage()
         sh = session.context.shutdown_info()
         snap = session.discover_graph(wait_sec=min(0.2, cfg.discover_sec))
@@ -728,16 +727,6 @@ def cmd_doctor(cfg: SessionConfig, args: Any) -> int:
                     "drops": int(v.drops),
                 }
                 for k, v in usage.items()
-            },
-            "extension_diagnostics": {
-                "type_registry_entries": int(diag.type_registry_entries),
-                "type_resolution_success": int(diag.type_resolution_success),
-                "type_resolution_timeout": int(diag.type_resolution_timeout),
-                "type_resolution_failure": int(diag.type_resolution_failure),
-                "generic_payload_bytes_current": int(diag.generic_payload_bytes_current),
-                "metric_series_count": int(diag.metric_series_count),
-                "statistics_samples_received": int(diag.statistics_samples_received),
-                "statistics_samples_dropped": int(diag.statistics_samples_dropped),
             },
             "shutdown_state": sh.state.name,
             "graph": {

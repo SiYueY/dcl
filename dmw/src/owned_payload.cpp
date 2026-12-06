@@ -4,7 +4,7 @@
 #include <vector>
 
 #include "dmw/error.hpp"
-#include "impl/generic_sample_access.hpp"
+#include "impl/serialized_sample_access.hpp"
 
 namespace dmw {
 
@@ -61,7 +61,7 @@ class OwnedPayload::Impl {
 public:
     Impl(
         std::vector<std::uint8_t> data, std::uint16_t id, std::uint16_t opts,
-        DataRepresentation rep, CdrEndianness endian, impl::BudgetPool::Lease lease) noexcept
+        DataRepresentation rep, CdrEndianness endian, impl::SerializedPayloadBudget::Lease lease) noexcept
     : lease_(std::move(lease)),
       data_(std::move(data)),
       encap_id_(id),
@@ -70,7 +70,7 @@ public:
       endian_(endian) {}
 
     // Release the reservation after the buffer is destroyed.
-    impl::BudgetPool::Lease lease_;
+    impl::SerializedPayloadBudget::Lease lease_;
     std::vector<std::uint8_t> data_;
     std::uint16_t encap_id_{0};
     std::uint16_t encap_opts_{0};
@@ -106,7 +106,7 @@ CdrEndianness OwnedPayload::endianness() const noexcept {
 namespace detail {
 
 Result<OwnedPayload> OwnedPayloadAccess::create(
-    ByteView bytes, const std::shared_ptr<dmw::impl::BudgetPool>& pool) {
+    ByteView bytes, const std::shared_ptr<dmw::impl::SerializedPayloadBudget>& pool) {
     std::uint16_t id = 0;
     std::uint16_t opts = 0;
     DataRepresentation rep = DataRepresentation::Xcdr1;
@@ -114,7 +114,7 @@ Result<OwnedPayload> OwnedPayloadAccess::create(
     auto parsed = parse_encapsulation(bytes, id, opts, rep, endian);
     if (!parsed) return Result<OwnedPayload>::failure(parsed.error());
 
-    auto lease = dmw::impl::BudgetPool::reserve(pool, bytes.size());
+    auto lease = dmw::impl::SerializedPayloadBudget::reserve(pool, bytes.size());
     if (!lease) return Result<OwnedPayload>::failure(lease.error());
 
     try {
@@ -128,15 +128,8 @@ Result<OwnedPayload> OwnedPayloadAccess::create(
     }
 }
 
-Result<OwnedPayload> OwnedPayloadAccess::create_from_vector(
-    std::vector<std::uint8_t> bytes, const std::shared_ptr<dmw::impl::BudgetPool>& pool) {
-    auto lease = dmw::impl::BudgetPool::reserve(pool, bytes.capacity());
-    if (!lease) return Result<OwnedPayload>::failure(lease.error());
-    return create_from_reserved(std::move(bytes), std::move(lease.value()));
-}
-
 Result<OwnedPayload> OwnedPayloadAccess::create_from_reserved(
-    std::vector<std::uint8_t> bytes, dmw::impl::BudgetPool::Lease lease) {
+    std::vector<std::uint8_t> bytes, dmw::impl::SerializedPayloadBudget::Lease lease) {
     // On every failure, free the buffer before returning its budget.
     auto backing_lease = std::move(lease);
     auto backing = std::move(bytes);
