@@ -69,6 +69,9 @@ struct CompletionRecord {
 class NativeJob {
 public:
   virtual ~NativeJob() = default;
+  void retain_operation(std::shared_ptr<OperationBudget::Lease> operation) noexcept {
+    operation_ = std::move(operation);
+  }
   virtual void run(CompletionRecord &) = 0;
   virtual unsigned max_attempts() const noexcept { return 1; }
   virtual bool retryable(const CompletionRecord &) const noexcept {
@@ -76,6 +79,9 @@ public:
   }
   virtual bool cleanup_pending() const noexcept { return false; }
   virtual void after_failed_delivery(CompletionRecord &) {}
+private:
+  // Base members retire after all derived payloads and WorkLeases.
+  std::shared_ptr<OperationBudget::Lease> operation_;
 };
 
 class PublishJob final : public NativeJob {
@@ -134,6 +140,8 @@ public:
   std::size_t outstanding(const std::shared_ptr<CompletionPort> &);
   void shutdown();
   std::array<std::size_t, 4> snapshot();
+  std::shared_ptr<OperationBudget::Lease> operation_reservation(std::size_t ticket);
+  void wake_routes();
 
 private:
   enum class SlotState {
@@ -156,6 +164,7 @@ private:
     CompletionRecord completion;
     std::shared_ptr<CompletionPort> port;
     std::shared_ptr<NativeJob> job;
+    std::shared_ptr<OperationBudget::Lease> operation;
   };
   struct Queue {
     std::size_t head, tail;

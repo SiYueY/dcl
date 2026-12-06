@@ -59,7 +59,9 @@ class Future(Generic[_T]):
     def _try_set_exception(self, error: BaseException) -> bool:
         if not isinstance(error, BaseException):
             raise TypeError("Future exception must be a BaseException")
-        return self._finish(_State.FINISHED, exception=error)
+        # Producer frames may retain native request snapshots and bindings.
+        # The Future owns the failure value, not the producer's stack lifetime.
+        return self._finish(_State.FINISHED, exception=error.with_traceback(None))
 
     def set_result(self, value: _T) -> None:
         if not self._try_set_result(value):

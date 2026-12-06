@@ -51,6 +51,7 @@ class _OutboundOperation:
     request_id: Any = None
     send_reconciled: bool = False
     deadline: Any = None
+    operation_lease: Any = None
 
 
 class SingleThreadedExecutor:
@@ -213,8 +214,9 @@ class SingleThreadedExecutor:
             completion.entity_id = entity._native.entity_id
             try:
                 operation.ticket = self._dispatcher.publish(self._port, completion, entity._native, snapshot)
+                operation.operation_lease = self._dispatcher.operation_reservation(operation.ticket)
             except BaseException as error:
-                self._operations.pop(operation_id, None)
+                self._pop_operation(operation_id)
                 future._try_set_exception(error)
             return future
 
@@ -244,9 +246,10 @@ class SingleThreadedExecutor:
                 future._set_cancel_hook(operation.native_work.cancel)
                 future.add_done_callback(lambda done: self._operation_terminal(operation_id))
                 operation.ticket = self._dispatcher.send_request(self._port, completion, operation.native_work)
+                operation.operation_lease = self._dispatcher.operation_reservation(operation.ticket)
             except BaseException as error:
                 entity._retire_candidate(operation_id)
-                self._operations.pop(operation_id, None)
+                self._pop_operation(operation_id)
                 future._try_set_exception(error)
             return future
 
@@ -285,11 +288,23 @@ class SingleThreadedExecutor:
                 future.add_done_callback(lambda done: self._operation_terminal(operation_id))
                 operation.ticket = self._dispatcher.send_action_request(
                     self._port, completion, operation.native_work, request_kind)
+                operation.operation_lease = self._dispatcher.operation_reservation(operation.ticket)
             except BaseException as error:
                 entity._retire_candidate(operation_id)
-                self._operations.pop(operation_id, None)
+                self._pop_operation(operation_id)
                 future._try_set_exception(error)
             return future
+
+    def _pop_operation(self, operation_id: int) -> Any:
+        operation = self._operations.pop(operation_id, None)
+        if operation is not None:
+            # ACKed native sends have no further use of these snapshots. Free
+            # them before returning operation capacity to another owner.
+            operation.native_work = None
+            operation.operation_lease = None
+            if self._dispatcher is not None:
+                self._dispatcher.wake_routes()
+        return operation
 
     def _operation_terminal(self, operation_id: int) -> None:
         with self._lock:
@@ -298,22 +313,22 @@ class SingleThreadedExecutor:
                 return
             operation.entity._cancel_operation(operation_id, operation)
             if operation.send_reconciled:
-                self._operations.pop(operation_id)
+                self._pop_operation(operation_id)
 
     def _complete_request(self, operation_id: int, response: Any) -> None:
         with self._lock:
-            operation = self._operations.pop(operation_id)
+            operation = self._pop_operation(operation_id)
         operation.future._try_set_result(response)
 
     def _complete_operation(self, operation_id: int, value: Any) -> None:
         with self._lock:
-            operation = self._operations.pop(operation_id, None)
+            operation = self._pop_operation(operation_id)
         if operation is not None:
             operation.future._try_set_result(value)
 
     def _fail_operation(self, operation_id: int, error: BaseException) -> None:
         with self._lock:
-            operation = self._operations.pop(operation_id, None)
+            operation = self._pop_operation(operation_id)
         if operation is not None:
             operation.future._try_set_exception(error)
 
@@ -324,7 +339,7 @@ class SingleThreadedExecutor:
             if operation.kind in ("request", "action_request"):
                 entity._cancel_operation(operation_id, operation)
                 if operation.send_reconciled:
-                    self._operations.pop(operation_id, None)
+                    self._pop_operation(operation_id)
             operation.future._try_set_exception(cause)
 
     def _drain_completions(self) -> None:
@@ -399,8 +414,7 @@ class SingleThreadedExecutor:
                 self._dispatcher.acknowledge(self._port, ticket)
                 with self._lock:
                     if operation is None or not keep:
-                        self._operations.pop(completion.operation_id, None)
-
+                        self._pop_operation(completion.operation_id)
 
     def _entity_closing(self, entity: Any) -> None:
         # Native close denies new dispatch immediately. Physical unregister

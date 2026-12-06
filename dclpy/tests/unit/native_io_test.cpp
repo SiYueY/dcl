@@ -1,6 +1,7 @@
 #include "native_io.hpp"
 
 #include <cassert>
+#include <algorithm>
 #include <future>
 #include <string>
 #include <vector>
@@ -145,6 +146,26 @@ int main() {
     dispatcher.enqueue(fault, std::make_unique<RetryJob>(attempts, cleanup, true));
     assert(await_one(dispatcher, port, *wait_set).error_code == dmw::ErrorCode::ProtocolFault);
     assert(attempts == 1 && cleanup == 1);
+    std::vector<int> fair_order;
+    fair_order.reserve(18);
+    std::promise<void> fair_start, fair_release;
+    auto fair_started = fair_start.get_future();
+    record.kind = NativeJobKind::GoalResponse;
+    auto blocked_control = dispatcher.reserve(port, record, true);
+    dispatcher.enqueue(blocked_control, std::make_unique<OrderedJob>(
+        -1, fair_order, fair_release.get_future().share(), &fair_start));
+    assert(fair_started.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    for (int index = 0; index < 16; ++index) {
+        auto ticket = dispatcher.reserve(port, record, true);
+        dispatcher.enqueue(ticket, std::make_unique<OrderedJob>(index, fair_order));
+    }
+    record.kind = NativeJobKind::Publish;
+    auto user_ticket = dispatcher.reserve(port, record, false);
+    dispatcher.enqueue(user_ticket, std::make_unique<OrderedJob>(1000, fair_order));
+    fair_release.set_value();
+    for (int index = 0; index < 18; ++index) assert(!await_one(dispatcher, port, *wait_set).failed);
+    const auto user_position = std::find(fair_order.begin(), fair_order.end(), 1000);
+    assert(user_position != fair_order.end() && std::distance(fair_order.begin(), user_position) <= 8);
     dispatcher.stop_route(port);
     dispatcher.retire_route(port);
     wait_set->close();

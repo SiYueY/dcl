@@ -127,6 +127,11 @@ std::size_t NativeIoDispatcher::reserve(const std::shared_ptr<CompletionPort>& p
         failure(dmw::ErrorCode::ResourceExhausted, "Native I/O ticket identities exhausted");
     for (auto& slot : slots_) {
         if (slot.state != SlotState::Free) continue;
+        auto operation = OperationBudget::reserve(
+            context_->operation_budget(), record.entity_id,
+            cancel ? OperationKind::CancelControl : control ? OperationKind::GoalControl
+                                                          : OperationKind::Ordinary);
+        slot.operation = std::move(operation);
         slot.ticket = next_ticket_++;
         slot.state = SlotState::Reserved;
         slot.control = control;
@@ -175,6 +180,7 @@ void NativeIoDispatcher::install(std::size_t ticket, std::shared_ptr<NativeJob> 
     auto& slot = slots_[locate(ticket)];
     if (slot.state != SlotState::Reserved || slot.job)
         failure(dmw::ErrorCode::InvalidState, "Native ticket already has its prepared job");
+    job->retain_operation(slot.operation);
     slot.job = std::move(job);
 }
 
@@ -235,9 +241,9 @@ std::shared_ptr<NativeJob> NativeIoDispatcher::release_slot(std::size_t index) {
     --used_;
     if (!slot.control) --ordinary_used_;
     if (slot.cancel) --cancel_used_;
+    slot.operation.reset();
     slot.port.reset();
     slot.state = SlotState::Free;
-    for (const auto& route : routes_) route.second->notify();
     return job;
 }
 
@@ -250,9 +256,13 @@ void NativeIoDispatcher::abandon(std::size_t ticket) {
             failure(dmw::ErrorCode::Busy, "An accepted job must retire through its completion owner");
         job = release_slot(index);
     }
+    job.reset();
+    wake_routes();
 }
 
 void NativeIoDispatcher::worker() noexcept {
+    constexpr unsigned kMaxControlBurst = 8;
+    unsigned control_burst = 0;
     while (true) {
         std::size_t index;
         {
@@ -270,12 +280,15 @@ void NativeIoDispatcher::worker() noexcept {
                         earliest = candidate.retry_due;
                     }
                 }
-                if (control_queue_.head != slots_.size()) {
+                if (control_queue_.head != slots_.size() &&
+                    (user_queue_.head == slots_.size() || control_burst < kMaxControlBurst)) {
                     index = pop(control_queue_);
+                    control_burst = std::min(kMaxControlBurst, control_burst + 1);
                     break;
                 }
                 if (user_queue_.head != slots_.size()) {
                     index = pop(user_queue_);
+                    control_burst = 0;
                     break;
                 }
                 if (stopping_ && !earliest) return;
@@ -346,11 +359,21 @@ void NativeIoDispatcher::acknowledge(const std::shared_ptr<CompletionPort>& port
         --port->count_;
         job = release_slot(index);
     }
+    job.reset();
+    wake_routes();
 }
 std::size_t NativeIoDispatcher::outstanding(const std::shared_ptr<CompletionPort>& port) {
     std::lock_guard lock(mutex_);
     validate_route(port);
     return port->outstanding_;
+}
+std::shared_ptr<OperationBudget::Lease> NativeIoDispatcher::operation_reservation(std::size_t ticket) {
+    std::lock_guard lock(mutex_);
+    return slots_[locate(ticket)].operation;
+}
+void NativeIoDispatcher::wake_routes() {
+    std::lock_guard lock(mutex_);
+    for (const auto& route : routes_) route.second->notify();
 }
 std::array<std::size_t, 4> NativeIoDispatcher::snapshot() {
     std::lock_guard lock(mutex_);

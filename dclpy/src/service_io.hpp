@@ -146,14 +146,22 @@ public:
         submit_discard();
     }
     void finish_task() {
-        std::lock_guard lock(mutex_);
-        if (!job_) return;
-        if (!accepted_) {
-            dispatcher_->abandon(ticket_);
-            submitted_ = true;
-        } else submit_discard();
-        job_.reset();
+        std::shared_ptr<ServiceDeliveryJob> retired;
+        {
+            std::lock_guard lock(mutex_);
+            if (!job_) return;
+            if (!accepted_) {
+                dispatcher_->abandon(ticket_);
+                submitted_ = true;
+            } else submit_discard();
+            retired = std::move(job_);
+        }
+        // Last payload/WorkLease destruction and capacity wake occur outside
+        // the work-state lock, after its operation reservation can retire.
+        retired.reset();
+        dispatcher_->wake_routes();
     }
+
 private:
     void submit_discard() {
         if (submitted_) return;
