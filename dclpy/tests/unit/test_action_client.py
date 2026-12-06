@@ -167,7 +167,7 @@ def test_action_server_request_work_delivers_rejected_goal_response():
     try:
         server_node = Node("action_work_server", context=context)
         client_node = Node("action_work_client", context=context)
-        server = native._ActionServer(server_node._native, context._bindings, Move, "/action_work", 1_000_000_000)
+        server = native._ActionServer(server_node._native, context._bindings, Move, "/action_work", 1_000_000_000, 4096)
         wait_set = native._WaitSet(context._native)
         registration = wait_set.add(server, 1)
         client = ActionClient(client_node, Move, "/action_work")
@@ -190,7 +190,7 @@ def test_action_server_request_work_delivers_rejected_goal_response():
                         completion = native._Completion()
                         completion.entity_id = server.entity_id
                         work = native._ActionServerRequestWork(
-                            dispatcher, port, completion, server, native._ActionServerRequestKind.GOAL)
+                            dispatcher, port, completion, server, native._ActionServerRequestKind.GOAL, None)
                         request = work.receive(server, pin)
                         if request is not None:
                             assert work.request_id.sequence_number > 0
@@ -228,7 +228,7 @@ def test_action_result_payload_rejects_wrong_response_type():
     payload = None
     try:
         node = Node("action_result_payload_server", context=context)
-        server = native._ActionServer(node._native, context._bindings, Move, "/action_result_payload", 1_000_000_000)
+        server = native._ActionServer(node._native, context._bindings, Move, "/action_result_payload", 1_000_000_000, 4096)
         payload = native._ActionResultPayload(server, Move.Impl.GetResultService.Response())
         assert payload is not None
         with pytest.raises(Exception):

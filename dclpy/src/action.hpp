@@ -37,7 +37,7 @@ public:
   NativeActionServer(std::shared_ptr<NativeNode> node,
                      std::shared_ptr<const ActionBindingHandle> type,
                      const std::string &name,
-                     std::chrono::nanoseconds result_timeout);
+                     std::chrono::nanoseconds result_timeout, std::size_t max_goal_records);
   const std::shared_ptr<EntityBacking<dmw::ActionServer>> &
   backing() const noexcept {
     return backing_;

@@ -73,6 +73,7 @@ public:
     operation_ = std::move(operation);
   }
   virtual void run(CompletionRecord &) = 0;
+  virtual void retire_for_reuse() noexcept {}
   // Called only while the dispatcher owns a queued/not-running job. Protocol
   // work keeps its ticket and performs RequestId cleanup on the worker.
   virtual bool cancel_before_start() noexcept { return false; }
@@ -132,6 +133,17 @@ public:
   void retire_route(const std::shared_ptr<CompletionPort> &);
   std::size_t reserve(const std::shared_ptr<CompletionPort> &, CompletionRecord,
                       bool control);
+  struct CancelReservation {
+    std::size_t token;
+    std::shared_ptr<const OwnedSampleBudget::Lease> payload;
+  };
+  CancelReservation reserve_cancel_slot(const std::shared_ptr<CompletionPort>&, CompletionRecord,
+                                       const std::shared_ptr<void>&, std::shared_ptr<NativeJob>);
+  std::size_t activate_cancel_slot(std::size_t, CompletionRecord);
+  bool cancel_slot_idle(std::size_t);
+  void release_cancel_slot(std::size_t);
+  void disown_cancel_slot(std::size_t) noexcept;
+  bool available(const std::shared_ptr<CompletionPort>&, CompletionRecord, bool);
   void install(std::size_t, std::shared_ptr<NativeJob>);
   void enqueue_prepared(std::size_t);
   void enqueue(std::size_t, std::shared_ptr<NativeJob>);
@@ -144,12 +156,15 @@ public:
   std::size_t outstanding(const std::shared_ptr<CompletionPort> &);
   void shutdown();
   std::array<std::size_t, 4> snapshot();
+  const std::shared_ptr<OwnedSampleBudget>& sample_budget() const noexcept { return context_->sample_budget(); }
   std::shared_ptr<OperationBudget::Lease> operation_reservation(std::size_t ticket);
   void wake_routes();
 
 private:
   enum class SlotState {
     Free,
+    PinnedIdle,
+    PinnedRetiring,
     Reserved,
     Queued,
     Running,
@@ -169,6 +184,9 @@ private:
     std::shared_ptr<CompletionPort> port;
     std::shared_ptr<NativeJob> job;
     std::shared_ptr<OperationBudget::Lease> operation;
+    std::size_t reservation{0};
+    std::weak_ptr<void> reservation_owner;
+    std::shared_ptr<NativeJob> cached_job;
   };
   struct Queue {
     std::size_t head, tail;
@@ -179,6 +197,8 @@ private:
   std::size_t locate(std::size_t);
   void validate_route(const std::shared_ptr<CompletionPort> &);
   std::shared_ptr<NativeJob> release_slot(std::size_t);
+  void retire_job(std::size_t, std::shared_ptr<NativeJob>, bool);
+  std::size_t locate_reservation(std::size_t);
   std::shared_ptr<NativeContext> context_;
   std::mutex shutdown_mutex_;
   std::mutex mutex_;
@@ -187,7 +207,7 @@ private:
   const std::size_t control_reserve_, cancel_reserve_;
   Queue control_queue_, user_queue_;
   std::unordered_map<std::uint64_t, std::shared_ptr<CompletionPort>> routes_;
-  std::size_t used_{0}, ordinary_used_{0}, cancel_used_{0};
+  std::size_t used_{0}, ordinary_used_{0}, cancel_used_{0}, cancel_reservations_{0};
   std::size_t high_watermark_{0}, rejects_{0};
   std::size_t next_ticket_{1};
   std::uint64_t next_owner_{1};

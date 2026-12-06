@@ -102,6 +102,21 @@ public:
                           ActionServerRequestKind kind)
       : lease_(std::move(lease)), type_(std::move(type)), kind_(kind) {}
 
+  void activate(WorkLease<dmw::ActionServer> lease) {
+    if (lease_) throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::Busy, "Cancel job is still active"));
+    lease_ = std::move(lease);
+  }
+  void set_prepaid(std::shared_ptr<const OwnedSampleBudget::Lease> value) noexcept { prepaid_ = std::move(value); }
+  const std::shared_ptr<const OwnedSampleBudget::Lease>& prepaid() const noexcept { return prepaid_; }
+  void retire_for_reuse() noexcept override {
+    response_.reset();
+    accepted_goal_.reset();
+    failure_.reset();
+    request_id_ = {};
+    discard_ = true;
+    cleanup_pending_ = canceled_before_start_ = cancel_committed_ = protocol_fault_ = false;
+    lease_.reset();
+  }
   bool belongs_to(const EntityBacking<dmw::ActionServer> *backing) const noexcept {
     return lease_.belongs_to(backing);
   }
@@ -221,6 +236,64 @@ private:
   std::optional<CompletionRecord> failure_;
   bool discard_{true}, cleanup_pending_{false}, canceled_before_start_{false};
   bool cancel_committed_{false}, protocol_fault_{false};
+  std::shared_ptr<const OwnedSampleBudget::Lease> prepaid_;
+};
+
+class CancelResponseSlot {
+public:
+  CancelResponseSlot(std::shared_ptr<NativeIoDispatcher> dispatcher,
+                     std::shared_ptr<CompletionPort> port, CompletionRecord record,
+                     NativeActionServer &server)
+      : dispatcher_(std::move(dispatcher)), backing_(server.backing()),
+        owner_(std::make_shared<unsigned char>(0)) {
+    auto admission = server.backing()->operation();
+    if (record.entity_id != server.entity_id() ||
+        server.type()->cancel_goal->response->budget != dispatcher_->sample_budget())
+      throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::TypeMismatch, "Foreign Cancel attachment Context"));
+    job_ = std::make_shared<ActionServerDeliveryJob>(WorkLease<dmw::ActionServer>{},
+                                                    server.type(), ActionServerRequestKind::Cancel);
+    record.kind = NativeJobKind::CancelResponse;
+    auto reservation = dispatcher_->reserve_cancel_slot(port, record, owner_, job_);
+    token_ = reservation.token;
+    job_->set_prepaid(std::move(reservation.payload));
+  }
+  ~CancelResponseSlot() noexcept {
+    if (token_) dispatcher_->disown_cancel_slot(token_);
+  }
+  bool idle() const {
+    std::lock_guard lock(mutex_);
+    return !token_ || dispatcher_->cancel_slot_idle(token_);
+  }
+  void release() {
+    std::lock_guard lock(mutex_);
+    if (!token_) return;
+    dispatcher_->release_cancel_slot(token_);
+    token_ = 0;
+    job_.reset();
+    owner_.reset();
+    backing_.reset();
+    dispatcher_.reset();
+  }
+  std::pair<std::size_t, std::shared_ptr<ActionServerDeliveryJob>> borrow(
+      NativeActionServer &server, CompletionRecord record) {
+    std::lock_guard lock(mutex_);
+    if (!token_) throw EntityClosed();
+    if (backing_.lock() != server.backing())
+      throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::TypeMismatch, "Foreign Cancel attachment slot"));
+    auto lease = server.backing()->work();
+    const auto ticket = dispatcher_->activate_cancel_slot(token_, record);
+    job_->activate(std::move(lease));
+    return {ticket, job_};
+  }
+private:
+  // The private bindings release the GIL; owner detach may inspect this slot
+  // while another thread is entering a native take.
+  mutable std::mutex mutex_;
+  std::shared_ptr<NativeIoDispatcher> dispatcher_;
+  std::weak_ptr<EntityBacking<dmw::ActionServer>> backing_;
+  std::shared_ptr<void> owner_;
+  std::shared_ptr<ActionServerDeliveryJob> job_;
+  std::size_t token_{0};
 };
 
 class ActionServerRequestWork {
@@ -228,14 +301,20 @@ public:
   ActionServerRequestWork(std::shared_ptr<NativeIoDispatcher> dispatcher,
                           std::shared_ptr<CompletionPort> port,
                           CompletionRecord record, NativeActionServer &server,
-                          ActionServerRequestKind kind)
-      : dispatcher_(std::move(dispatcher)), kind_(kind),
-        job_(std::make_shared<ActionServerDeliveryJob>(server.backing()->work(),
-                                                       server.type(), kind)) {
-    record.kind = kind == ActionServerRequestKind::Goal ? NativeJobKind::GoalResponse :
-                  kind == ActionServerRequestKind::Cancel ? NativeJobKind::CancelResponse :
-                                                            NativeJobKind::ResultResponse;
-    ticket_ = dispatcher_->reserve(port, record, kind != ActionServerRequestKind::Result);
+                          ActionServerRequestKind kind, CancelResponseSlot *cancel_slot)
+      : dispatcher_(std::move(dispatcher)), kind_(kind) {
+    if (kind == ActionServerRequestKind::Cancel) {
+      if (!cancel_slot)
+        throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidState,
+                                           "Cancel take requires its dedicated attachment slot"));
+      auto borrowed = cancel_slot->borrow(server, record);
+      ticket_ = borrowed.first;
+      job_ = std::move(borrowed.second);
+      return;
+    }
+    job_ = std::make_shared<ActionServerDeliveryJob>(server.backing()->work(), server.type(), kind);
+    record.kind = kind == ActionServerRequestKind::Goal ? NativeJobKind::GoalResponse : NativeJobKind::ResultResponse;
+    ticket_ = dispatcher_->reserve(port, record, kind == ActionServerRequestKind::Goal);
     try { dispatcher_->install(ticket_, job_); }
     catch (...) { dispatcher_->abandon(ticket_); throw; }
   }
@@ -245,9 +324,9 @@ public:
   std::size_t ticket() const noexcept { return ticket_; }
   ActionServerRequestKind kind() const noexcept { return kind_; }
   const dmw::RequestId &request_id() const {
-    if (!accepted_)
+    if (!accepted_ || !job_)
       throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidState,
-                                         "Action request has not been taken"));
+                                         "Action request has not been taken or is retired"));
     return job_->request_id();
   }
   void validate_take(NativeActionServer &server) {
@@ -271,6 +350,9 @@ public:
     job_->response(std::move(sample));
     dispatcher_->enqueue_prepared(ticket_);
     submitted_ = true;
+  }
+  std::shared_ptr<const OwnedSampleBudget::Lease> prepaid() const {
+    return job_ ? job_->prepaid() : nullptr;
   }
   void prepare_response(OwnedSample sample) {
     std::lock_guard lock(mutex_);

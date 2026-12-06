@@ -43,10 +43,11 @@ void NativeActionClient::retire_binding() {
 NativeActionServer::NativeActionServer(
     std::shared_ptr<NativeNode> node,
     std::shared_ptr<const ActionBindingHandle> type, const std::string &name,
-    std::chrono::nanoseconds result_timeout)
+    std::chrono::nanoseconds result_timeout, std::size_t max_goal_records)
     : type_(std::move(type)), context_(node->context()) {
   dmw::ActionServerOptions options;
   options.result_timeout = result_timeout;
+  options.max_goal_records = max_goal_records;
   backing_ =
       context_->adopt(unwrap(node->backing()->operation()->create_action_server(
           type_->type, name, options)));
@@ -152,6 +153,10 @@ NativeActionServer::cleanup_work(const std::shared_ptr<WorkPin> &pin) {
 }
 
 void bind_actions(py::module_ &module) {
+  module.attr("_ACTION_GOAL_REQUEST") = dmw::kActionGoalRequestBit;
+  module.attr("_ACTION_CANCEL_REQUEST") = dmw::kActionCancelRequestBit;
+  module.attr("_ACTION_RESULT_REQUEST") = dmw::kActionResultRequestBit;
+  module.attr("_ACTION_GOAL_EXPIRED") = dmw::kActionGoalExpiredBit;
   py::class_<dmw::GoalId>(module, "_GoalId")
       .def(py::init<>())
       .def_readwrite("data", &dmw::GoalId::data)
@@ -311,10 +316,10 @@ void bind_actions(py::module_ &module) {
       .def(
           py::init([](std::shared_ptr<NativeNode> node,
                       BindingRegistry &registry, py::object action_type,
-                      const std::string &name, std::int64_t result_timeout_ns) {
+                      const std::string &name, std::int64_t result_timeout_ns, std::size_t max_goal_records) {
             return std::make_shared<NativeActionServer>(
                 std::move(node), registry.action_handle(action_type), name,
-                std::chrono::nanoseconds(result_timeout_ns));
+                std::chrono::nanoseconds(result_timeout_ns), max_goal_records);
           }))
       .def("dispatch_lease", &NativeActionServer::pin_dispatch,
            py::call_guard<py::gil_scoped_release>())

@@ -44,7 +44,8 @@ def test_cancel_control_snapshot_precedes_fsm_and_progresses_under_ordinary_satu
 
         def cancel(handle):
             if mode == "ordinary_full":
-                limit = policy.max_owned_payload_bytes - policy.reserved_control_payload_bytes
+                limit = (policy.max_owned_payload_bytes - policy.reserved_control_payload_bytes +
+                         policy.max_control_sample_bytes)
                 while limit - context.resource_usage()["owned_payload_bytes"].current >= 33:
                     size = min(policy.max_sample_bytes,
                                limit - context.resource_usage()["owned_payload_bytes"].current)
@@ -192,7 +193,8 @@ def test_goal_response_uses_control_storage_after_prepared_fallback_and_goal_cal
 
         def decide(request):
             assert len(owner._tasks) == 1
-            limit = policy.max_owned_payload_bytes - policy.reserved_control_payload_bytes
+            limit = (policy.max_owned_payload_bytes - policy.reserved_control_payload_bytes +
+                         policy.max_control_sample_bytes)
             while limit - context.resource_usage()["owned_payload_bytes"].current >= 33:
                 size = min(policy.max_sample_bytes,
                            limit - context.resource_usage()["owned_payload_bytes"].current)

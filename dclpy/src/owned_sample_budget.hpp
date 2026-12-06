@@ -50,6 +50,9 @@ public:
             return *this;
         }
         ~Lease() noexcept { release(); }
+        std::size_t bytes() const noexcept { return bytes_; }
+        PayloadClass kind() const noexcept { return kind_; }
+        const std::shared_ptr<OwnedSampleBudget>& owner() const noexcept { return owner_; }
         void release() noexcept {
             if (!owner_)
                 return;
@@ -103,6 +106,7 @@ public:
         return {used_, high_watermark_, rejects_, 0};
     }
     std::size_t max_sample() const noexcept { return single_; }
+    std::size_t max_control_sample() const noexcept { return control_single_; }
 
 private:
     const std::size_t single_, total_, control_, control_single_, cancel_;

@@ -370,7 +370,7 @@ class AsyncIOExecutor(SingleThreadedExecutor):
                     entity._take_ready(ready.pin, self)
                     continue
                 if entity._dispatch_kind == "action_server":
-                    entity._take_ready(ready.pin, self)
+                    entity._take_ready(ready.pin, self, ready.detail_mask)
                     continue
                 kind = "service" if entity._dispatch_kind == "service" else "general"
                 if not self._has_task_capacity(entity, kind):

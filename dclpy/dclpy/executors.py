@@ -125,6 +125,8 @@ class SingleThreadedExecutor:
         record = _EntityRecord(entity, generation)
         self._records[entity] = record
         try:
+            if entity._dispatch_kind == "action_server":
+                entity._attach_cancel_slot(self, record)
             if isinstance(entity._native, _native._Waitable):
                 token = self._wait_set.add(entity._native, generation)
                 record.registration = token
@@ -134,6 +136,8 @@ class SingleThreadedExecutor:
             if record.registration is not None:
                 self._wait_set.remove(record.registration)
                 self._registrations.pop(record.registration, None)
+            if entity._dispatch_kind == "action_server":
+                entity._detach_cancel_slot()
             self._records.pop(entity, None)
             raise
 
@@ -150,6 +154,8 @@ class SingleThreadedExecutor:
             self._wait_set.remove(record.registration)
             self._registrations.pop(record.registration, None)
             record.registration = None
+        if record.entity._dispatch_kind == "action_server":
+            record.entity._detach_cancel_slot()
         record.entity._owner = None
         self._records.pop(record.entity, None)
 
@@ -173,6 +179,8 @@ class SingleThreadedExecutor:
             token = self._wait_set.add(entity._native, record.generation)
             record.registration = token
             self._registrations[token] = record
+            if entity._dispatch_kind == "action_server":
+                entity._apply_interest(self, token)
         self._wait_set.wake()
 
     def remove_node(self, node: Any) -> bool:
@@ -182,7 +190,10 @@ class SingleThreadedExecutor:
             records = [record for record in self._records.values() if record.entity.node is node]
             if self._operations or self._notification_producers or self._notifications or any(not f.done() for f in self._futures):
                 raise BusyError("Owner still has accepted work or Future notifications")
-            if any(not record.entity._native.quiescent() for record in records):
+            if any(not record.entity._native.quiescent() or
+                   (record.entity._dispatch_kind == "action_server" and
+                    record.entity._cancel_slot is not None and not record.entity._cancel_slot.idle)
+                   for record in records):
                 raise BusyError("Node still has active dispatch or work leases")
             for record in records:
                 self._detach_record(record)
@@ -509,6 +520,7 @@ class SingleThreadedExecutor:
             action_servers = tuple(record.entity for record in self._records.values()
                                    if record.entity._dispatch_kind == "action_server")
         for server in action_servers:
+            server._refresh_interest()
             server._flush_status()
         for record in closing:
             with self._lock:
@@ -574,7 +586,7 @@ class SingleThreadedExecutor:
                         record.entity._take_ready(ready.pin, self)
                         continue
                     if record.entity._dispatch_kind == "action_server":
-                        record.entity._take_ready(ready.pin, self)
+                        record.entity._take_ready(ready.pin, self, ready.detail_mask)
                         continue
                     if record.entity._dispatch_kind == "service":
                         self._ensure_route()

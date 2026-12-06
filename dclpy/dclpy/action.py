@@ -459,12 +459,16 @@ class ActionServer(Entity):
         self.action_type, self.action_name = action_type, action_name
         self._native = _native._ActionServer(
             node._native, node.context._bindings, action_type, action_name,
-            int(result_timeout_sec * 1_000_000_000))
+            int(result_timeout_sec * 1_000_000_000), node.context._resource_policy.max_goal_records)
         super().__init__(node, self._native)
+        self._max_goal_records = node.context._resource_policy.max_goal_records
         self._execute_callback = execute_callback
         self._goal_callback = goal_callback or (lambda goal: GoalResponse.ACCEPT)
         self._cancel_callback = cancel_callback or (lambda handle: CancelResponse.REJECT)
         self._lane_busy = False
+        self._cancel_slot = None
+        self._suppressed_requests = 0
+        self._request_cursor = 0
         self._protocol: dict[int, tuple[str, Any]] = {}
         self._goals: dict[uuid.UUID, ServerGoalHandle] = {}
         self._results: dict[uuid.UUID, Any] = {}
@@ -512,6 +516,46 @@ class ActionServer(Entity):
         value.data = list(identifier.bytes)
         return value
 
+    def _attach_cancel_slot(self, executor: Any, record: Any) -> None:
+        executor._ensure_route()
+        completion = _native._Completion()
+        completion.attachment_generation = record.generation
+        completion.entity_id = self._native.entity_id
+        self._cancel_slot = _native._CancelResponseSlot(executor._dispatcher, executor._port,
+                                                       completion, self._native)
+
+    def _detach_cancel_slot(self) -> None:
+        if self._cancel_slot is not None:
+            self._cancel_slot.release()
+            self._cancel_slot = None
+
+    def _apply_interest(self, executor: Any, token: int) -> None:
+        mask = (_native._ACTION_GOAL_REQUEST | _native._ACTION_CANCEL_REQUEST |
+                _native._ACTION_RESULT_REQUEST | _native._ACTION_GOAL_EXPIRED)
+        executor._wait_set.set_interest(token, mask & ~self._suppressed_requests)
+
+    def _refresh_interest(self) -> None:
+        if not self._suppressed_requests or not self._execution_allowed():
+            return
+        owner = self._owner
+        record = owner._records.get(self)
+        if record is None:
+            return
+        completion = _native._Completion()
+        completion.entity_id = self._native.entity_id
+        completion.attachment_generation = record.generation
+        before = self._suppressed_requests
+        for bit, kind, control in (
+            (_native._ACTION_GOAL_REQUEST, _native._JobKind.GOAL_RESPONSE, True),
+            (_native._ACTION_RESULT_REQUEST, _native._JobKind.RESULT_RESPONSE, False),
+        ):
+            if self._suppressed_requests & bit:
+                completion.kind = kind
+                if owner._dispatcher.available(owner._port, completion, control):
+                    self._suppressed_requests &= ~bit
+        if before != self._suppressed_requests and record.registration is not None:
+            self._apply_interest(owner, record.registration)
+
     def _begin_lane(self, executor: Any) -> None:
         if self._lane_busy:
             raise InvalidStateError("ActionServer ProtocolLane is already busy")
@@ -531,9 +575,10 @@ class ActionServer(Entity):
         completion.attachment_generation = record.generation
         completion.entity_id = self._native.entity_id
         return _native._ActionServerRequestWork(executor._dispatcher, executor._port,
-                                                completion, self._native, kind)
+                                                completion, self._native, kind,
+                                                self._cancel_slot if kind == _native._ActionServerRequestKind.CANCEL else None)
 
-    def _take_ready(self, pin: Any, executor: Any) -> None:
+    def _take_ready(self, pin: Any, executor: Any, mask: int) -> None:
         if self._lane_busy:
             return
         self._begin_lane(executor)
@@ -545,14 +590,28 @@ class ActionServer(Entity):
                     self._goals.pop(identifier, None)
                     self._results.pop(identifier, None)
                 self._publish_status()
-            for kind in (_native._ActionServerRequestKind.GOAL,
-                         _native._ActionServerRequestKind.CANCEL,
-                         _native._ActionServerRequestKind.RESULT):
-                work = self._new_work(executor, kind)
+            requests = (
+                (_native._ActionServerRequestKind.GOAL, _native._ACTION_GOAL_REQUEST),
+                (_native._ActionServerRequestKind.CANCEL, _native._ACTION_CANCEL_REQUEST),
+                (_native._ActionServerRequestKind.RESULT, _native._ACTION_RESULT_REQUEST),
+            )
+            for offset in range(3):
+                index = (self._request_cursor + offset) % 3
+                kind, bit = requests[index]
+                if not mask & bit or self._suppressed_requests & bit:
+                    continue
+                try:
+                    work = self._new_work(executor, kind)
+                except ResourceExhaustedError:
+                    if kind == _native._ActionServerRequestKind.CANCEL:
+                        raise  # Dedicated capacity is already reserved; this is not queue backpressure.
+                    self._suppressed_requests |= bit
+                    continue
                 try:
                     request = work.receive(self._native, pin)
                     if request is None:
                         continue
+                    self._request_cursor = (index + 1) % 3
                     if kind == _native._ActionServerRequestKind.GOAL:
                         self._take_goal(work, request)
                     elif kind == _native._ActionServerRequestKind.CANCEL:
@@ -565,6 +624,10 @@ class ActionServer(Entity):
                     if work is not None:
                         work.release()
             self._finish_lane(executor)
+        except (ContextShutdownError, EntityClosedError, InterruptedError):
+            self._finish_lane(executor)
+            if self._execution_allowed():
+                raise
         except BaseException:
             self._finish_lane(executor)
             raise
@@ -577,7 +640,8 @@ class ActionServer(Entity):
         # Keep a protocol owner for discard even if preparation raises.
         self._protocol[work.ticket] = ("discard", None)
         try:
-            if identifier is not None and identifier not in self._goals:
+            if (identifier is not None and identifier not in self._goals and
+                    len(self._goals) < self._max_goal_records):
                 handle = ServerGoalHandle._create(self, identifier, request.goal)
                 fallback = self.action_type.Impl.GetResultService.Response()
                 fallback.status = int(_native.GoalState.ABORTED)

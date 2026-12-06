@@ -129,17 +129,27 @@ std::size_t OwnedSample::measure_python(const std::shared_ptr<const MessageBindi
     return bytes;
 }
 
-OwnedSample OwnedSample::freeze(std::shared_ptr<const MessageBindingHandle> handle, py::handle message, PayloadClass kind) {
+OwnedSample OwnedSample::freeze(std::shared_ptr<const MessageBindingHandle> handle, py::handle message,
+                                PayloadClass kind, std::shared_ptr<const OwnedSampleBudget::Lease> prepaid) {
     const auto bytes = measure_python(handle, message);
     auto* source = handle->binding->sample_ptr(message.ptr());
     DclpyBindingErrorV1 error{};
-    auto lease = OwnedSampleBudget::reserve(handle->budget, bytes, kind);
+    OwnedSampleBudget::Lease lease;
+    if (prepaid) {
+        if (kind != PayloadClass::CancelControl || prepaid->kind() != kind || prepaid->owner() != handle->budget)
+            throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::TypeMismatch, "Foreign prepaid Cancel storage"));
+        if (bytes > prepaid->bytes())
+            throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::ResourceExhausted,
+                                               "Cancel response exceeds its prepaid slot"));
+    } else {
+        lease = OwnedSampleBudget::reserve(handle->budget, bytes, kind);
+    }
     auto* sample = handle->binding->clone_sample(source, &error);
     if (!sample || error.code != DclpyBindingErrorCodeV1::None) {
         if (sample) handle->binding->destroy_sample(sample);
         adapter_failure(error);
     }
-    return OwnedSample(std::move(handle), sample, std::move(lease), kind);
+    return OwnedSample(std::move(handle), sample, std::move(lease), kind, std::move(prepaid));
 }
 
 py::object OwnedSample::materialize() const {

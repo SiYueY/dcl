@@ -65,6 +65,12 @@ private:
     std::shared_future<void> gate_;
     std::promise<void>* started_;
 };
+class ReusableJob final : public NativeJob {
+public:
+    void run(CompletionRecord&) override { ++runs; }
+    void retire_for_reuse() noexcept override { ++retirements; }
+    unsigned runs{0}, retirements{0};
+};
 class CancelableProtocolJob final : public NativeJob {
 public:
     CancelableProtocolJob(int& writes, int& discards, std::shared_future<void> gate = {},
@@ -110,6 +116,70 @@ int main() {
     record.attachment_generation = 71;
     record.operation_id = 19;
     record.entity_id = 31;
+    {
+        auto pin_record = record;
+        pin_record.kind = NativeJobKind::CancelResponse;
+        auto owner = std::make_shared<unsigned char>(0);
+        auto reusable = std::make_shared<ReusableJob>();
+        auto reservation = dispatcher.reserve_cancel_slot(port, pin_record, owner, reusable);
+        assert(dispatcher.cancel_slot_idle(reservation.token));
+        assert(dispatcher.outstanding(port) == 1);
+        assert(context->operation_budget()->snapshot()[0] == 1);
+        assert(context->sample_budget()->snapshot()[0] == context->sample_budget()->max_control_sample());
+        std::size_t previous = 0;
+        for (unsigned iteration = 0; iteration < 100; ++iteration) {
+            auto ticket = dispatcher.activate_cancel_slot(reservation.token, pin_record);
+            assert(ticket > previous);
+            previous = ticket;
+            if (iteration % 2) {
+                dispatcher.enqueue_prepared(ticket);
+                assert(!await_one(dispatcher, port, *wait_set).failed);
+            } else dispatcher.abandon(ticket);
+            assert(dispatcher.cancel_slot_idle(reservation.token));
+            assert(dispatcher.outstanding(port) == 1);
+            assert(context->operation_budget()->snapshot()[0] == 1);
+            assert(context->sample_budget()->snapshot()[0] == reservation.payload->bytes());
+        }
+        assert(reusable->runs == 50 && reusable->retirements == 100);
+        dispatcher.release_cancel_slot(reservation.token);
+        assert(dispatcher.outstanding(port) == 0);
+        reusable.reset();
+        reservation.payload.reset();
+        assert(context->operation_budget()->snapshot()[0] == 0);
+        assert(context->sample_budget()->snapshot()[0] == 0);
+    }
+    {
+        auto cancel_record = record;
+        cancel_record.kind = NativeJobKind::CancelResponse;
+        auto owner = std::make_shared<unsigned char>(0);
+        auto job = std::make_shared<ReusableJob>();
+        auto reservation = dispatcher.reserve_cancel_slot(port, cancel_record, owner, job);
+        auto foreign = cancel_record;
+        ++foreign.attachment_generation;
+        try {
+            (void)dispatcher.activate_cancel_slot(reservation.token, foreign);
+            assert(false);
+        } catch (const MiddlewareFailure& error) { assert(error.code == dmw::ErrorCode::TypeMismatch); }
+        assert(dispatcher.cancel_slot_idle(reservation.token));
+        const auto ticket = dispatcher.activate_cancel_slot(reservation.token, cancel_record);
+        try {
+            dispatcher.release_cancel_slot(reservation.token);
+            assert(false);
+        } catch (const MiddlewareFailure& error) { assert(error.code == dmw::ErrorCode::Busy); }
+        // Losing the attachment owner cannot erase a live request or its
+        // completion. Only its existing completion owner can ACK the ticket.
+        owner.reset();
+        dispatcher.disown_cancel_slot(reservation.token);
+        assert(dispatcher.outstanding(port) == 1);
+        dispatcher.enqueue_prepared(ticket);
+        assert(!await_one(dispatcher, port, *wait_set).failed);
+        assert(job->runs == 1 && job->retirements == 1);
+        assert(dispatcher.outstanding(port) == 0);
+        job.reset();
+        reservation.payload.reset();
+        assert(context->operation_budget()->snapshot()[0] == 0);
+        assert(context->sample_budget()->snapshot()[0] == 0);
+    }
     for (int fault = 0; fault < 4; ++fault) {
         auto ticket = dispatcher.reserve(port, record, false);
         dispatcher.enqueue(ticket, std::make_unique<FaultJob>(fault));

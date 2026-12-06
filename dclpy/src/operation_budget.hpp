@@ -81,6 +81,16 @@ public:
         return lease;
     }
 
+    bool available(std::uint64_t entity, OperationKind kind) const noexcept {
+        std::lock_guard lock(mutex_);
+        const auto found = entities_.find(entity);
+        const auto count = found == entities_.end() ? 0 : found->second;
+        return used_ < total_ &&
+               (kind != OperationKind::Ordinary || ordinary_used_ < total_ - control_) &&
+               (kind == OperationKind::CancelControl || used_ - cancel_used_ < total_ - cancel_) &&
+               (kind != OperationKind::Ordinary || !entity || count < per_entity_);
+    }
+
     std::array<std::size_t, 4> snapshot() const noexcept {
         std::lock_guard lock(mutex_);
         return {used_, high_watermark_, rejects_, 0};

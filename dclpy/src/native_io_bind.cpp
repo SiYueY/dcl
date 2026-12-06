@@ -102,10 +102,15 @@ void bind_native_io(py::module_ &module) {
       .def(py::init([](NativeActionServer &server, py::handle response) {
         return std::make_shared<ActionResultPayload>(server.type(), response);
       }));
+  py::class_<CancelResponseSlot>(module, "_CancelResponseSlot")
+      .def(py::init<std::shared_ptr<NativeIoDispatcher>, std::shared_ptr<CompletionPort>,
+                    CompletionRecord, NativeActionServer &>(), py::call_guard<py::gil_scoped_release>())
+      .def_property_readonly("idle", &CancelResponseSlot::idle, py::call_guard<py::gil_scoped_release>())
+      .def("release", &CancelResponseSlot::release, py::call_guard<py::gil_scoped_release>());
   py::class_<ActionServerRequestWork, std::shared_ptr<ActionServerRequestWork>>(
       module, "_ActionServerRequestWork")
       .def(py::init<std::shared_ptr<NativeIoDispatcher>, std::shared_ptr<CompletionPort>,
-                    CompletionRecord, NativeActionServer &, ActionServerRequestKind>(),
+                    CompletionRecord, NativeActionServer &, ActionServerRequestKind, CancelResponseSlot *>(),
            py::call_guard<py::gil_scoped_release>())
       .def("cleanup_pin", &ActionServerRequestWork::cleanup_pin,
            py::call_guard<py::gil_scoped_release>())
@@ -153,7 +158,7 @@ void bind_native_io(py::module_ &module) {
         const auto kind = work.kind() == ActionServerRequestKind::Goal ? PayloadClass::GoalControl :
                           work.kind() == ActionServerRequestKind::Cancel ? PayloadClass::CancelControl :
                                                                           PayloadClass::Ordinary;
-        work.respond(OwnedSample::freeze(type, response, kind));
+        work.respond(OwnedSample::freeze(type, response, kind, work.prepaid()));
       })
       .def("prepare_response", [](ActionServerRequestWork &work, NativeActionServer &server,
                                    py::handle response) {
@@ -161,7 +166,7 @@ void bind_native_io(py::module_ &module) {
           throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidState,
                                              "Only Cancel response uses explicit preparation"));
         work.prepare_response(OwnedSample::freeze(server.type()->cancel_goal->response, response,
-                                                  PayloadClass::CancelControl));
+                                                  PayloadClass::CancelControl, work.prepaid()));
       })
       .def("commit_cancel_prepared", &ActionServerRequestWork::commit_cancel_prepared,
            py::call_guard<py::gil_scoped_release>())
@@ -198,6 +203,8 @@ void bind_native_io(py::module_ &module) {
       .def("operation_reservation", &NativeIoDispatcher::operation_reservation,
            py::call_guard<py::gil_scoped_release>())
       .def("wake_routes", &NativeIoDispatcher::wake_routes,
+           py::call_guard<py::gil_scoped_release>())
+      .def("available", &NativeIoDispatcher::available,
            py::call_guard<py::gil_scoped_release>())
       .def("snapshot", &NativeIoDispatcher::snapshot,
            py::call_guard<py::gil_scoped_release>())

@@ -158,9 +158,24 @@ std::size_t NativeIoDispatcher::reserve(const std::shared_ptr<CompletionPort>& p
     failure(dmw::ErrorCode::InvalidState, "Native I/O capacity accounting is inconsistent");
 }
 
+bool NativeIoDispatcher::available(const std::shared_ptr<CompletionPort>& port,
+                                    CompletionRecord record, bool control) {
+    std::lock_guard lock(mutex_);
+    validate_route(port);
+    if (control && record.kind != NativeJobKind::GoalResponse && record.kind != NativeJobKind::CancelResponse)
+        failure(dmw::ErrorCode::InvalidArgument, "Only Goal and Cancel transactions may use reserved control capacity");
+    const bool cancel = control && record.kind == NativeJobKind::CancelResponse;
+    return !stopping_ && port->accepting_ && used_ < slots_.size() &&
+           (control || ordinary_used_ < slots_.size() - control_reserve_) &&
+           (cancel || used_ - cancel_used_ < slots_.size() - cancel_reserve_) &&
+           context_->operation_budget()->available(record.entity_id,
+               cancel ? OperationKind::CancelControl : control ? OperationKind::GoalControl : OperationKind::Ordinary);
+}
+
 std::size_t NativeIoDispatcher::locate(std::size_t ticket) {
     for (std::size_t index = 0; index < slots_.size(); ++index)
-        if (slots_[index].state != SlotState::Free && slots_[index].ticket == ticket) return index;
+        if (slots_[index].state != SlotState::Free && slots_[index].state != SlotState::PinnedIdle &&
+            slots_[index].state != SlotState::PinnedRetiring && slots_[index].ticket == ticket) return index;
     failure(dmw::ErrorCode::NotFound, "Native I/O ticket has retired");
 }
 
@@ -175,6 +190,105 @@ std::size_t NativeIoDispatcher::pop(Queue& queue) noexcept {
     queue.head = slots_[index].next;
     if (queue.head == slots_.size()) queue.tail = slots_.size();
     return index;
+}
+
+std::size_t NativeIoDispatcher::locate_reservation(std::size_t token) {
+    for (std::size_t index = 0; index < slots_.size(); ++index)
+        if (slots_[index].state != SlotState::Free && slots_[index].reservation == token) return index;
+    failure(dmw::ErrorCode::NotFound, "Cancel attachment reservation has retired");
+}
+
+NativeIoDispatcher::CancelReservation NativeIoDispatcher::reserve_cancel_slot(
+    const std::shared_ptr<CompletionPort>& port, CompletionRecord record,
+    const std::shared_ptr<void>& owner, std::shared_ptr<NativeJob> job) {
+    if (!owner || !job || record.kind != NativeJobKind::CancelResponse)
+        failure(dmw::ErrorCode::InvalidArgument, "Missing Cancel attachment owner/storage");
+    {
+        std::lock_guard lock(mutex_);
+        if (cancel_reservations_ == cancel_reserve_) {
+            if (rejects_ != std::numeric_limits<std::size_t>::max()) ++rejects_;
+            failure(dmw::ErrorCode::ResourceExhausted, "Dedicated Cancel attachment slots exhausted");
+        }
+        ++cancel_reservations_;
+    }
+    std::size_t ticket = 0;
+    try {
+        ticket = reserve(port, record, true);
+        auto payload = std::make_shared<const OwnedSampleBudget::Lease>(OwnedSampleBudget::reserve(
+            context_->sample_budget(), context_->sample_budget()->max_control_sample(), PayloadClass::CancelControl));
+        std::lock_guard lock(mutex_);
+        auto& slot = slots_[locate(ticket)];
+        if (stopping_ || !port->accepting_)
+            failure(dmw::ErrorCode::Interrupted, "Cancel attachment route stopped before reservation commit");
+        job->retain_operation(slot.operation);
+        slot.cached_job = std::move(job);
+        slot.reservation = ticket;
+        slot.reservation_owner = owner;
+        slot.state = SlotState::PinnedIdle;
+        slot.ticket = 0;
+        return {ticket, std::move(payload)};
+    } catch (...) {
+        {
+            std::lock_guard lock(mutex_);
+            --cancel_reservations_;
+        }
+        if (ticket) abandon(ticket);
+        throw;
+    }
+}
+
+std::size_t NativeIoDispatcher::activate_cancel_slot(std::size_t token, CompletionRecord record) {
+    std::lock_guard lock(mutex_);
+    auto& slot = slots_[locate_reservation(token)];
+    if (stopping_ || !slot.port->accepting_)
+        failure(dmw::ErrorCode::Interrupted, "Cancel request route stopped before take");
+    if (slot.state != SlotState::PinnedIdle || slot.reservation_owner.expired())
+        failure(dmw::ErrorCode::Busy, "Cancel attachment slot is not idle");
+    if (record.entity_id != slot.completion.entity_id ||
+        record.attachment_generation != slot.completion.attachment_generation)
+        failure(dmw::ErrorCode::TypeMismatch, "Foreign Cancel attachment generation");
+    if (next_ticket_ == std::numeric_limits<std::size_t>::max())
+        failure(dmw::ErrorCode::ResourceExhausted, "Native I/O ticket identities exhausted");
+    record.kind = NativeJobKind::CancelResponse;
+    record.executor_id = slot.port->id();
+    slot.completion = record;
+    slot.ticket = next_ticket_++;
+    slot.retries = 0;
+    slot.job = slot.cached_job;
+    slot.state = SlotState::Reserved;
+    return slot.ticket;
+}
+
+bool NativeIoDispatcher::cancel_slot_idle(std::size_t token) {
+    std::lock_guard lock(mutex_);
+    return slots_[locate_reservation(token)].state == SlotState::PinnedIdle;
+}
+
+void NativeIoDispatcher::release_cancel_slot(std::size_t token) {
+    std::shared_ptr<NativeJob> retired;
+    {
+        std::lock_guard lock(mutex_);
+        const auto index = locate_reservation(token);
+        if (slots_[index].state != SlotState::PinnedIdle)
+            failure(dmw::ErrorCode::Busy, "Cancel slot still has accepted work");
+        retired = release_slot(index);
+    }
+    retired.reset();
+    wake_routes();
+}
+
+void NativeIoDispatcher::disown_cancel_slot(std::size_t token) noexcept {
+    try {
+        std::shared_ptr<NativeJob> retired;
+        {
+            std::lock_guard lock(mutex_);
+            const auto index = locate_reservation(token);
+            slots_[index].reservation_owner.reset();
+            if (slots_[index].state == SlotState::PinnedIdle) retired = release_slot(index);
+        }
+        retired.reset();
+        wake_routes();
+    } catch (...) {}
 }
 
 void NativeIoDispatcher::install(std::size_t ticket, std::shared_ptr<NativeJob> job) {
@@ -224,7 +338,7 @@ bool NativeIoDispatcher::cancel_queued(std::size_t ticket) {
         }
     if (index == slots_.size()) return false;
     auto& slot = slots_[index];
-    if (slot.state != SlotState::Queued) return false;
+    if (slot.state != SlotState::Queued || slot.reservation) return false;
     auto& queue = slot.priority ? control_queue_ : user_queue_;
     std::size_t previous = slots_.size(), current = queue.head;
     while (current != index) {
@@ -248,7 +362,11 @@ bool NativeIoDispatcher::cancel_queued(std::size_t ticket) {
 
 std::shared_ptr<NativeJob> NativeIoDispatcher::release_slot(std::size_t index) {
     auto& slot = slots_[index];
-    auto job = std::move(slot.job);
+    auto job = slot.job ? std::move(slot.job) : std::move(slot.cached_job);
+    slot.cached_job.reset();
+    slot.reservation_owner.reset();
+    if (slot.reservation) --cancel_reservations_;
+    slot.reservation = 0;
     --slot.port->outstanding_;
     --used_;
     if (!slot.control) --ordinary_used_;
@@ -259,17 +377,42 @@ std::shared_ptr<NativeJob> NativeIoDispatcher::release_slot(std::size_t index) {
     return job;
 }
 
-void NativeIoDispatcher::abandon(std::size_t ticket) {
-    std::shared_ptr<NativeJob> job;
-    {
+void NativeIoDispatcher::retire_job(std::size_t index, std::shared_ptr<NativeJob> job, bool pinned) {
+    std::shared_ptr<NativeJob> retired;
+    if (pinned) {
+        // May destroy samples and release the last native WorkLease. Never
+        // hold dispatcher bookkeeping locks over SDK entity deletion.
+        job->retire_for_reuse();
         std::lock_guard lock(mutex_);
-        auto index = locate(ticket);
-        if (slots_[index].state != SlotState::Reserved)
-            failure(dmw::ErrorCode::Busy, "An accepted job must retire through its completion owner");
-        job = release_slot(index);
+        auto& slot = slots_[index];
+        if (slot.reservation_owner.expired()) retired = release_slot(index);
+        else {
+            slot.state = SlotState::PinnedIdle;
+            slot.ticket = 0;
+        }
     }
     job.reset();
+    retired.reset();
     wake_routes();
+}
+
+void NativeIoDispatcher::abandon(std::size_t ticket) {
+    std::shared_ptr<NativeJob> job;
+    std::size_t index;
+    bool pinned = false;
+    {
+        std::lock_guard lock(mutex_);
+        index = locate(ticket);
+        auto& slot = slots_[index];
+        if (slot.state != SlotState::Reserved)
+            failure(dmw::ErrorCode::Busy, "An accepted job must retire through its completion owner");
+        pinned = slot.reservation != 0;
+        if (pinned) {
+            slot.state = SlotState::PinnedRetiring;
+            job = std::move(slot.job);
+        } else job = release_slot(index);
+    }
+    retire_job(index, std::move(job), pinned);
 }
 
 void NativeIoDispatcher::worker() noexcept {
@@ -368,19 +511,25 @@ std::optional<std::pair<std::size_t, CompletionRecord>> NativeIoDispatcher::peek
 
 void NativeIoDispatcher::acknowledge(const std::shared_ptr<CompletionPort>& port, std::size_t ticket) {
     std::shared_ptr<NativeJob> job;
+    std::size_t index;
+    bool pinned = false;
     {
         std::lock_guard lock(mutex_);
         validate_route(port);
-        auto index = locate(ticket);
+        index = locate(ticket);
         std::lock_guard port_lock(port->mutex_);
-        if (!port->count_ || port->completions_[port->head_] != index || slots_[index].port != port)
+        auto& slot = slots_[index];
+        if (!port->count_ || port->completions_[port->head_] != index || slot.port != port)
             failure(dmw::ErrorCode::InvalidState, "Completion ACK does not match the owner mailbox head");
         port->head_ = (port->head_ + 1) % port->completions_.size();
         --port->count_;
-        job = release_slot(index);
+        pinned = slot.reservation != 0;
+        if (pinned) {
+            slot.state = SlotState::PinnedRetiring;
+            job = std::move(slot.job);
+        } else job = release_slot(index);
     }
-    job.reset();
-    wake_routes();
+    retire_job(index, std::move(job), pinned);
 }
 std::size_t NativeIoDispatcher::outstanding(const std::shared_ptr<CompletionPort>& port) {
     std::lock_guard lock(mutex_);

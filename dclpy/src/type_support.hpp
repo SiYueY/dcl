@@ -45,19 +45,21 @@ class OwnedSample {
 public:
     OwnedSample() noexcept = default;
     OwnedSample(std::shared_ptr<const MessageBindingHandle> binding, void* sample,
-                OwnedSampleBudget::Lease lease, PayloadClass kind = PayloadClass::Ordinary)
-    : lease_(std::move(lease)), kind_(kind), binding_(std::move(binding)), sample_(sample) {
+                OwnedSampleBudget::Lease lease, PayloadClass kind = PayloadClass::Ordinary,
+                std::shared_ptr<const OwnedSampleBudget::Lease> prepaid = {})
+    : lease_(std::move(lease)), kind_(kind), prepaid_(std::move(prepaid)), binding_(std::move(binding)), sample_(sample) {
         if (!binding_ || !sample_) throw std::invalid_argument("Invalid OwnedSample");
     }
     OwnedSample(const OwnedSample&) = delete;
     OwnedSample& operator=(const OwnedSample&) = delete;
     OwnedSample(OwnedSample&& other) noexcept
-    : lease_(std::move(other.lease_)), kind_(other.kind_), binding_(std::move(other.binding_)), sample_(std::exchange(other.sample_, nullptr)) {}
+    : lease_(std::move(other.lease_)), kind_(other.kind_), prepaid_(std::move(other.prepaid_)), binding_(std::move(other.binding_)), sample_(std::exchange(other.sample_, nullptr)) {}
     OwnedSample& operator=(OwnedSample&& other) noexcept {
         if (this != &other) {
             reset();
             lease_ = std::move(other.lease_);
             kind_ = other.kind_;
+            prepaid_ = std::move(other.prepaid_);
             binding_ = std::move(other.binding_);
             sample_ = std::exchange(other.sample_, nullptr);
         }
@@ -71,7 +73,8 @@ public:
     // Both entry points require the GIL; clone(), measure(), and destruction do not.
     static std::size_t measure_python(const std::shared_ptr<const MessageBindingHandle>&, pybind11::handle);
     static OwnedSample freeze(std::shared_ptr<const MessageBindingHandle>, pybind11::handle,
-                              PayloadClass kind = PayloadClass::Ordinary);
+                              PayloadClass kind = PayloadClass::Ordinary,
+                              std::shared_ptr<const OwnedSampleBudget::Lease> prepaid = {});
     pybind11::object materialize() const;
 
 private:
@@ -80,6 +83,7 @@ private:
     }
     OwnedSampleBudget::Lease lease_;
     PayloadClass kind_{PayloadClass::Ordinary};
+    std::shared_ptr<const OwnedSampleBudget::Lease> prepaid_;
     std::shared_ptr<const MessageBindingHandle> binding_;
     void* sample_{nullptr};
 };

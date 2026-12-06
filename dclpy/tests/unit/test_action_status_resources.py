@@ -36,6 +36,8 @@ def test_status_capacity_release_retries_latest_revision_without_another_state_c
         owner._ensure_route()
         completion = native._Completion()
         completion.kind = native._JobKind.STATUS
+        baseline_tickets = owner._dispatcher.outstanding(owner._port)
+        baseline_bytes = context.resource_usage()["owned_payload_bytes"].current
         tickets = [owner._dispatcher.reserve(owner._port, completion, False) for _ in range(4)]
         try:
             for _ in range(20):
@@ -43,8 +45,8 @@ def test_status_capacity_release_retries_latest_revision_without_another_state_c
             assert server._status_revision == 20 and server._status_retry_capacity
             assert server._status_inflight_ticket is None and server._status_work_pin is not None
             assert not server._native.quiescent()
-            assert context.resource_usage()["owned_payload_bytes"].current == 0
-            assert owner._dispatcher.outstanding(owner._port) == 4
+            assert context.resource_usage()["owned_payload_bytes"].current == baseline_bytes
+            assert owner._dispatcher.outstanding(owner._port) == baseline_tickets + 4
             # Status cannot consume the Goal/Cancel ticket/operation reserve.
             goal = native._Completion()
             goal.kind = native._JobKind.GOAL_RESPONSE
@@ -57,7 +59,7 @@ def test_status_capacity_release_retries_latest_revision_without_another_state_c
             owner._dispatcher.abandon(tickets.pop())
             await until(lambda: not server._status_retry_capacity and server._status_inflight_ticket is None)
             assert server._status_inflight_revision == 20 and server._status_work_pin is None
-            assert owner._dispatcher.outstanding(owner._port) == len(tickets)
+            assert owner._dispatcher.outstanding(owner._port) == baseline_tickets + len(tickets)
             assert owner._fault is None
         finally:
             for ticket in tickets:
@@ -134,20 +136,21 @@ def test_status_owned_storage_release_retries_without_using_control_reserve():
         server = ActionServer(node, Fibonacci, "/status_control_bytes", lambda handle: Fibonacci.Result())
         owner.add_node(node)
         owner.start()
+        baseline_bytes = context.resource_usage()["owned_payload_bytes"].current
         first = context._bindings.snapshot(String, String(data="x" * 31))
         second = first.clone()
         try:
             with pytest.raises(ResourceExhaustedError):
                 first.clone()
-            assert context.resource_usage()["owned_payload_bytes"].current == 128
+            assert context.resource_usage()["owned_payload_bytes"].current == baseline_bytes + 128
             server._publish_status()
             assert server._status_retry_capacity and server._status_work_pin is not None
             assert server._status_inflight_ticket is None
-            assert context.resource_usage()["owned_payload_bytes"].current == 128
+            assert context.resource_usage()["owned_payload_bytes"].current == baseline_bytes + 128
             first = None
             await until(lambda: not server._status_retry_capacity and server._status_inflight_ticket is None)
-            assert context.resource_usage()["owned_payload_bytes"].current == 64
-            assert context.resource_usage()["owned_payload_bytes"].high_watermark == 128
+            assert context.resource_usage()["owned_payload_bytes"].current == baseline_bytes + 64
+            assert context.resource_usage()["owned_payload_bytes"].high_watermark == baseline_bytes + 128
             assert owner._fault is None
         finally:
             del first, second
