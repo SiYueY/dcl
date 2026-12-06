@@ -140,6 +140,17 @@ T &checked_work_pin(const std::shared_ptr<WorkPin> &pin,
 }
 } // namespace
 
+WorkLease<dmw::ActionServer>
+NativeActionServer::cleanup_work(const std::shared_ptr<WorkPin> &pin) {
+  auto typed = std::dynamic_pointer_cast<TypedWorkPin<dmw::ActionServer>>(pin);
+  if (!typed || !typed->lease.belongs_to(backing_.get()))
+    throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::TypeMismatch,
+                                       "Foreign ActionServer work pin"));
+  if (!typed->lease)
+    throw EntityClosed();
+  return typed->lease.derive_cleanup();
+}
+
 void bind_actions(py::module_ &module) {
   py::class_<dmw::GoalId>(module, "_GoalId")
       .def(py::init<>())
@@ -309,6 +320,12 @@ void bind_actions(py::module_ &module) {
            py::call_guard<py::gil_scoped_release>())
       .def("work_lease", &NativeActionServer::pin_work,
            py::call_guard<py::gil_scoped_release>())
+      .def(
+          "status_snapshot_with_work",
+          [](NativeActionServer &self, const std::shared_ptr<WorkPin> &pin) {
+            return unwrap(self.cleanup_work(pin)->status_snapshot());
+          },
+          py::call_guard<py::gil_scoped_release>())
       .def("retire_binding", &NativeActionServer::retire_binding)
       .def("receive_goal_request",
            [](NativeActionServer &self,

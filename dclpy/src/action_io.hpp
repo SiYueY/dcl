@@ -310,10 +310,10 @@ class ActionPublishJob final : public NativeJob {
 public:
   ActionPublishJob(WorkLease<dmw::ActionServer> lease,
                    std::shared_ptr<const MessageBindingHandle> type,
-                   const OwnedSample &sample, bool feedback)
-      : lease_(std::move(lease)), type_(std::move(type)), sample_(sample.clone()),
+                   OwnedSample sample, bool feedback)
+      : lease_(std::move(lease)), type_(std::move(type)), sample_(std::move(sample)),
         feedback_(feedback) {
-    if (sample.binding()->binding != type_->binding)
+    if (sample_.binding()->binding != type_->binding)
       throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::TypeMismatch,
                                          "Foreign Action publication descriptor"));
   }

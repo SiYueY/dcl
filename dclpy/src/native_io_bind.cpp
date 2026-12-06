@@ -273,17 +273,35 @@ void bind_native_io(py::module_ &module) {
           },
           py::call_guard<py::gil_scoped_release>())
       .def(
-          "publish_action",
+          "publish_status",
           [](NativeIoDispatcher &self, const std::shared_ptr<CompletionPort> &port,
              CompletionRecord record, NativeActionServer &server, py::handle message,
-             bool feedback) {
-            const auto type = feedback ? server.type()->feedback_message : server.type()->status_message;
+             const std::shared_ptr<WorkPin> &pin) {
+            auto lease = server.cleanup_work(pin);
+            const auto type = server.type()->status_message;
             auto sample = OwnedSample::freeze(type, message);
-            record.kind = feedback ? NativeJobKind::Feedback : NativeJobKind::Status;
+            record.kind = NativeJobKind::Status;
             const auto ticket = self.reserve(port, record, false);
             try {
               self.enqueue(ticket, std::make_shared<ActionPublishJob>(
-                  server.backing()->work(), type, sample, feedback));
+                  std::move(lease), type, std::move(sample), false));
+            } catch (...) {
+              self.abandon(ticket);
+              throw;
+            }
+            return ticket;
+          })
+      .def(
+          "publish_feedback",
+          [](NativeIoDispatcher &self, const std::shared_ptr<CompletionPort> &port,
+             CompletionRecord record, NativeActionServer &server, py::handle message) {
+            const auto type = server.type()->feedback_message;
+            auto sample = OwnedSample::freeze(type, message);
+            record.kind = NativeJobKind::Feedback;
+            const auto ticket = self.reserve(port, record, false);
+            try {
+              self.enqueue(ticket, std::make_shared<ActionPublishJob>(
+                  server.backing()->work(), type, std::move(sample), true));
             } catch (...) {
               self.abandon(ticket);
               throw;

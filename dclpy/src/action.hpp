@@ -49,6 +49,7 @@ public:
   void mark_unregistered() override;
   std::shared_ptr<DispatchPin> pin_dispatch() override;
   std::shared_ptr<WorkPin> pin_work();
+  WorkLease<dmw::ActionServer> cleanup_work(const std::shared_ptr<WorkPin> &);
   bool quiescent() const noexcept override;
   void retire_binding();
 

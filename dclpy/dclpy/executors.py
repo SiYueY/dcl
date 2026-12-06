@@ -505,6 +505,11 @@ class SingleThreadedExecutor:
                     if operation[0] == "accept":
                         self._dispatcher.cancel_protocol(ticket)
         self._drain_completions()
+        with self._lock:
+            action_servers = tuple(record.entity for record in self._records.values()
+                                   if record.entity._dispatch_kind == "action_server")
+        for server in action_servers:
+            server._flush_status()
         for record in closing:
             with self._lock:
                 if record.registration is not None:

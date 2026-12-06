@@ -126,7 +126,8 @@ def test_execute_shutdown_without_cancel_allows_started_callback_to_finish():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("method", ["update_goal_state_with_work", "take_pending_result_requests_with_work"])
+@pytest.mark.parametrize("method", ["update_goal_state_with_work", "take_pending_result_requests_with_work",
+                                    "status_snapshot_with_work"])
 @pytest.mark.parametrize("released", [False, True])
 def test_cleanup_work_pin_rejects_foreign_or_retired_ownership(method, released):
     from dclpy import TypeMismatchError
@@ -142,7 +143,9 @@ def test_cleanup_work_pin_rejects_foreign_or_retired_ownership(method, released)
         target = first if released else second
         if released:
             pin.release()
-        arguments = [pin, native._GoalId()]
+        arguments = [pin]
+        if method != "status_snapshot_with_work":
+            arguments.append(native._GoalId())
         if method == "update_goal_state_with_work":
             arguments.append(native._GoalEvent.ABORT)
         with pytest.raises(TypeMismatchError):

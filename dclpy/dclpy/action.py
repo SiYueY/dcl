@@ -472,6 +472,8 @@ class ActionServer(Entity):
         self._status_revision = 0
         self._status_inflight_ticket: int | None = None
         self._status_inflight_revision = 0
+        self._status_retry_capacity = False
+        self._status_work_pin = None
         node._add_entity(self)
 
     @staticmethod
@@ -850,7 +852,7 @@ class ActionServer(Entity):
         response.result = self.action_type.Result() if result is None else result
         return _native._ActionResultPayload(self._native, response)
 
-    def _publish(self, message: Any, *, feedback: bool) -> int:
+    def _publish(self, message: Any, *, feedback: bool, cleanup_pin: Any = None) -> int:
         self._assert_owner_thread()
         owner = self._owner
         owner._ensure_route()
@@ -860,7 +862,9 @@ class ActionServer(Entity):
         completion = _native._Completion()
         completion.attachment_generation = record.generation
         completion.entity_id = self._native.entity_id
-        return owner._dispatcher.publish_action(owner._port, completion, self._native, message, feedback)
+        if not feedback:
+            return owner._dispatcher.publish_status(owner._port, completion, self._native, message, cleanup_pin)
+        return owner._dispatcher.publish_feedback(owner._port, completion, self._native, message)
 
     def _publish_feedback(self, handle: ServerGoalHandle, feedback: Any) -> None:
         self._assert_owner_thread()
@@ -876,32 +880,54 @@ class ActionServer(Entity):
     def _publish_status(self) -> None:
         self._assert_owner_thread()
         self._status_revision += 1
-        if self._status_inflight_ticket is not None:
-            return
-        self._start_status_publication()
+        if self._status_inflight_ticket is None:
+            self._start_status_publication()
+
+    def _abandon_pending_status(self) -> None:
+        self._status_retry_capacity = False
+        if self._status_work_pin is not None:
+            self._status_work_pin.release()
+            self._status_work_pin = None
+
+    def _flush_status(self) -> None:
+        if not self._execution_allowed():
+            self._abandon_pending_status()
+        elif self._status_retry_capacity:
+            self._start_status_publication()
 
     def _start_status_publication(self) -> None:
-        """Submit the single coalesced Status work item from the owner thread."""
+        """One pending revision and accepted lease, retried by owner control."""
         self._assert_owner_thread()
-        from .executors import ExecutorState
-        if (self._closing or self._status_inflight_ticket is not None or
-                not self.node.context.ok() or
-                self._owner.state in (ExecutorState.STOPPING, ExecutorState.STOPPED)):
+        if not self._execution_allowed():
+            self._abandon_pending_status()
+            return
+        if self._status_inflight_ticket is not None:
             return
         import importlib
-        goal_status_type = importlib.import_module("action_msgs_dclpy.msg").GoalStatus
-        message = self.action_type.Impl.GoalStatusMessage()
-        statuses = []
-        for item in self._native.status_snapshot():
-            status = goal_status_type()
-            status.goal_info.goal_id.uuid = list(item.goal.goal_id.data)
-            status.goal_info.stamp.sec = item.goal.accepted_stamp_ns // 1_000_000_000
-            status.goal_info.stamp.nanosec = item.goal.accepted_stamp_ns % 1_000_000_000
-            status.status = int(item.state)
-            statuses.append(status)
-        message.status_list = statuses
+        try:
+            if self._status_work_pin is None:
+                self._status_work_pin = self._native.work_lease()
+            goal_status_type = importlib.import_module("action_msgs_dclpy.msg").GoalStatus
+            message = self.action_type.Impl.GoalStatusMessage()
+            statuses = []
+            for item in self._native.status_snapshot_with_work(self._status_work_pin):
+                status = goal_status_type()
+                status.goal_info.goal_id.uuid = list(item.goal.goal_id.data)
+                status.goal_info.stamp.sec = item.goal.accepted_stamp_ns // 1_000_000_000
+                status.goal_info.stamp.nanosec = item.goal.accepted_stamp_ns % 1_000_000_000
+                status.status = int(item.state)
+                statuses.append(status)
+            message.status_list = statuses
+            ticket = self._publish(message, feedback=False, cleanup_pin=self._status_work_pin)
+        except ResourceExhaustedError:
+            self._status_retry_capacity = True
+            return
+        except (ContextShutdownError, EntityClosedError):
+            self._abandon_pending_status()
+            return
         self._status_inflight_revision = self._status_revision
-        self._status_inflight_ticket = self._publish(message, feedback=False)
+        self._status_inflight_ticket = ticket
+        self._abandon_pending_status()
 
     def _status_completion(self, ticket: int, completion: Any) -> None:
         self._assert_owner_thread()
@@ -924,6 +950,7 @@ class ActionServer(Entity):
     def _retire_bindings(self) -> None:
         # ResultPayload owns ABI samples and must be released before Context
         # clears its provider registry, even if Python retains this server.
+        self._abandon_pending_status()
         self._pending_results.clear()
         self._results.clear()
         self._goals.clear()
