@@ -1,4 +1,5 @@
 #include "event.hpp"
+#include "error_binding.hpp"
 #include "module.hpp"
 #include "type_support.hpp"
 #include "waitable.hpp"
@@ -30,6 +31,14 @@ dmw::ByteView buffer_view(const py::buffer_info& info) {
     }
     return dmw::ByteView(
         static_cast<const std::uint8_t*>(info.ptr), static_cast<std::size_t>(info.size));
+}
+
+py::memoryview payload_view(const dmw::OwnedPayload& payload) {
+    // Finish allocating/registering an empty Python wrapper before giving it
+    // a reference to the charged native backing.
+    auto wrapper = py::cast(dmw::OwnedPayload{});
+    wrapper.cast<dmw::OwnedPayload&>() = payload;
+    return py::memoryview(wrapper);
 }
 
 }  // namespace
@@ -121,7 +130,7 @@ void bind_extensions(py::module_& module) {
         .def_property_readonly("encapsulation_identifier", &dmw::OwnedPayload::encapsulation_identifier)
         .def_property_readonly("encapsulation_options", &dmw::OwnedPayload::encapsulation_options)
         .def_property_readonly("data", [](const dmw::OwnedPayload& self) {
-            return py::memoryview(py::cast(dmw::OwnedPayload(self)));
+            return payload_view(self);
         })
         .def("__len__", &dmw::OwnedPayload::size)
         .def("__bytes__", [](const dmw::OwnedPayload& self) {
@@ -138,7 +147,7 @@ void bind_extensions(py::module_& module) {
         .def_property_readonly("type", &dmw::SerializedSample::type, py::return_value_policy::copy)
         .def_property_readonly("topic", &dmw::SerializedSample::topic, py::return_value_policy::copy)
         .def_property_readonly("payload", [](const dmw::SerializedSample& self) {
-            return py::memoryview(py::cast(dmw::OwnedPayload(self.payload())));
+            return payload_view(self.payload());
         })
         .def_property_readonly("info", &dmw::SerializedSample::info, py::return_value_policy::copy)
         .def_property_readonly("provider_schema_digest",
@@ -156,6 +165,10 @@ void bind_extensions(py::module_& module) {
 
     py::class_<dmw::ShutdownInfo>(module, "ShutdownInfo")
         .def_readonly("state", &dmw::ShutdownInfo::state)
+        .def_property_readonly("first_error", [](const dmw::ShutdownInfo& self) -> py::object {
+            if (!self.first_error) return py::none();
+            return make_middleware_exception(self.first_error->code(), self.first_error->message());
+        })
         .def_readonly("retained_native_roots", &dmw::ShutdownInfo::retained_native_roots);
 
     py::enum_<dmw::TransportPolicy>(module, "TransportPolicy")
@@ -317,8 +330,13 @@ void bind_extensions(py::module_& module) {
     module.def("_ctx_make_owned_payload", [](NativeContext& ctx, py::buffer data) {
         auto info = data.request();
         auto bv = buffer_view(info);
-        py::gil_scoped_release release;
-        return unwrap(ctx.operation()->make_owned_payload(bv));
+        auto wrapper = py::cast(dmw::OwnedPayload{});
+        auto& output = wrapper.cast<dmw::OwnedPayload&>();
+        {
+            py::gil_scoped_release release;
+            output = unwrap(ctx.operation()->make_owned_payload(bv));
+        }
+        return wrapper;
     });
 
     module.def("_ctx_effective_deployment", [](NativeContext& ctx) {
@@ -326,7 +344,7 @@ void bind_extensions(py::module_& module) {
     }, py::call_guard<py::gil_scoped_release>());
 
     module.def("_ctx_shutdown_info", [](NativeContext& ctx) {
-        return ctx.operation()->shutdown_info();
+        return ctx.shutdown_info();
     }, py::call_guard<py::gil_scoped_release>());
 
     module.def("_ctx_serialize_message",
@@ -336,8 +354,14 @@ void bind_extensions(py::module_& module) {
                 throw MiddlewareFailure(
                     dmw::Error(dmw::ErrorCode::TypeMismatch, "OwnedSample binding mismatch"));
             }
-            return unwrap(ctx.operation()->serialize_message(handle->type, topic, sample.get()));
-        }, py::call_guard<py::gil_scoped_release>());
+            auto wrapper = py::cast(dmw::SerializedSample{});
+            auto& output = wrapper.cast<dmw::SerializedSample&>();
+            {
+                py::gil_scoped_release release;
+                output = unwrap(ctx.operation()->serialize_message(handle->type, topic, sample.get()));
+            }
+            return wrapper;
+        });
 
     module.def("_ctx_deserialize_sample",
         [](NativeContext& ctx, const std::shared_ptr<const MessageBindingHandle>& handle,

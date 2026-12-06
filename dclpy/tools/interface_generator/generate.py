@@ -343,7 +343,7 @@ def emit_package(package: Package, loaded: dict[str, Package], destination: Path
                 f'static std::size_t measure(const {key(typename)}& sample) {{ std::size_t bytes = sizeof(sample); '
                 f'dcl_owned_add(bytes, dcl_owned_dynamic_{variable(typename)}(sample), 1); return bytes; }}',
                 "};"]
-    cpp += [f"PYBIND11_MODULE(_{package.name}, module) {{", "py::list dependencies;",
+    cpp += [f"PYBIND11_MODULE(_{package.name}, module) {{", "dclpy::register_provider_errors();", "py::list dependencies;",
             'module.attr("__dclpy_compatibility_id__") = dclpy::interface_compatibility_id();']
     for dependency in sorted(package.dependencies):
         cpp += [f'auto dep_{dependency} = py::module_::import("{dependency}_dclpy");',

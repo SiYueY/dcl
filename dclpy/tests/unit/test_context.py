@@ -69,3 +69,16 @@ def test_repeated_async_shutdown_joins_one_coordinator():
         assert node.wait_closed(0)
         assert context.shutdown(timeout=0)
     asyncio.run(run())
+
+
+def test_shutdown_info_first_error_is_an_immutable_snapshot():
+    context = Context(domain_id=212)
+    active = context.shutdown_info()
+    assert active.first_error is None
+    assert active.retained_native_roots == 0
+    with pytest.raises(AttributeError):
+        active.first_error = RuntimeError("replace")
+    context.shutdown(timeout=5)
+    terminal = context.shutdown_info()
+    assert terminal.first_error is None
+    assert active.state != terminal.state

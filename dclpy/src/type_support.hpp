@@ -43,6 +43,7 @@ struct ActionBindingHandle {
 // samples, worker jobs, completion records and retained native payloads.
 class OwnedSample {
 public:
+    OwnedSample() noexcept = default;
     OwnedSample(std::shared_ptr<const MessageBindingHandle> binding, void* sample,
                 OwnedSampleBudget::Lease lease, PayloadClass kind = PayloadClass::Ordinary)
     : lease_(std::move(lease)), kind_(kind), binding_(std::move(binding)), sample_(sample) {
@@ -77,9 +78,9 @@ private:
         if (sample_) binding_->binding->destroy_sample(std::exchange(sample_, nullptr));
     }
     OwnedSampleBudget::Lease lease_;
-    PayloadClass kind_;
+    PayloadClass kind_{PayloadClass::Ordinary};
     std::shared_ptr<const MessageBindingHandle> binding_;
-    void* sample_;
+    void* sample_{nullptr};
 };
 
 void bind_type_support(pybind11::module_&);

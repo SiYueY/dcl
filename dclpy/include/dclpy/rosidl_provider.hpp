@@ -23,6 +23,27 @@
 namespace dclpy {
 namespace py = pybind11;
 
+inline void provider_allocation_error() noexcept {
+    // Provider Python factories/exception translators already hold the GIL.
+    // Borrow the interpreter-owned module; retain no static Python reference.
+    auto* module = PyDict_GetItemString(PyImport_GetModuleDict(), "dclpy._dclpy");
+    if (!module) { PyErr_NoMemory(); return; }
+    auto* error = PyObject_GetAttrString(module, "ResourceExhaustedError");
+    if (!error) return;
+    PyErr_SetString(error, "Native Provider allocation failed");
+    Py_DECREF(error);
+}
+
+inline void register_provider_errors() {
+    py::register_local_exception_translator([](std::exception_ptr pointer) {
+        try {
+            if (pointer) std::rethrow_exception(pointer);
+        } catch (const std::bad_alloc&) {
+            provider_allocation_error();
+        }
+    });
+}
+
 template<class Binding>
 const Binding* dependency_binding(py::handle capsule, const char* capsule_name) {
     auto* pointer = PyCapsule_GetPointer(capsule.ptr(), capsule_name);
@@ -149,7 +170,7 @@ struct MessageAdapter {
     static PyObject* create_instance() noexcept {
         try { return py::cast(Sample(), py::return_value_policy::move).release().ptr(); }
         catch (py::error_already_set& error) { error.restore(); }
-        catch (const std::bad_alloc&) { PyErr_NoMemory(); }
+        catch (const std::bad_alloc&) { provider_allocation_error(); }
         catch (const std::exception& error) { PyErr_SetString(PyExc_RuntimeError, error.what()); }
         catch (...) { PyErr_SetString(PyExc_RuntimeError, "Message construction failed"); }
         return nullptr;

@@ -1,4 +1,5 @@
 #include "error.hpp"
+#include "error_binding.hpp"
 
 #include <pybind11/pybind11.h>
 #include <array>
@@ -21,6 +22,14 @@ void set_exception(const char* name, const char* message) {
 }
 }
 
+py::object make_middleware_exception(dmw::ErrorCode code, std::string_view message) {
+    const auto index = static_cast<std::size_t>(code);
+    auto module = py::module_::import("dclpy._dclpy");
+    const auto* name = index < kMiddlewareExceptions.size() ? kMiddlewareExceptions[index]
+                                                           : "MiddlewareError";
+    return module.attr(name)(py::str(message.data(), message.size()));
+}
+
 void bind_errors(py::module_& module) {
     auto base = py::reinterpret_steal<py::object>(
         PyErr_NewException("dclpy.DclpyError", PyExc_RuntimeError, nullptr));
@@ -40,9 +49,10 @@ void bind_errors(py::module_& module) {
         try {
             if (pointer) std::rethrow_exception(pointer);
         } catch (const MiddlewareFailure& error) {
-            const auto code = static_cast<std::size_t>(error.code);
-            set_exception(code < kMiddlewareExceptions.size() ? kMiddlewareExceptions[code]
-                                                              : "MiddlewareError", error.what());
+            auto instance = make_middleware_exception(error.code, error.what());
+            PyErr_SetObject(PyExceptionInstance_Class(instance.ptr()), instance.ptr());
+        } catch (const std::bad_alloc&) {
+            set_exception("ResourceExhaustedError", "Native allocation failed");
         } catch (const EntityClosed& error) {
             set_exception("EntityClosedError", error.what());
         } catch (const ContextShutdown& error) {

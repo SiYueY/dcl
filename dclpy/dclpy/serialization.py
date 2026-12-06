@@ -22,10 +22,14 @@ def serialize_message(
         raise TypeError("topic_identity must be a TopicIdentity")
     msg_type = type(message)
     binding = context._bindings.message(msg_type)
-    snap = context._bindings.snapshot(msg_type, message)
-    return _native._ctx_serialize_message(
-        context._native, binding, topic_identity, snap
-    )
+    snap = None
+    try:
+        snap = context._bindings.snapshot(msg_type, message)
+        return _native._ctx_serialize_message(context._native, binding, topic_identity, snap)
+    finally:
+        # An application can retain a traceback indefinitely. Its frames must
+        # not keep private snapshots or Provider handles past failed work.
+        del snap, binding
 
 
 def deserialize_message(
@@ -45,38 +49,40 @@ def deserialize_message(
         raise InvalidArgumentError("context must be provided")
     context._check_open()
     binding = context._bindings.message(message_type)
-    if isinstance(sample, _native.SerializedSample):
-        return _native._ctx_deserialize_sample(context._native, binding, sample)
-    if isinstance(sample, (bytes, bytearray, memoryview)):
-        if topic_identity is None or not isinstance(
-            topic_identity, _native.TopicIdentity
-        ):
-            raise InvalidArgumentError(
-                "topic_identity is required when deserializing raw CDR bytes"
+    try:
+        if isinstance(sample, _native.SerializedSample):
+            return _native._ctx_deserialize_sample(context._native, binding, sample)
+        if isinstance(sample, (bytes, bytearray, memoryview)):
+            if topic_identity is None or not isinstance(
+                topic_identity, _native.TopicIdentity
+            ):
+                raise InvalidArgumentError(
+                    "topic_identity is required when deserializing raw CDR bytes"
+                )
+            if recorded_schema_digest is not None and not isinstance(recorded_schema_digest, str):
+                raise InvalidArgumentError(
+                    "recorded_schema_digest must be a string"
+                )
+            if not recorded_schema_digest:
+                raise UnsupportedError(
+                    "recorded_schema_digest is required when deserializing raw CDR bytes"
+                )
+            if binding.schema_digest is None:
+                raise UnsupportedError(
+                    f"Provider for {message_type!r} has no verifiable schema_digest; "
+                    "static replay cannot guess by type name"
+                )
+            if binding.schema_digest != recorded_schema_digest:
+                raise TypeMismatchError(
+                    f"Recorded schema_digest ({recorded_schema_digest}) does not match "
+                    f"provider schema_digest ({binding.schema_digest})"
+                )
+            return _native._ctx_deserialize_bytes(
+                context._native, binding, topic_identity, sample, recorded_schema_digest
             )
-        if recorded_schema_digest is not None and not isinstance(recorded_schema_digest, str):
-            raise InvalidArgumentError(
-                "recorded_schema_digest must be a string"
-            )
-        if not recorded_schema_digest:
-            raise UnsupportedError(
-                "recorded_schema_digest is required when deserializing raw CDR bytes"
-            )
-        if binding.schema_digest is None:
-            raise UnsupportedError(
-                f"Provider for {message_type!r} has no verifiable schema_digest; "
-                "static replay cannot guess by type name"
-            )
-        if binding.schema_digest != recorded_schema_digest:
-            raise TypeMismatchError(
-                f"Recorded schema_digest ({recorded_schema_digest}) does not match "
-                f"provider schema_digest ({binding.schema_digest})"
-            )
-        return _native._ctx_deserialize_bytes(
-            context._native, binding, topic_identity, sample, recorded_schema_digest
-        )
-    raise TypeError("sample must be a SerializedSample or bytes-like CDR payload")
-
+        raise TypeError("sample must be a SerializedSample or bytes-like CDR payload")
+    finally:
+        del binding
 
 __all__ = [
     "CdrEndianness",

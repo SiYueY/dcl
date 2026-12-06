@@ -302,7 +302,15 @@ void bind_type_support(py::module_& module) {
             });
     py::class_<OwnedSample>(module, "_OwnedSample")
         .def("measure", &OwnedSample::measure, py::call_guard<py::gil_scoped_release>())
-        .def("clone", &OwnedSample::clone, py::call_guard<py::gil_scoped_release>())
+        .def("clone", [](const OwnedSample& self) {
+            auto wrapper = py::cast(OwnedSample{});
+            auto& output = wrapper.cast<OwnedSample&>();
+            {
+                py::gil_scoped_release release;
+                output = self.clone();
+            }
+            return wrapper;
+        })
         .def("materialize", &OwnedSample::materialize);
     py::class_<BindingRegistry>(module, "_BindingRegistry")
         .def(py::init<std::shared_ptr<OwnedSampleBudget>>(), py::arg("sample_budget") = nullptr)
@@ -318,7 +326,9 @@ void bind_type_support(py::module_& module) {
             return py::str(b->schema_digest);
         })
         .def("snapshot", [](BindingRegistry& self, py::handle type, py::handle value) {
-            return OwnedSample::freeze(self.message(type), value);
+            auto wrapper = py::cast(OwnedSample{});
+            wrapper.cast<OwnedSample&>() = OwnedSample::freeze(self.message(type), value);
+            return wrapper;
         }).def("clear", &BindingRegistry::clear);
     module.def("_interface_compatibility_id", &interface_compatibility_id);
     module.def("_message_binding_struct_size", []() { return sizeof(DclpyMessageBindingV1); });

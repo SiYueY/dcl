@@ -40,6 +40,11 @@ public:
     const std::shared_ptr<ContextAdmission>& admission() const noexcept { return admission_; }
     OperationLease<dmw::Context> operation() { return backing_->operation(); }
 
+    dmw::ShutdownInfo shutdown_info() {
+        std::lock_guard lock(shutdown_mutex_);
+        return control_ ? control_->shutdown_info() : shutdown_info_;
+    }
+
     template <typename T>
     std::shared_ptr<EntityBacking<T>> adopt(
         std::unique_ptr<T> resource, typename EntityBacking<T>::Interrupt interrupt = nullptr) {
@@ -102,6 +107,8 @@ public:
             if (!child->wait_closed(deadline)) return false;
         }
         unwrap(control_->shutdown());
+        unwrap(control_->finalize());
+        shutdown_info_ = control_->shutdown_info();
         backing_->close();
         control_.reset();
         return backing_->wait_closed(deadline);
@@ -116,6 +123,7 @@ private:
     std::mutex children_mutex_;
     std::vector<std::weak_ptr<EntityBackingBase>> children_;
     std::mutex shutdown_mutex_;
+    dmw::ShutdownInfo shutdown_info_{dmw::ShutdownState::Active, std::nullopt, 0};
 };
 
 class NativeNode {

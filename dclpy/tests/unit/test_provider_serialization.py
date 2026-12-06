@@ -124,3 +124,31 @@ def test_provider_codec_rejects_truncation_and_trailing_bytes_and_accepts_big_en
         big_endian = b"\x00\x00\x00\x00" + len(text).to_bytes(4, "big") + text
         assert decode(big_endian).data == text[:-1].decode()
         assert decode(raw).data == "typed CDR"
+
+
+def test_retained_cdr_error_tracebacks_do_not_hold_private_snapshots_or_bindings():
+    context = dclpy.Context(domain_id=216, runtime_mode=dclpy.RuntimeMode.DDS)
+    info = dclpy.describe_interface("std_msgs/msg/String")
+    topic = dclpy.TopicIdentity("/retained_error", info.wire_type_name)
+    errors = []
+    try:
+        try:
+            dclpy.serialize_message(
+                String(data="retained traceback"),
+                dclpy.TopicIdentity("/retained_error", "wrong_wire_name"), context=context,
+            )
+        except dclpy.TypeMismatchError as error:
+            errors.append(error)
+        assert context.resource_usage()["owned_payload_bytes"].current == 0
+        try:
+            dclpy.deserialize_message(
+                b"\x00\x01\x00\x00", String, context=context, topic_identity=topic,
+                recorded_schema_digest=info.schema_digest,
+            )
+        except dclpy.ProtocolFaultError as error:
+            errors.append(error)
+        assert len(errors) == 2
+    finally:
+        context.shutdown(timeout=5)
+    assert context.shutdown_info().first_error is None
+    assert errors[0].__traceback__ is not None and errors[1].__traceback__ is not None
