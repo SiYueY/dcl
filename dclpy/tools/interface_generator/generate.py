@@ -8,17 +8,25 @@ include canonical DCLSCHEMA1 SHA-256 digests and provider manifests.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
 import hashlib
 import json
-from pathlib import Path
 import re
 import struct
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from rosidl_parser.definition import (
-    Action, Service, Message, NamespacedType, AbstractNestedType,
-    IdlLocator, Include, Array,
+    AbstractGenericString,
+    AbstractNestedType,
+    Action,
+    Array,
+    BasicType,
+    IdlLocator,
+    Include,
+    Message,
+    NamespacedType,
+    Service,
 )
 from rosidl_parser.parser import parse_idl_file
 
@@ -255,14 +263,74 @@ def foreign_binding(namespaced: NamespacedType, capsule_kind: str) -> str:
             f'"{capsule_name}")')
 
 
+def owned_storage_code(package: Package, loaded: dict[str, Package]) -> str:
+    """Emit compiled field traversal; no runtime type metadata is required."""
+    messages = {}
+
+    def visit(message):
+        name = "::".join(message.structure.namespaced_type.namespaced_name())
+        if name in messages:
+            return
+        messages[name] = message
+        for member in message.structure.members:
+            element = member.type
+            while isinstance(element, AbstractNestedType):
+                element = element.value_type
+            if isinstance(element, NamespacedType):
+                dependency = loaded[element.namespaces[0]]
+                visit(dependency.messages["::".join(element.namespaced_name())])
+
+    for message in package.messages.values():
+        visit(message)
+    def symbol(name):
+        return "dcl_owned_dynamic_" + name.replace("::", "_")
+    lines = ["namespace {", "void dcl_owned_add(std::size_t& total, std::size_t count, std::size_t unit) {",
+             "if (unit && count > (std::numeric_limits<std::size_t>::max() - total) / unit)",
+             'throw std::length_error("Provider owned storage size overflow");',
+             "total += count * unit;", "}"]
+    lines += [f"std::size_t {symbol(name)}(const {name}& sample);" for name in sorted(messages)]
+    for name, message in sorted(messages.items()):
+        lines += [f"std::size_t {symbol(name)}(const {name}& sample) {{", "(void)sample;", "std::size_t bytes = 0;"]
+        loop = 0
+        def field(element, value):
+            nonlocal loop
+            if isinstance(element, AbstractGenericString):
+                unit = f"sizeof(typename std::decay_t<decltype({value})>::value_type)"
+                return [f"dcl_owned_add(bytes, {value}.size(), {unit});", f"dcl_owned_add(bytes, 1, {unit});"]
+            if isinstance(element, NamespacedType):
+                nested = "::".join(element.namespaced_name())
+                return [f"dcl_owned_add(bytes, {symbol(nested)}({value}), 1);"]
+            if isinstance(element, AbstractNestedType):
+                result = []
+                if not isinstance(element, Array):
+                    if isinstance(element.value_type, BasicType) and element.value_type.typename == "boolean":
+                        # vector<bool> stores rounded words. A nonempty clone
+                        # needs at least one word even for a single bool.
+                        result += [f"if (!{value}.empty()) dcl_owned_add(bytes, "
+                                   f"std::max<std::size_t>({value}.size(), sizeof(std::size_t)), 1);"]
+                    else:
+                        result += [f"dcl_owned_add(bytes, {value}.size(), sizeof(typename std::decay_t<decltype({value})>::value_type));"]
+                item = f"item_{loop}"
+                loop += 1
+                nested = field(element.value_type, item)
+                if nested:
+                    result += [f"for (const auto& {item} : {value}) {{", *nested, "}"]
+                return result
+            return []
+        for member in message.structure.members:
+            lines += field(member.type, "sample." + member.name)
+        lines += ["return bytes;", "}"]
+    return "\n".join(lines + ["} // namespace", ""])
+
+
 def emit_package(package: Package, loaded: dict[str, Package], destination: Path) -> None:
     output = destination / f"{package.name}_dclpy"
     output.mkdir(parents=True, exist_ok=True)
     cpp = ["// Generated from installed ROSIDL. Do not hand edit.",
            '#include "dclpy/rosidl_provider.hpp"',
-           '#include "dclpy/field.hpp"']
+           '#include "dclpy/field.hpp"', '#include <algorithm>', '#include <stdexcept>', '#include <type_traits>']
     cpp += [f"#include <{include}>" for include in sorted(package.includes)]
-    cpp += ["namespace py = pybind11;"]
+    cpp += ["namespace py = pybind11;", owned_storage_code(package, loaded)]
     for message in package.messages.values():
         typename = message.structure.namespaced_type
         package_name, group = typename.namespaces
@@ -272,6 +340,8 @@ def emit_package(package: Package, loaded: dict[str, Package], destination: Path
                 "return ROSIDL_TYPESUPPORT_INTERFACE__MESSAGE_SYMBOL_NAME("
                 f"rosidl_typesupport_fastrtps_cpp, {package_name}, {group}, {typename.name})(); }}",
                 f'static const char* wire_name() {{ return "{package_name}::{group}::dds_::{typename.name}_"; }}',
+                f'static std::size_t measure(const {key(typename)}& sample) {{ std::size_t bytes = sizeof(sample); '
+                f'dcl_owned_add(bytes, dcl_owned_dynamic_{variable(typename)}(sample), 1); return bytes; }}',
                 "};"]
     cpp += [f"PYBIND11_MODULE(_{package.name}, module) {{", "py::list dependencies;",
             'module.attr("__dclpy_compatibility_id__") = dclpy::interface_compatibility_id();']

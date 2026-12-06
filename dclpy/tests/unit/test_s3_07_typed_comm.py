@@ -4,29 +4,26 @@ protocol lane, action cancel/reject/expiry, and ROS 2 wire interop smoke.
 from __future__ import annotations
 
 import asyncio
-import os
 import time
 import uuid
+
 import pytest
+from dclpy.exceptions import EntityClosedError, InvalidArgumentError
+from example_interfaces_dclpy.action import Fibonacci
+from example_interfaces_dclpy.srv import AddTwoInts
+from std_msgs_dclpy.msg import String
 
 from dclpy import (
     ActionClient,
     ActionServer,
     AsyncIOExecutor,
     CancelResponse,
-    Clock,
-    ClockType,
     Context,
     GoalResponse,
     Node,
     Parameter,
-    QoSProfile,
     SingleThreadedExecutor,
 )
-from dclpy.exceptions import EntityClosedError, InvalidArgumentError, InvalidStateError
-from example_interfaces_dclpy.action import Fibonacci
-from example_interfaces_dclpy.srv import AddTwoInts
-from std_msgs_dclpy.msg import String
 
 
 def test_nested_async_service_call_and_topic_roundtrip():
@@ -100,6 +97,7 @@ def test_action_full_protocol_lane_feedback_reject_cancel_and_abort():
         executor = AsyncIOExecutor(context)
 
         cancel_seen = asyncio.Event()
+        feedback_seen = asyncio.Event()
 
         def goal_cb(goal_request):
             if goal_request.order < 0:
@@ -131,6 +129,9 @@ def test_action_full_protocol_lane_feedback_reject_cancel_and_abort():
             for i in range(2, order + 1):
                 seq.append(seq[i - 1] + seq[i - 2])
                 handle.publish_feedback(Fibonacci.Feedback(sequence=list(seq)))
+            # Feedback and Result use independent DDS channels. Prove
+            # feedback delivery before terminating/removing goal tracking.
+            await asyncio.wait_for(feedback_seen.wait(), 5.0)
             res = Fibonacci.Result(sequence=seq)
             handle.succeed(res)
             return res
@@ -152,10 +153,13 @@ def test_action_full_protocol_lane_feedback_reject_cancel_and_abort():
 
             # 1. Succeeding goal with feedback
             feedback_seqs = []
+            def feedback_callback(feedback):
+                feedback_seqs.append(list(feedback.feedback.sequence))
+                feedback_seen.set()
             gh = await asyncio.wait_for(
                 client.send_goal_async(
                     Fibonacci.Goal(order=5),
-                    feedback_callback=lambda fb: feedback_seqs.append(list(fb.feedback.sequence)),
+                    feedback_callback=feedback_callback,
                 ),
                 5.0,
             )
@@ -170,7 +174,11 @@ def test_action_full_protocol_lane_feedback_reject_cancel_and_abort():
             assert not gh_rej.accepted
 
             # 3. Cancelable goal
-            gh_can = await asyncio.wait_for(client.send_goal_async(Fibonacci.Goal(order=99)), 5.0)
+            gid = uuid.uuid4()
+            pending_cancelable = client.send_goal_async(Fibonacci.Goal(order=99), goal_id=gid)
+            with pytest.raises(InvalidArgumentError):
+                client.send_goal_async(Fibonacci.Goal(order=99), goal_id=gid)
+            gh_can = await asyncio.wait_for(pending_cancelable, 5.0)
             assert gh_can.accepted
             cancel_resp = await asyncio.wait_for(gh_can.cancel_goal_async(), 5.0)
             assert cancel_resp.return_code == 0
@@ -184,8 +192,7 @@ def test_action_full_protocol_lane_feedback_reject_cancel_and_abort():
             ab_res = await asyncio.wait_for(gh_ab.get_result_async(), 5.0)
             assert ab_res.status == 6  # ABORTED
 
-            # 5. Negative: duplicate goal_id & closed handle rejected
-            gid = uuid.uuid4()
+            # 5. Invalid goal_id and closed handle rejected
             with pytest.raises(InvalidArgumentError):
                 client.send_goal_async(Fibonacci.Goal(order=1), goal_id=b"bad")
             client.close()

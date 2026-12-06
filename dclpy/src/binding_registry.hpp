@@ -7,6 +7,8 @@
 namespace dclpy {
 class BindingRegistry {
 public:
+    explicit BindingRegistry(std::shared_ptr<OwnedSampleBudget> budget = {})
+        : budget_(budget ? std::move(budget) : std::make_shared<OwnedSampleBudget>()) {}
     std::shared_ptr<const MessageBindingHandle> message(pybind11::handle type);
     std::shared_ptr<const ServiceBindingHandle> service_handle(pybind11::handle type);
     std::shared_ptr<const ActionBindingHandle> action_handle(pybind11::handle type);
@@ -17,6 +19,7 @@ public:
     void clear();
 
 private:
+    std::shared_ptr<OwnedSampleBudget> budget_;
     void retain_provider(pybind11::handle type);
     std::unordered_map<const DclpyMessageBindingV1*, std::shared_ptr<const MessageBindingHandle>> messages_;
     std::vector<pybind11::object> providers_;

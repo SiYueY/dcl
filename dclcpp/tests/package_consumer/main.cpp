@@ -29,6 +29,17 @@ int main() {
     assert(provider.schema_encoding && *provider.schema_encoding == "ros2idl");
     assert(provider.schema_text && provider.schema_text->find("IDL: std_msgs/msg/String\n") != std::string::npos);
 
+    // Provider measure is logical owned storage, independently of CDR layout.
+    std_msgs::msg::String measured_string;
+    assert(dclcpp::value_or_throw(dclcpp::MessageTypeSupport<std_msgs::msg::String>::measure(
+               measured_string)) == sizeof(measured_string) + 1);
+    measured_string.data = std::string(1000, 'x');
+    assert(dclcpp::value_or_throw(dclcpp::MessageTypeSupport<std_msgs::msg::String>::measure(
+               measured_string)) == sizeof(measured_string) + 1001);
+    example_interfaces::srv::AddTwoInts::Request measured_request;
+    assert(dclcpp::value_or_throw(dclcpp::MessageTypeSupport<decltype(measured_request)>::measure(
+               measured_request)) == sizeof(measured_request));
+
     // 1. Official installed std_msgs_dcl provider (Publisher + Subscription)
     std::string received;
     auto sub = dclcpp::value_or_throw(node->create_subscription<std_msgs::msg::String>(

@@ -9,12 +9,14 @@ namespace pybind11 { class handle; class object; class module_; }
 #include "dclpy/interface_binding.h"
 #include "dmw/fastdds/message_type.hpp"
 #include "error.hpp"
+#include "owned_sample_budget.hpp"
 
 namespace dclpy {
 
 struct MessageBindingHandle {
     const DclpyMessageBindingV1* binding;
     dmw::MessageType type;
+    std::shared_ptr<OwnedSampleBudget> budget;
 };
 
 struct ServiceBindingHandle {
@@ -41,17 +43,20 @@ struct ActionBindingHandle {
 // samples, worker jobs, completion records and retained native payloads.
 class OwnedSample {
 public:
-    OwnedSample(std::shared_ptr<const MessageBindingHandle> binding, void* sample)
-    : binding_(std::move(binding)), sample_(sample) {
+    OwnedSample(std::shared_ptr<const MessageBindingHandle> binding, void* sample,
+                OwnedSampleBudget::Lease lease, PayloadClass kind = PayloadClass::Ordinary)
+    : lease_(std::move(lease)), kind_(kind), binding_(std::move(binding)), sample_(sample) {
         if (!binding_ || !sample_) throw std::invalid_argument("Invalid OwnedSample");
     }
     OwnedSample(const OwnedSample&) = delete;
     OwnedSample& operator=(const OwnedSample&) = delete;
     OwnedSample(OwnedSample&& other) noexcept
-    : binding_(std::move(other.binding_)), sample_(std::exchange(other.sample_, nullptr)) {}
+    : lease_(std::move(other.lease_)), kind_(other.kind_), binding_(std::move(other.binding_)), sample_(std::exchange(other.sample_, nullptr)) {}
     OwnedSample& operator=(OwnedSample&& other) noexcept {
         if (this != &other) {
             reset();
+            lease_ = std::move(other.lease_);
+            kind_ = other.kind_;
             binding_ = std::move(other.binding_);
             sample_ = std::exchange(other.sample_, nullptr);
         }
@@ -63,13 +68,16 @@ public:
     std::size_t measure() const;
     OwnedSample clone() const;
     // Both entry points require the GIL; clone(), measure(), and destruction do not.
-    static OwnedSample freeze(std::shared_ptr<const MessageBindingHandle>, pybind11::handle);
+    static OwnedSample freeze(std::shared_ptr<const MessageBindingHandle>, pybind11::handle,
+                              PayloadClass kind = PayloadClass::Ordinary);
     pybind11::object materialize() const;
 
 private:
     void reset() noexcept {
         if (sample_) binding_->binding->destroy_sample(std::exchange(sample_, nullptr));
     }
+    OwnedSampleBudget::Lease lease_;
+    PayloadClass kind_;
     std::shared_ptr<const MessageBindingHandle> binding_;
     void* sample_;
 };

@@ -4,6 +4,10 @@
 namespace py = pybind11;
 namespace dclpy {
 void bind_context(py::module_& module) {
+    py::class_<OwnedSampleBudget, std::shared_ptr<OwnedSampleBudget>>(module, "_OwnedSampleBudget")
+        .def(py::init<std::size_t, std::size_t, std::size_t, std::size_t, std::size_t>())
+        .def("snapshot", &OwnedSampleBudget::snapshot);
+
     py::enum_<EntityState>(module, "_EntityState")
         .value("OPEN", EntityState::Open).value("CLOSING", EntityState::Closing)
         .value("CLOSED", EntityState::Closed);
@@ -36,7 +40,9 @@ void bind_context(py::module_& module) {
         .def_readwrite("deployment", &dmw::ContextOptions::deployment)
         .def_readwrite("native_limits", &dmw::ContextOptions::native_limits);
     py::class_<NativeContext, std::shared_ptr<NativeContext>>(module, "_Context")
-        .def(py::init<const dmw::ContextOptions&>(), py::call_guard<py::gil_scoped_release>())
+        .def(py::init<const dmw::ContextOptions&, std::shared_ptr<OwnedSampleBudget>>(),
+             py::arg("options"), py::arg("sample_budget") = nullptr,
+             py::call_guard<py::gil_scoped_release>())
         .def("stop_admission", &NativeContext::stop_admission,
              py::call_guard<py::gil_scoped_release>())
         .def("close_children", &NativeContext::close_children,

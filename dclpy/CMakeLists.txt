@@ -43,88 +43,67 @@ install(TARGETS _dclpy LIBRARY DESTINATION dclpy)
 install(DIRECTORY dclpy/ DESTINATION dclpy FILES_MATCHING PATTERN "*.py" PATTERN "*.pyi" PATTERN "py.typed")
 install(DIRECTORY include/ DESTINATION include)
 
+set(_dclpy_provider_packages "")
+set(_dclpy_provider_prefixes --prefix "${DCLPY_ROS_INTERFACE_PREFIX}")
 if(DCLPY_BUILD_MFR3DUO_INTERFACES)
     if(NOT EXISTS "${DCLPY_MFR3DUO_INTERFACE_PREFIX}/share/mfr3duo_msgs")
-        message(FATAL_ERROR
-            "DCLPY_MFR3DUO_INTERFACE_PREFIX must contain share/mfr3duo_msgs when "
-            "DCLPY_BUILD_MFR3DUO_INTERFACES is enabled")
+        message(FATAL_ERROR "DCLPY_MFR3DUO_INTERFACE_PREFIX must contain share/mfr3duo_msgs")
     endif()
+    list(APPEND _dclpy_provider_packages mfr3duo_msgs nav_msgs sensor_msgs diagnostic_msgs)
+    list(PREPEND _dclpy_provider_prefixes --prefix "${DCLPY_MFR3DUO_INTERFACE_PREFIX}")
+endif()
+if(DCLPY_BUILD_STANDARD_INTERFACES)
+    list(APPEND _dclpy_provider_packages std_msgs std_srvs example_interfaces rcl_interfaces)
+endif()
+if(_dclpy_provider_packages)
     if(NOT EXISTS "${DCLPY_INTERFACE_GENERATOR_PYTHON}")
         message(FATAL_ERROR "DCLPY_INTERFACE_GENERATOR_PYTHON does not exist")
     endif()
-    if(NOT EXISTS "${DCLPY_ROS_INTERFACE_PREFIX}/share/nav_msgs")
-        message(FATAL_ERROR
-            "DCLPY_ROS_INTERFACE_PREFIX must contain the Humble nav_msgs ROSIDL package")
-    endif()
-
-    file(GLOB_RECURSE DCLPY_MFR3DUO_INTERFACE_INPUTS CONFIGURE_DEPENDS
-         "${DCLPY_MFR3DUO_INTERFACE_PREFIX}/share/mfr3duo_msgs/*/*.idl"
-         "${DCLPY_ROS_INTERFACE_PREFIX}/share/action_msgs/*/*.idl"
-         "${DCLPY_ROS_INTERFACE_PREFIX}/share/nav_msgs/*/*.idl"
-         "${DCLPY_ROS_INTERFACE_PREFIX}/share/sensor_msgs/*/*.idl"
-         "${DCLPY_ROS_INTERFACE_PREFIX}/share/diagnostic_msgs/*/*.idl"
-         "${DCLPY_ROS_INTERFACE_PREFIX}/share/geometry_msgs/*/*.idl"
-         "${DCLPY_ROS_INTERFACE_PREFIX}/share/std_msgs/*/*.idl"
-         "${DCLPY_ROS_INTERFACE_PREFIX}/share/builtin_interfaces/*/*.idl"
-         "${DCLPY_ROS_INTERFACE_PREFIX}/share/unique_identifier_msgs/*/*.idl")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/interface_generator/generate.py"
-                 ${DCLPY_MFR3DUO_INTERFACE_INPUTS})
-
-    # Providers are generated into the build tree from installed ROSIDL, then
-    # added as normal CMake targets so `cmake --install` delivers importable
-    # mfr3duo_msgs_dclpy/action.{Move,Grasp} modules with their dependencies.
+    set(_dclpy_package_args "")
+    foreach(_package IN LISTS _dclpy_provider_packages)
+        list(APPEND _dclpy_package_args --package "${_package}")
+    endforeach()
+    # One generation pass owns each canonical package, including common
+    # dependencies. Standard and custom options must not duplicate bindings.
     set(DCLPY_GENERATED_INTERFACES_DIR "${CMAKE_CURRENT_BINARY_DIR}/interfaces")
     set(DCLPY_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include" CACHE PATH "DCLPY public binding headers")
     execute_process(
         COMMAND "${DCLPY_INTERFACE_GENERATOR_PYTHON}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/interface_generator/generate.py"
-                --package mfr3duo_msgs
-                --package nav_msgs
-                --package sensor_msgs
-                --package diagnostic_msgs
-                --prefix "${DCLPY_MFR3DUO_INTERFACE_PREFIX}"
-                --prefix "${DCLPY_ROS_INTERFACE_PREFIX}"
+                ${_dclpy_package_args} ${_dclpy_provider_prefixes}
                 --output "${DCLPY_GENERATED_INTERFACES_DIR}"
-        RESULT_VARIABLE DCLPY_INTERFACE_GENERATION_RESULT
-        OUTPUT_VARIABLE DCLPY_INTERFACE_GENERATION_OUTPUT
-        ERROR_VARIABLE DCLPY_INTERFACE_GENERATION_ERROR)
-    if(NOT DCLPY_INTERFACE_GENERATION_RESULT EQUAL 0)
-        message(FATAL_ERROR "DCLPY interface generation failed:\n${DCLPY_INTERFACE_GENERATION_OUTPUT}${DCLPY_INTERFACE_GENERATION_ERROR}")
+        RESULT_VARIABLE _dclpy_generation_result
+        OUTPUT_VARIABLE _dclpy_generation_output
+        ERROR_VARIABLE _dclpy_generation_error)
+    if(NOT _dclpy_generation_result EQUAL 0)
+        message(FATAL_ERROR "DCLPY Provider generation failed:\n${_dclpy_generation_output}${_dclpy_generation_error}")
     endif()
+    file(READ "${DCLPY_GENERATED_INTERFACES_DIR}/manifest.json" _dclpy_manifest)
+    string(JSON _dclpy_package_count LENGTH "${_dclpy_manifest}" packages)
+    math(EXPR _dclpy_last_package "${_dclpy_package_count} - 1")
+    foreach(_index RANGE 0 ${_dclpy_last_package})
+        string(JSON _package GET "${_dclpy_manifest}" packages ${_index})
+        file(GLOB_RECURSE _dclpy_idl CONFIGURE_DEPENDS
+             "${DCLPY_ROS_INTERFACE_PREFIX}/share/${_package}/*/*.idl"
+             "${DCLPY_MFR3DUO_INTERFACE_PREFIX}/share/${_package}/*/*.idl")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_dclpy_idl})
+    endforeach()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/interface_generator/generate.py")
     add_subdirectory("${DCLPY_GENERATED_INTERFACES_DIR}"
                      "${CMAKE_CURRENT_BINARY_DIR}/generated_interfaces")
-endif()
-
-if(DCLPY_BUILD_STANDARD_INTERFACES)
-    if(NOT EXISTS "${DCLPY_ROS_INTERFACE_PREFIX}/share/std_msgs")
-        message(FATAL_ERROR
-            "DCLPY_ROS_INTERFACE_PREFIX must contain standard ROSIDL packages (std_msgs, example_interfaces)")
-    endif()
-    set(DCLPY_STD_INTERFACES_DIR "${CMAKE_CURRENT_BINARY_DIR}/std_interfaces")
-    set(DCLPY_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include" CACHE PATH "DCLPY public binding headers")
-    execute_process(
-        COMMAND "${DCLPY_INTERFACE_GENERATOR_PYTHON}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tools/interface_generator/generate.py"
-                --package std_msgs
-                --package std_srvs
-                --package example_interfaces
-                --package rcl_interfaces
-                --prefix "${DCLPY_ROS_INTERFACE_PREFIX}"
-                --output "${DCLPY_STD_INTERFACES_DIR}"
-        RESULT_VARIABLE DCLPY_STD_GEN_RESULT
-        OUTPUT_VARIABLE DCLPY_STD_GEN_OUTPUT
-        ERROR_VARIABLE DCLPY_STD_GEN_ERROR)
-    if(NOT DCLPY_STD_GEN_RESULT EQUAL 0)
-        message(FATAL_ERROR "DCLPY standard interface generation failed:\n${DCLPY_STD_GEN_OUTPUT}${DCLPY_STD_GEN_ERROR}")
-    endif()
-    add_subdirectory("${DCLPY_STD_INTERFACES_DIR}"
-                     "${CMAKE_CURRENT_BINARY_DIR}/generated_std_interfaces")
 endif()
 
 if(DCLPY_BUILD_TESTS)
     enable_testing()
     find_package(Threads REQUIRED)
+    add_executable(dclpy_owned_sample_budget_test tests/unit/owned_sample_budget_test.cpp)
+    target_include_directories(dclpy_owned_sample_budget_test PRIVATE src)
+    target_link_libraries(dclpy_owned_sample_budget_test PRIVATE dmw::dmw Threads::Threads)
+    target_compile_features(dclpy_owned_sample_budget_test PRIVATE cxx_std_17)
+    target_compile_options(dclpy_owned_sample_budget_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+    add_test(NAME dclpy.owned_sample_budget COMMAND dclpy_owned_sample_budget_test)
+    set_tests_properties(dclpy.owned_sample_budget PROPERTIES TIMEOUT 20)
     add_executable(dclpy_entity_test tests/unit/entity_test.cpp)
     target_include_directories(dclpy_entity_test PRIVATE src)
     target_link_libraries(dclpy_entity_test PRIVATE dmw::dmw Threads::Threads)

@@ -13,16 +13,19 @@ Emits:
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
 import hashlib
 import json
-from pathlib import Path
 import re
 import struct
+from dataclasses import dataclass, field
+from pathlib import Path
 
 from rosidl_parser.definition import (
+    AbstractGenericString,
     AbstractNestedType,
     Action,
+    Array,
+    BasicType,
     IdlLocator,
     Include,
     Message,
@@ -242,6 +245,66 @@ def digest_for_action(act: Action, loaded: dict[str, Package]) -> str:
     ):
         collect_closure_for_message(m, loaded, sources, visited)
     return compute_dclschema1_digest(sources)
+
+
+def owned_storage_code(package: Package, loaded: dict[str, Package]) -> str:
+    """Emit compiled field traversal; no runtime type metadata is required."""
+    messages = {}
+
+    def visit(message):
+        name = "::".join(message.structure.namespaced_type.namespaced_name())
+        if name in messages:
+            return
+        messages[name] = message
+        for member in message.structure.members:
+            element = member.type
+            while isinstance(element, AbstractNestedType):
+                element = element.value_type
+            if isinstance(element, NamespacedType):
+                dependency = loaded[element.namespaces[0]]
+                visit(dependency.messages["::".join(element.namespaced_name())])
+
+    for message in package.messages.values():
+        visit(message)
+    def symbol(name):
+        return "dcl_owned_dynamic_" + name.replace("::", "_")
+    lines = ["namespace {", "void dcl_owned_add(std::size_t& total, std::size_t count, std::size_t unit) {",
+             "if (unit && count > (std::numeric_limits<std::size_t>::max() - total) / unit)",
+             'throw std::length_error("Provider owned storage size overflow");',
+             "total += count * unit;", "}"]
+    lines += [f"std::size_t {symbol(name)}(const {name}& sample);" for name in sorted(messages)]
+    for name, message in sorted(messages.items()):
+        lines += [f"std::size_t {symbol(name)}(const {name}& sample) {{", "(void)sample;", "std::size_t bytes = 0;"]
+        loop = 0
+        def field(element, value):
+            nonlocal loop
+            if isinstance(element, AbstractGenericString):
+                unit = f"sizeof(typename std::decay_t<decltype({value})>::value_type)"
+                return [f"dcl_owned_add(bytes, {value}.size(), {unit});", f"dcl_owned_add(bytes, 1, {unit});"]
+            if isinstance(element, NamespacedType):
+                nested = "::".join(element.namespaced_name())
+                return [f"dcl_owned_add(bytes, {symbol(nested)}({value}), 1);"]
+            if isinstance(element, AbstractNestedType):
+                result = []
+                if not isinstance(element, Array):
+                    if isinstance(element.value_type, BasicType) and element.value_type.typename == "boolean":
+                        # vector<bool> stores rounded words. A nonempty clone
+                        # needs at least one word even for a single bool.
+                        result += [f"if (!{value}.empty()) dcl_owned_add(bytes, "
+                                   f"std::max<std::size_t>({value}.size(), sizeof(std::size_t)), 1);"]
+                    else:
+                        result += [f"dcl_owned_add(bytes, {value}.size(), sizeof(typename std::decay_t<decltype({value})>::value_type));"]
+                item = f"item_{loop}"
+                loop += 1
+                nested = field(element.value_type, item)
+                if nested:
+                    result += [f"for (const auto& {item} : {value}) {{", *nested, "}"]
+                return result
+            return []
+        for member in message.structure.members:
+            lines += field(member.type, "sample." + member.name)
+        lines += ["return bytes;", "}"]
+    return "\n".join(lines + ["} // namespace", ""])
 
 
 def emit_package(package: Package, loaded: dict[str, Package], destination: Path) -> None:
@@ -511,8 +574,10 @@ struct ActionTypeSupport<{typ}> {{
     # 4. Compiled C++ provider source (private: links Fast DDS + rosidl_typesupport_fastrtps_cpp)
     cpp: list[str] = [
         "// Generated DCLCPP C++ ROSIDL provider implementation. Do not hand edit.",
+        "#include <algorithm>",
         "#include <cstdint>",
         "#include <limits>",
+        "#include <type_traits>",
         "#include <stdexcept>",
         "#include <string>",
         "#include <string_view>",
@@ -534,6 +599,7 @@ struct ActionTypeSupport<{typ}> {{
     for inc in sorted(package.includes):
         cpp.append(f"#include <{inc}>")
 
+    cpp.append(owned_storage_code(package, loaded))
     cpp.append(
         """
 namespace {
@@ -617,17 +683,12 @@ private:
 
 template <typename Sample, typename Tag>
 dclcpp::Result<std::size_t> measure_ros_sample(const Sample& sample) {
-    const auto* handle = Tag::support();
-    if (!handle || !handle->data) {
+    try {
+        return dclcpp::Result<std::size_t>::success(Tag::measure(sample));
+    } catch (const std::length_error& error) {
         return dclcpp::Result<std::size_t>::failure(
-            dclcpp::Error(dclcpp::ErrorCode::DDSError, "Missing ROSIDL Fast DDS type support"));
+            dclcpp::Error(dclcpp::ErrorCode::ResourceExhausted, error.what()));
     }
-    const auto* cbs = static_cast<const message_type_support_callbacks_t*>(handle->data);
-    if (!cbs->get_serialized_size) {
-        return dclcpp::Result<std::size_t>::success(sizeof(Sample));
-    }
-    return dclcpp::Result<std::size_t>::success(
-        static_cast<std::size_t>(cbs->get_serialized_size(const_cast<Sample*>(&sample))) + 4U);
 }
 
 """
@@ -644,6 +705,8 @@ dclcpp::Result<std::size_t> measure_ros_sample(const Sample& sample) {
             f"            rosidl_typesupport_fastrtps_cpp, {pkg_name}, {group}, {nt.name})();",
             "    }",
             f'    static const char* wire_name() {{ return "{pkg_name}::{group}::dds_::{nt.name}_"; }}',
+            f'    static std::size_t measure(const {cpp_key(nt)}& sample) {{ std::size_t bytes = sizeof(sample); '
+            f'dcl_owned_add(bytes, dcl_owned_dynamic_{sym_name(nt)}(sample), 1); return bytes; }}',
             "};",
         ])
 
@@ -840,9 +903,10 @@ def generate(packages: list[str], prefixes: list[Path], destination: Path) -> No
         ]
         for dep in sorted(pkg.dependencies):
             if dep == "action_msgs" and pkg.actions:
-                priv_deps.append("dclcpp_action_msgs_dcl")
+                priv_deps.append("dclcpp::action_msgs_dcl")
 
         cmake.extend([
+            f"if(NOT TARGET {alias})",
             f"find_package({name} CONFIG REQUIRED)",
             f"add_library({tgt} SHARED src/{name}_dcl.cpp)",
             f"add_library({alias} ALIAS {tgt})",
@@ -859,7 +923,7 @@ def generate(packages: list[str], prefixes: list[Path], destination: Path) -> No
             ")",
             f"target_compile_definitions({tgt} PRIVATE DCLCPP_PROVIDER_BUILDING_{name.upper()})",
             f"target_include_directories({tgt} PUBLIC",
-            f"    $<BUILD_INTERFACE:${{CMAKE_CURRENT_LIST_DIR}}/include>",
+            "    $<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/include>",
             "    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>",
             ")",
             f"target_link_libraries({tgt}",
@@ -876,6 +940,7 @@ def generate(packages: list[str], prefixes: list[Path], destination: Path) -> No
             f"install(DIRECTORY ${{CMAKE_CURRENT_LIST_DIR}}/include/{name}_dcl",
             "    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}",
             ")",
+            "endif()",
         ])
 
     (destination / "CMakeLists.txt").write_text("\n".join(cmake) + "\n")

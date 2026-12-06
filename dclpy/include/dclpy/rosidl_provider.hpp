@@ -168,17 +168,10 @@ struct MessageAdapter {
             return false;
         }
         try {
-            const auto* handle = Tag::support();
-            if (handle && handle->data) {
-                const auto* cbs = static_cast<const message_type_support_callbacks_t*>(handle->data);
-                if (cbs->get_serialized_size) {
-                    *bytes = static_cast<std::size_t>(
-                        cbs->get_serialized_size(const_cast<void*>(source))) + 4U;
-                    return true;
-                }
-            }
-            *bytes = sizeof(Sample);
+            *bytes = Tag::measure(*static_cast<const Sample*>(source));
             return true;
+        } catch (const std::length_error& ex) {
+            diagnostic(error, DclpyBindingErrorCodeV1::ResourceExhausted, ex.what());
         } catch (const std::exception& ex) {
             diagnostic(error, DclpyBindingErrorCodeV1::Internal, ex.what());
         } catch (...) {

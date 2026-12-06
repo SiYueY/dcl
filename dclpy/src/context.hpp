@@ -8,6 +8,7 @@
 
 #include "dmw/context.hpp"
 #include "entity.hpp"
+#include "owned_sample_budget.hpp"
 
 namespace dclpy {
 
@@ -16,8 +17,10 @@ Deadline deadline_from_timeout(std::optional<double> timeout);
 
 class NativeContext : public std::enable_shared_from_this<NativeContext> {
 public:
-    explicit NativeContext(const dmw::ContextOptions& options)
-    : admission_(std::make_shared<ContextAdmission>()),
+    explicit NativeContext(const dmw::ContextOptions& options,
+                           std::shared_ptr<OwnedSampleBudget> budget = {})
+    : sample_budget_(budget ? std::move(budget) : std::make_shared<OwnedSampleBudget>()),
+      admission_(std::make_shared<ContextAdmission>()),
       backing_(std::make_shared<EntityBacking<dmw::Context>>(
           admission_, unwrap(dmw::Context::create(options)))),
       control_(backing_->work()) {}
@@ -26,6 +29,8 @@ public:
         backing_->close();
         control_.reset();
     }
+
+    const std::shared_ptr<OwnedSampleBudget>& sample_budget() const noexcept { return sample_budget_; }
 
     const std::shared_ptr<ContextAdmission>& admission() const noexcept { return admission_; }
     OperationLease<dmw::Context> operation() { return backing_->operation(); }
@@ -98,6 +103,7 @@ public:
     }
 
 private:
+    std::shared_ptr<OwnedSampleBudget> sample_budget_;
     std::shared_ptr<ContextAdmission> admission_;
     std::shared_ptr<EntityBacking<dmw::Context>> backing_;
     WorkLease<dmw::Context> control_;

@@ -105,28 +105,33 @@ std::size_t OwnedSample::measure() const {
 
 OwnedSample OwnedSample::clone() const {
     if (!sample_) throw std::logic_error("Cannot clone a moved OwnedSample");
+    auto lease = OwnedSampleBudget::reserve(binding_->budget, measure(), kind_);
     DclpyBindingErrorV1 error{};
     auto* clone = binding_->binding->clone_sample(sample_, &error);
     if (!clone || error.code != DclpyBindingErrorCodeV1::None) {
         if (clone) binding_->binding->destroy_sample(clone);
         adapter_failure(error);
     }
-    return OwnedSample(binding_, clone);
+    return OwnedSample(binding_, clone, std::move(lease), kind_);
 }
 
-OwnedSample OwnedSample::freeze(std::shared_ptr<const MessageBindingHandle> handle, py::handle message) {
+OwnedSample OwnedSample::freeze(std::shared_ptr<const MessageBindingHandle> handle, py::handle message, PayloadClass kind) {
     check_gil();
     if (!handle->binding->is_instance(message.ptr()))
         throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::TypeMismatch, "Message has the wrong generated type"));
     auto* source = handle->binding->sample_ptr(message.ptr());
     if (!source) throw py::import_error("Message binding rejected its own instance");
     DclpyBindingErrorV1 error{};
+    std::size_t bytes = 0;
+    if (!handle->binding->measure_sample(source, &bytes, &error) ||
+        error.code != DclpyBindingErrorCodeV1::None) adapter_failure(error);
+    auto lease = OwnedSampleBudget::reserve(handle->budget, bytes, kind);
     auto* sample = handle->binding->clone_sample(source, &error);
     if (!sample || error.code != DclpyBindingErrorCodeV1::None) {
         if (sample) handle->binding->destroy_sample(sample);
         adapter_failure(error);
     }
-    return OwnedSample(std::move(handle), sample);
+    return OwnedSample(std::move(handle), sample, std::move(lease), kind);
 }
 
 py::object OwnedSample::materialize() const {
@@ -175,7 +180,7 @@ std::shared_ptr<const MessageBindingHandle> BindingRegistry::message(py::handle 
     retain_provider(type);
     const auto found = messages_.find(binding);
     if (found != messages_.end()) return found->second;
-    auto handle = std::make_shared<MessageBindingHandle>(MessageBindingHandle{binding, *binding->message_type()});
+    auto handle = std::make_shared<MessageBindingHandle>(MessageBindingHandle{binding, *binding->message_type(), budget_});
     messages_.emplace(binding, handle);
     return handle;
 }
@@ -300,7 +305,8 @@ void bind_type_support(py::module_& module) {
         .def("clone", &OwnedSample::clone, py::call_guard<py::gil_scoped_release>())
         .def("materialize", &OwnedSample::materialize);
     py::class_<BindingRegistry>(module, "_BindingRegistry")
-        .def(py::init<>()).def("message", &BindingRegistry::message)
+        .def(py::init<std::shared_ptr<OwnedSampleBudget>>(), py::arg("sample_budget") = nullptr)
+        .def("message", &BindingRegistry::message)
         .def("service", &BindingRegistry::service_handle)
         .def("validate_service", [](BindingRegistry& self, py::handle type) { (void)self.service(type); })
         .def("validate_action", [](BindingRegistry& self, py::handle type) { (void)self.action(type); })

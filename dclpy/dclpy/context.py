@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
+import struct
 import threading
 import time
 import weakref
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from enum import Enum, auto
+from types import MappingProxyType
 from typing import Any, Literal
 
 from . import _dclpy as _native
@@ -96,6 +99,43 @@ class ResourcePolicy:
     max_service_tasks_per_service: int = 8
     max_execute_tasks_per_server: int = 8
 
+    def __post_init__(self) -> None:
+        maximum = (1 << (8 * struct.calcsize("P"))) - 1
+        for item in fields(self):
+            if item.name == "tombstone_ttl_sec":
+                continue
+            value = getattr(self, item.name)
+            if type(value) is not int or not 0 < value <= maximum:
+                raise InvalidArgumentError(f"{item.name} must be a positive size_t integer")
+        ttl = self.tombstone_ttl_sec
+        if isinstance(ttl, bool) or not isinstance(ttl, (int, float)):
+            raise InvalidArgumentError("tombstone_ttl_sec must be finite and positive")
+        try:
+            ttl = float(ttl)
+        except OverflowError as error:
+            raise InvalidArgumentError("tombstone_ttl_sec is out of range") from error
+        if not math.isfinite(ttl) or ttl <= 0:
+            raise InvalidArgumentError("tombstone_ttl_sec must be finite and positive")
+        object.__setattr__(self, "tombstone_ttl_sec", ttl)
+        valid = (
+            self.reserved_goal_cancel_tickets < self.total_io_tickets
+            and self.reserved_cancel_tickets < self.reserved_goal_cancel_tickets
+            and self.reserved_cancel_operations == self.reserved_cancel_tickets
+            and self.reserved_cancel_operations < self.reserved_control_operations
+            and self.reserved_control_operations < self.max_pending_operations
+            and self.reserved_control_operations >= self.reserved_goal_cancel_tickets
+            and self.max_pending_operations_per_entity <= self.max_pending_operations
+            and self.max_sample_bytes <= self.max_owned_payload_bytes
+            and self.max_control_sample_bytes <= self.max_sample_bytes
+            and self.max_goal_storage_bytes_per_server <= self.max_goal_storage_bytes
+            and self.reserved_control_payload_bytes < self.max_owned_payload_bytes
+            and self.reserved_goal_cancel_tickets <= (
+                self.reserved_control_payload_bytes // self.max_control_sample_bytes
+            )
+        )
+        if not valid:
+            raise InvalidArgumentError("ResourcePolicy reserves and aggregate limits disagree")
+
 
 class Context:
     def __init__(
@@ -130,9 +170,17 @@ class Context:
         if native_limits is not None:
             options.native_limits = native_limits
         self._runtime_mode = runtime_mode
-        self._resource_policy = resource_policy if resource_policy is not None else ResourcePolicy()
-        self._native = _native._Context(options)
-        self._bindings = _native._BindingRegistry()
+        if resource_policy is not None and not isinstance(resource_policy, ResourcePolicy):
+            raise InvalidArgumentError("resource_policy must be a ResourcePolicy")
+        self._resource_policy = replace(resource_policy) if resource_policy is not None else ResourcePolicy()
+        policy = self._resource_policy
+        self._sample_budget = _native._OwnedSampleBudget(
+            policy.max_sample_bytes, policy.max_owned_payload_bytes,
+            policy.reserved_control_payload_bytes, policy.max_control_sample_bytes,
+            policy.reserved_cancel_tickets * policy.max_control_sample_bytes,
+        )
+        self._native = _native._Context(options, self._sample_budget)
+        self._bindings = _native._BindingRegistry(self._sample_budget)
         self._lock = threading.RLock()
         self._state = _State.OPEN
         self._owners = weakref.WeakSet()
@@ -217,7 +265,8 @@ class Context:
                     rejects=self._resource_rejects[k],
                     drops=self._resource_drops[k],
                 )
-        return out
+        out["owned_payload_bytes"] = ResourceCounter(*self._sample_budget.snapshot())
+        return MappingProxyType(out)
 
     def _get_dispatcher(self) -> Any:
         with self._lock:

@@ -2,11 +2,18 @@ import asyncio
 import threading
 
 import pytest
-
-from dclpy import ActionClient, ActionServer, Context, Node, AsyncIOExecutor, ExecutorState
 from dclpy.exceptions import DclpyTimeoutError, InvalidStateError
 from mfr3duo_msgs_dclpy.action import Move
 from std_msgs_dclpy.msg import String
+
+from dclpy import (
+    ActionClient,
+    ActionServer,
+    AsyncIOExecutor,
+    Context,
+    ExecutorState,
+    Node,
+)
 
 
 def test_repeated_dynamic_subscriptions_retire_node_and_executor_records():
@@ -16,15 +23,19 @@ def test_repeated_dynamic_subscriptions_retire_node_and_executor_records():
         executor = AsyncIOExecutor(context)
         executor.add_node(node)
         executor.start()
+        baseline_entities = set(node._entities)
+        baseline_records = set(executor._records)
         try:
             for _ in range(20):
                 subscriber = node.create_subscription(String, "/camera_switch_cleanup", lambda _: None, 1)
                 subscriber.close()
-                async with asyncio.timeout(2):
+                async def drive_with_deadline():
                     while subscriber in executor._records:
                         await asyncio.sleep(.01)
+                await asyncio.wait_for(drive_with_deadline(), 2)
                 assert subscriber.wait_closed(0)
-                assert not node._entities and not executor._records
+                assert node._entities == baseline_entities
+                assert set(executor._records) == baseline_records
                 assert subscriber._owner is None
         finally:
             await executor.shutdown_async(timeout=5)
@@ -53,10 +64,11 @@ def test_callback_owner_thread_and_managed_self_wait_rejected_before_mutation():
         executor.add_node(node)
         executor.start()
         try:
-            async with asyncio.timeout(5):
+            async def drive_with_deadline():
                 while not received.is_set():
                     await publisher.publish_async(String(data="owner loop"))
                     await asyncio.sleep(0.05)
+            await asyncio.wait_for(drive_with_deadline(), 5)
             assert callback_threads and set(callback_threads) == {threading.get_ident()}
             assert await executor.shutdown_async(timeout=5)
             assert executor._wait_thread.is_alive() is False
@@ -84,10 +96,11 @@ def test_shutdown_timeout_keeps_task_work_lease_and_one_shielded_drain():
         executor.add_node(node)
         executor.start()
         try:
-            async with asyncio.timeout(5):
+            async def drive_with_deadline():
                 while not started.is_set():
                     await publisher.publish_async(String(data="task"))
                     await asyncio.sleep(0.05)
+            await asyncio.wait_for(drive_with_deadline(), 5)
             subscriber.close()
             with pytest.raises(DclpyTimeoutError):
                 await executor.shutdown_async(timeout=0.02)
@@ -142,7 +155,7 @@ def test_callback_capacity_does_not_hold_ack_or_native_completion_progress():
         executor.add_node(node)
         executor.start()
         try:
-            async with asyncio.timeout(5):
+            async def drive_with_deadline():
                 while not matched.is_set():
                     await publisher.publish_async(String(data="discovery"))
                     await asyncio.sleep(0.05)
@@ -157,6 +170,7 @@ def test_callback_capacity_does_not_hold_ack_or_native_completion_progress():
                 release.set()
                 while len(messages) != 4:
                     await asyncio.sleep(0.01)
+            await asyncio.wait_for(drive_with_deadline(), 5)
             assert messages == ["one", "two", "three", "four"]
         finally:
             release.set()
