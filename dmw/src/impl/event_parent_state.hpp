@@ -3,7 +3,6 @@
 
 #include <atomic>
 #include <cstddef>
-#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -32,7 +31,6 @@ private:
         EventInfo info;
         std::uint64_t generation{0};
     };
-    enum class ListenerInstallState { Detached, Installing, Attached };
     class WriterListener;
     class ReaderListener;
 
@@ -48,8 +46,10 @@ public:
     EventParentState& operator=(const EventParentState&) = delete;
     ~EventParentState() noexcept;
 
-    Result<void> attach(eprosima::fastdds::dds::DataWriter& writer);
-    Result<void> attach(eprosima::fastdds::dds::DataReader& reader);
+    // Called once while constructing an unpublished endpoint. The returned
+    // listener is installed atomically with native creation and never replaced.
+    eprosima::fastdds::dds::DataWriterListener* prepare_writer_listener();
+    eprosima::fastdds::dds::DataReaderListener* prepare_reader_listener();
     std::uint64_t register_event(EventType type, const std::shared_ptr<GuardConditionState>& event);
     void unregister_event(std::uint64_t registration_id) noexcept;
     std::size_t event_registration_count() const noexcept;
@@ -59,10 +59,9 @@ public:
         EventType type, std::uint64_t observed, GuardConditionState& event) noexcept;
     bool is_exhausted() const noexcept { return exhausted_.load(std::memory_order_acquire); }
     void update(EventType type, EventInfo info) noexcept;
-    /// Called after the owning DDS endpoint has detached its listener and
-    /// before the endpoint is deleted.
+    /// Close admission and drain before and after confirmed native deletion.
     void drain_listeners() noexcept;
-    /// Transfers listeners whose DDS detach could not be confirmed to the
+    /// Transfers listeners whose native deletion could not be confirmed to the
     /// process quarantine.  Their weak source then expires safely while DDS
     /// retains the raw listener binding in a Context-owned endpoint.
     void quarantine_listeners() noexcept;
@@ -93,9 +92,6 @@ private:
     std::vector<EventRecord> events;
     std::uint64_t next_event_registration_id_{1};
     std::atomic<bool> exhausted_{false};
-    std::condition_variable_any listener_cv_;
-    ListenerInstallState writer_listener_state_{ListenerInstallState::Detached};
-    ListenerInstallState reader_listener_state_{ListenerInstallState::Detached};
     std::unique_ptr<WriterListener> writer_listener_;
     std::unique_ptr<ReaderListener> reader_listener_;
 };

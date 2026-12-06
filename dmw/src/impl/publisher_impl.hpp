@@ -17,12 +17,13 @@ public:
     Impl(
         std::shared_ptr<impl::Context> context, eprosima::fastdds::dds::DataWriter* writer,
         std::string topic_name, MessageType type, impl::Topic topic,
-        impl::LocalEndpointRegistration metadata)
+        impl::LocalEndpointRegistration metadata,
+        std::shared_ptr<impl::EventParentState> event_parent)
     : context_(std::move(context)),
       writer_(writer),
       topic_name_(std::move(topic_name)),
       type_(std::move(type)),
-      event_parent_(std::make_shared<impl::EventParentState>(context_)),
+      event_parent_(std::move(event_parent)),
       topic_(std::move(topic)),
       metadata_(std::move(metadata)) {}
     ~Impl() noexcept;

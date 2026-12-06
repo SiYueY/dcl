@@ -9,18 +9,22 @@
 namespace dmw::impl {
 
 /// Cleanup runs outside ordinary DMW locks. A fault preserves the entire
-/// native root; callers also transfer any listener whose detach is uncertain.
+/// native root and fixed listener owner. A setter is not a lifetime barrier:
+/// stop DCL admission before delete, retain backing through the official delete
+/// result, and finish the DCL barrier before releasing the listener.
 template <class Drain>
-bool release_writer(
-    Context& context, eprosima::fastdds::dds::DataWriter* writer, Drain&& drain) noexcept {
-    if (writer == nullptr) return true;
-    if (context.has_native_fault()) return false;
+bool release_writer(Context &context, eprosima::fastdds::dds::DataWriter *writer,
+                    Drain &&drain) noexcept {
+    if (writer == nullptr)
+        return true;
     try {
-        if (writer->set_listener(nullptr) == eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK) {
+        drain();
+        if (context.has_native_fault())
+            return false;
+        if (context.publisher()->delete_datawriter(writer) ==
+            eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK) {
             drain();
-            if (context.publisher()->delete_datawriter(writer) ==
-                eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK)
-                return true;
+            return true;
         }
     } catch (...) {
     }
@@ -29,16 +33,18 @@ bool release_writer(
 }
 
 template <class Drain>
-bool release_reader(
-    Context& context, eprosima::fastdds::dds::DataReader* reader, Drain&& drain) noexcept {
-    if (reader == nullptr) return true;
-    if (context.has_native_fault()) return false;
+bool release_reader(Context &context, eprosima::fastdds::dds::DataReader *reader,
+                    Drain &&drain) noexcept {
+    if (reader == nullptr)
+        return true;
     try {
-        if (reader->set_listener(nullptr) == eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK) {
+        drain();
+        if (context.has_native_fault())
+            return false;
+        if (context.subscriber()->delete_datareader(reader) ==
+            eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK) {
             drain();
-            if (context.subscriber()->delete_datareader(reader) ==
-                eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK)
-                return true;
+            return true;
         }
     } catch (...) {
     }
@@ -46,6 +52,6 @@ bool release_reader(
     return false;
 }
 
-}  // namespace dmw::impl
+} // namespace dmw::impl
 
-#endif  // DMW_IMPL__NATIVE_ENDPOINT_CLEANUP_HPP_
+#endif // DMW_IMPL__NATIVE_ENDPOINT_CLEANUP_HPP_

@@ -52,30 +52,9 @@ public:
     ~ParticipantCreationGuard() noexcept {
         if (participant_ == nullptr) return;
 
-        bool listener_detached = false;
-        try {
-            listener_detached = participant_->set_listener(nullptr) ==
-                                eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK;
-            if (listener_detached && listener_ != nullptr && *listener_) {
-                (*listener_)->close_and_drain();
-            }
-        } catch (...) {
-            listener_detached = false;
-        }
-
-        if (!listener_detached) {
-            // An unconfirmed detach can leave callbacks entering the listener.
-            // Retain its participant and backing without attempting native
-            // deletion, just as the normal Context teardown does.
-            if (listener_ != nullptr) {
-                impl::ProcessLifetime::instance().retain_participant(
-                    std::move(*reservation_), participant_, std::move(*listener_));
-            } else {
-                impl::ProcessLifetime::instance().retain_participant(
-                    std::move(*reservation_), participant_);
-            }
-            return;
-        }
+        // Fixed ownership covers callbacks through confirmed native deletion.
+        // Closing DCL admission never relies on native set_listener semantics.
+        if (listener_ != nullptr && *listener_) (*listener_)->close_and_drain();
 
         bool deleted = false;
         try {
@@ -88,9 +67,11 @@ public:
         } catch (...) {
             deleted = false;
         }
+        if (listener_ != nullptr && *listener_) (*listener_)->close_and_drain();
         if (!deleted) {
             impl::ProcessLifetime::instance().retain_participant(
-                std::move(*reservation_), participant_);
+                std::move(*reservation_), participant_,
+                listener_ != nullptr ? std::move(*listener_) : nullptr);
         }
     }
 
@@ -112,6 +93,22 @@ private:
 }  // namespace
 
 namespace impl {
+
+ContextCallbackGuard::ContextCallbackGuard(Context* owner) noexcept {
+    if (owner == nullptr) {
+        admitted_ = true;
+        return;
+    }
+    std::lock_guard lock(owner->operation_mutex_);
+    if (owner->is_shutdown()) return;
+    ++owner->active_operations_;
+    owner_ = owner;
+    admitted_ = true;
+}
+
+ContextCallbackGuard::~ContextCallbackGuard() noexcept {
+    if (owner_) owner_->retire_operation();
+}
 
 Context::Context(
     eprosima::fastdds::dds::DomainParticipantFactory* factory,
@@ -196,27 +193,7 @@ void Context::finalize_native() noexcept {
             subscriber_ = nullptr;
             return;
         }
-        bool listener_safe_to_destroy = participant_listener_ == nullptr;
-        if (participant_listener_) {
-            try {
-                listener_safe_to_destroy = participant_->set_listener(nullptr) ==
-                                           eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK;
-            } catch (...) {
-                listener_safe_to_destroy = false;
-            }
-            if (listener_safe_to_destroy) participant_listener_->close_and_drain();
-        }
-        if (!listener_safe_to_destroy) {
-            // An unconfirmed detach leaves Fast DDS free to enter the
-            // listener.  Do not attempt contained-entity or participant
-            // deletion in that context: retain both at the process barrier.
-            ProcessLifetime::instance().retain_participant(
-                std::move(root_reservation_), participant_, std::move(participant_listener_), this);
-            participant_ = nullptr;
-            publisher_ = nullptr;
-            subscriber_ = nullptr;
-            return;
-        }
+        if (participant_listener_) participant_listener_->close_and_drain();
         bool deleted = false;
         try {
             const auto contained = participant_->delete_contained_entities();
@@ -226,6 +203,7 @@ void Context::finalize_native() noexcept {
             }
         } catch (...) {
         }
+        if (participant_listener_) participant_listener_->close_and_drain();
         if (!deleted) {
             ProcessLifetime::instance().retain_participant(
                 std::move(root_reservation_), participant_, std::move(participant_listener_), this);

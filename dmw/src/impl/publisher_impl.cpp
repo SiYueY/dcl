@@ -150,8 +150,6 @@ Result<std::unique_ptr<Event>> Publisher::Impl::create_event(EventType type) {
             Error(ErrorCode::ParentDestroyed, "Publisher is destroyed"));
     }
     auto wait_state = std::make_shared<GuardConditionState>(context_);
-    auto attached = event_parent_->attach(*writer_);
-    if (!attached) return Result<std::unique_ptr<Event>>::failure(std::move(attached.error()));
     const auto cursor = event_parent_->snapshot(type);
     const auto registration_id = event_parent_->register_event(type, wait_state);
     if (registration_id == 0) {

@@ -152,6 +152,8 @@ public:
         const auto callback = callbacks_.enter();
         if (!callback) return;
         if (const auto source = source_.lock()) {
+            const ContextCallbackGuard operation(source->context.get());
+            if (!operation) return;
             source->update(
                 EventType::OfferedDeadlineMissed,
                 DeadlineMissedInfo{
@@ -166,6 +168,8 @@ public:
         const auto callback = callbacks_.enter();
         if (!callback) return;
         if (const auto source = source_.lock()) {
+            const ContextCallbackGuard operation(source->context.get());
+            if (!operation) return;
             source->update(
                 EventType::OfferedIncompatibleQos,
                 IncompatibleQosInfo{
@@ -181,6 +185,8 @@ public:
         const auto callback = callbacks_.enter();
         if (!callback) return;
         if (const auto source = source_.lock()) {
+            const ContextCallbackGuard operation(source->context.get());
+            if (!operation) return;
             source->update(
                 EventType::LivelinessLost,
                 LivelinessLostInfo{
@@ -208,6 +214,8 @@ public:
         const auto callback = callbacks_.enter();
         if (!callback) return;
         if (const auto source = source_.lock()) {
+            const ContextCallbackGuard operation(source->context.get());
+            if (!operation) return;
             source->update(
                 EventType::RequestedDeadlineMissed,
                 DeadlineMissedInfo{
@@ -222,6 +230,8 @@ public:
         const auto callback = callbacks_.enter();
         if (!callback) return;
         if (const auto source = source_.lock()) {
+            const ContextCallbackGuard operation(source->context.get());
+            if (!operation) return;
             source->update(
                 EventType::LivelinessChanged,
                 LivelinessChangedInfo{
@@ -238,6 +248,8 @@ public:
         const auto callback = callbacks_.enter();
         if (!callback) return;
         if (const auto source = source_.lock()) {
+            const ContextCallbackGuard operation(source->context.get());
+            if (!operation) return;
             source->update(
                 EventType::RequestedIncompatibleQos,
                 IncompatibleQosInfo{
@@ -253,6 +265,8 @@ public:
         const auto callback = callbacks_.enter();
         if (!callback) return;
         if (const auto source = source_.lock()) {
+            const ContextCallbackGuard operation(source->context.get());
+            if (!operation) return;
             source->update(
                 EventType::MessageLost,
                 MessageLostInfo{
@@ -287,98 +301,14 @@ void EventParentState::quarantine_listeners() noexcept {
     }
 }
 
-Result<void> EventParentState::attach(eprosima::fastdds::dds::DataWriter& writer) {
-    WriterListener* listener = nullptr;
-    {
-        std::unique_lock lock(mutex);
-        listener_cv_.wait(
-            lock, [this] { return writer_listener_state_ != ListenerInstallState::Installing; });
-        if (writer_listener_state_ == ListenerInstallState::Attached) {
-            return Result<void>::success();
-        }
-        writer_listener_state_ = ListenerInstallState::Installing;
-        try {
-            writer_listener_ = std::make_unique<WriterListener>(weak_from_this());
-            listener = writer_listener_.get();
-        } catch (...) {
-            writer_listener_state_ = ListenerInstallState::Detached;
-            lock.unlock();
-            listener_cv_.notify_all();
-            throw;
-        }
-    }
-
-    eprosima::fastrtps::types::ReturnCode_t result;
-    try {
-        result = writer.set_listener(listener);
-    } catch (...) {
-        std::lock_guard lock(mutex);
-        writer_listener_.reset();
-        writer_listener_state_ = ListenerInstallState::Detached;
-        listener_cv_.notify_all();
-        throw;
-    }
-    {
-        std::lock_guard lock(mutex);
-        if (result == eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK) {
-            writer_listener_state_ = ListenerInstallState::Attached;
-        } else {
-            writer_listener_.reset();
-            writer_listener_state_ = ListenerInstallState::Detached;
-        }
-    }
-    listener_cv_.notify_all();
-    if (result != eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK) {
-        return Result<void>::failure(to_error(result, "Fast DDS failed to set a writer listener"));
-    }
-    return Result<void>::success();
+eprosima::fastdds::dds::DataWriterListener* EventParentState::prepare_writer_listener() {
+    writer_listener_ = std::make_unique<WriterListener>(weak_from_this());
+    return writer_listener_.get();
 }
 
-Result<void> EventParentState::attach(eprosima::fastdds::dds::DataReader& reader) {
-    ReaderListener* listener = nullptr;
-    {
-        std::unique_lock lock(mutex);
-        listener_cv_.wait(
-            lock, [this] { return reader_listener_state_ != ListenerInstallState::Installing; });
-        if (reader_listener_state_ == ListenerInstallState::Attached) {
-            return Result<void>::success();
-        }
-        reader_listener_state_ = ListenerInstallState::Installing;
-        try {
-            reader_listener_ = std::make_unique<ReaderListener>(weak_from_this());
-            listener = reader_listener_.get();
-        } catch (...) {
-            reader_listener_state_ = ListenerInstallState::Detached;
-            lock.unlock();
-            listener_cv_.notify_all();
-            throw;
-        }
-    }
-
-    eprosima::fastrtps::types::ReturnCode_t result;
-    try {
-        result = reader.set_listener(listener);
-    } catch (...) {
-        std::lock_guard lock(mutex);
-        reader_listener_.reset();
-        reader_listener_state_ = ListenerInstallState::Detached;
-        listener_cv_.notify_all();
-        throw;
-    }
-    {
-        std::lock_guard lock(mutex);
-        if (result == eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK) {
-            reader_listener_state_ = ListenerInstallState::Attached;
-        } else {
-            reader_listener_.reset();
-            reader_listener_state_ = ListenerInstallState::Detached;
-        }
-    }
-    listener_cv_.notify_all();
-    if (result != eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK) {
-        return Result<void>::failure(to_error(result, "Fast DDS failed to set a reader listener"));
-    }
-    return Result<void>::success();
+eprosima::fastdds::dds::DataReaderListener* EventParentState::prepare_reader_listener() {
+    reader_listener_ = std::make_unique<ReaderListener>(weak_from_this());
+    return reader_listener_.get();
 }
 
 std::uint64_t EventParentState::register_event(

@@ -99,8 +99,8 @@ class GraphMetadataListener final : public eprosima::fastdds::dds::DataReaderLis
 public:
     GraphMetadataListener(
         std::weak_ptr<DiscoveryGraph> graph, eprosima::fastrtps::rtps::GuidPrefix_t local_prefix,
-        std::function<void()> on_data) noexcept
-    : graph_(std::move(graph)), local_prefix_(local_prefix), on_data_(std::move(on_data)) {}
+        std::function<void()> on_data, Context* owner) noexcept
+    : graph_(std::move(graph)), local_prefix_(local_prefix), on_data_(std::move(on_data)), owner_(owner) {}
 
     void activate() noexcept { active_.store(true, std::memory_order_release); }
 
@@ -115,8 +115,14 @@ public:
         (void)reader;
         if (!enter_callback()) return;
         CallbackGuard guard(*this);
+        const ContextCallbackGuard operation(owner_);
+        if (!operation) return;
         if (!active_.load(std::memory_order_acquire)) return;
-        if (on_data_) on_data_();
+        try {
+            if (on_data_) on_data_();
+        } catch (...) {
+            if (const auto graph = graph_.lock()) graph->unavailable();
+        }
     }
 
     /// A TransientLocal peer snapshot is delivered as historical data when the
@@ -128,9 +134,15 @@ public:
         if (status.current_count_change <= 0) return;
         if (!enter_callback()) return;
         CallbackGuard guard(*this);
+        const ContextCallbackGuard operation(owner_);
+        if (!operation) return;
         if (!active_.load(std::memory_order_acquire)) return;
         (void)reader;
-        if (on_data_) on_data_();
+        try {
+            if (on_data_) on_data_();
+        } catch (...) {
+            if (const auto graph = graph_.lock()) graph->unavailable();
+        }
     }
 
     /// Wait until every callback that entered before this call has returned.
@@ -222,6 +234,7 @@ private:
     std::weak_ptr<DiscoveryGraph> graph_;
     eprosima::fastrtps::rtps::GuidPrefix_t local_prefix_;
     std::function<void()> on_data_;
+    Context* owner_;
     std::atomic<bool> active_{false};
     std::mutex mutex_;
     std::condition_variable cv_;
@@ -326,7 +339,7 @@ Result<std::shared_ptr<GraphMetadataTransport>> GraphMetadataTransport::create(
     transport->listener_ = std::make_unique<GraphMetadataListener>(
         graph, participant_guid.guidPrefix, [weak_transport] {
             if (const auto transport = weak_transport.lock()) transport->ingest_from_listener();
-        });
+        }, &context);
     transport->listener_->activate();
 
     auto device_writer_qos = context.writer_qos(metadata_type.value(), writer_qos);
@@ -350,19 +363,16 @@ Result<std::shared_ptr<GraphMetadataTransport>> GraphMetadataTransport::create(
     }
     transport->writer_ = writer;
     auto* reader = create_native_endpoint(context, [&] {
-        return context.subscriber()->create_datareader(transport->topic_.get(), device_reader_qos.value());
+        return context.subscriber()->create_datareader(
+            transport->topic_.get(), device_reader_qos.value(), transport->listener_.get());
+    }, [&]() noexcept {
+        ProcessLifetime::instance().retain_reader_listener(std::move(transport->listener_));
     });
     if (reader == nullptr) {
         return Result<std::shared_ptr<GraphMetadataTransport>>::failure(
             Error(ErrorCode::DDSError, "Fast DDS failed to create graph metadata reader"));
     }
     transport->reader_ = reader;
-    const auto attached =
-        reader->set_listener(transport->listener_.get(), eprosima::fastdds::dds::StatusMask::all());
-    if (attached != eprosima::fastrtps::types::ReturnCode_t::RETCODE_OK) {
-        return Result<std::shared_ptr<GraphMetadataTransport>>::failure(
-            Error(ErrorCode::DDSError, "Fast DDS rejected the graph metadata listener"));
-    }
     GraphMetadataTransport* raw_transport = transport.get();
     transport->publish_owner_ = std::make_unique<MetadataPublishOwner>(
         [raw_transport](std::uint64_t requested_revision) noexcept {
@@ -390,8 +400,11 @@ void GraphMetadataTransport::close() noexcept {
     if (context_ == nullptr) return;
     const auto cleanup = context_->acquire_cleanup();
     if (listener_) listener_->close_and_drain();
-    std::lock_guard publish_lock(publish_mutex_);
-    std::lock_guard ingest_lock(ingest_mutex_);
+    {
+        // Drain already admitted application-side work, then drop the business
+        // locks before native deletion. New work observes closed_ under them.
+        std::scoped_lock operations(publish_mutex_, ingest_mutex_);
+    }
     if (!release_reader(*context_, reader_, [this] {
             if (listener_) listener_->close_and_drain();
         })) {

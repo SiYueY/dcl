@@ -132,7 +132,8 @@ int main(int argc, char** argv) {
         context.value().reset();
         const unsigned expected =
             role == "client_reader" ? 3
-                                    : (role == "client_writer" || role == "server_writer" ? 1 : 0);
+                                    : (role == "client_writer" || role == "server_writer" || role == "publisher" ? 1
+                                       : (role == "subscriber" ? 2 : 0));
         assert(dmw_test_probe_creation_listeners() == expected);
     }
     auto rejected = dmw::Context::create(options);

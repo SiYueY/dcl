@@ -103,8 +103,27 @@ int main(int argc, char** argv) {
     });
     entered.wait();
     dmw_test_fault_mode(mode);
+    if (operation == 9 || operation == 10) {
+        // These retired setter-failure modes now perform a real native delete.
+        // Its participant lock may wait for the serializer; don't intentionally
+        // hold that serializer until after deletion on the same test thread.
+        barrier->resume.set_value();
+        assert(pending_write.get());
+    }
     writer.reset();
     reader.reset();
+    if (operation == 9 || operation == 10) {
+        // These modes break set_listener; fixed owner teardown must not call it
+        // or fault the independent write that was already admitted.
+        assert(dmw_test_child_fault_calls() == 0);
+        assert(!context.value()->shutdown_info().first_error);
+        held_writer.value().reset();
+        node.value().reset();
+        assert(context.value()->shutdown());
+        assert(context.value()->finalize());
+        assert(dmw_test_child_fault_calls() == 0);
+        return EXIT_SUCCESS;
+    }
     assert(dmw_test_child_fault_calls() == 1);
     auto outcome = context.value()->shutdown_info();
     assert(outcome.state == dmw::ShutdownState::ShuttingDown);

@@ -152,6 +152,7 @@ public:
     std::uint64_t register_shutdown_callback(std::function<void()> callback);
     void unregister_shutdown_callback(std::uint64_t id) noexcept;
     void adopt_discovery_listener(std::unique_ptr<DiscoveryListener> listener) noexcept {
+        listener->bind_owner(this);
         participant_listener_ = std::move(listener);
     }
 
@@ -175,6 +176,7 @@ public:
         const MessageType& type, const std::string& dds_topic_name, const Qos& qos);
 
 private:
+    friend class ContextCallbackGuard;
     friend class Topic;
     friend class TypeRegistration;
     friend class EntityReservation;

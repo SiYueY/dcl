@@ -187,11 +187,8 @@ private:
     bool require_node_association_{false};
 };
 
-/// Keeps a DDS listener alive until every callback that entered before its
-/// removal has returned.  Fast DDS does not make endpoint deletion a
-/// substitute for draining user callbacks, so endpoint owners call
-/// close_and_drain() after set_listener(nullptr) and before deleting the DDS
-/// endpoint.
+/// Fixed listener admission: close and drain before native delete, then finish
+/// the barrier while backing is still retained after confirmed deletion.
 class CallbackInFlightGate {
 public:
     class Guard {
@@ -245,14 +242,16 @@ private:
 class RequestWriterListener final : public eprosima::fastdds::dds::DataWriterListener,
                                     public RetainedListener {
 public:
-    explicit RequestWriterListener(std::weak_ptr<RequestState> state) noexcept
-    : state_(std::move(state)) {}
+    explicit RequestWriterListener(std::weak_ptr<RequestState> state, Context* owner) noexcept
+    : state_(std::move(state)), owner_(owner) {}
 
     void on_publication_matched(
         eprosima::fastdds::dds::DataWriter*,
         const eprosima::fastdds::dds::PublicationMatchedStatus& status) override {
         const auto callback = callbacks_.enter();
         if (!callback) return;
+        const ContextCallbackGuard operation(owner_);
+        if (!operation) return;
         if (const auto state = state_.lock()) {
             try {
                 state->observe_request_reader(
@@ -267,6 +266,7 @@ public:
 
 private:
     std::weak_ptr<RequestState> state_;
+    Context* owner_;
     CallbackInFlightGate callbacks_;
 };
 

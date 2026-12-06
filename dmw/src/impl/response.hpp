@@ -11,14 +11,16 @@ namespace impl {
 class ResponseReaderListener final : public eprosima::fastdds::dds::DataReaderListener,
                                      public RetainedListener {
 public:
-    explicit ResponseReaderListener(std::weak_ptr<RequestState> state) noexcept
-    : state_(std::move(state)) {}
+    explicit ResponseReaderListener(std::weak_ptr<RequestState> state, Context* owner) noexcept
+    : state_(std::move(state)), owner_(owner) {}
 
     void on_subscription_matched(
         eprosima::fastdds::dds::DataReader*,
         const eprosima::fastdds::dds::SubscriptionMatchedStatus& status) override {
         const auto callback = callbacks_.enter();
         if (!callback) return;
+        const ContextCallbackGuard operation(owner_);
+        if (!operation) return;
         if (const auto state = state_.lock()) {
             try {
                 state->observe_response_writer(
@@ -33,6 +35,7 @@ public:
 
 private:
     std::weak_ptr<RequestState> state_;
+    Context* owner_;
     CallbackInFlightGate callbacks_;
 };
 
@@ -178,14 +181,16 @@ private:
 class ResponseWriterListener final : public eprosima::fastdds::dds::DataWriterListener,
                                      public RetainedListener {
 public:
-    explicit ResponseWriterListener(std::weak_ptr<ResponseState> state) noexcept
-    : state_(std::move(state)) {}
+    explicit ResponseWriterListener(std::weak_ptr<ResponseState> state, Context* owner) noexcept
+    : state_(std::move(state)), owner_(owner) {}
 
     void on_publication_matched(
         eprosima::fastdds::dds::DataWriter*,
         const eprosima::fastdds::dds::PublicationMatchedStatus& status) override {
         const auto callback = callbacks_.enter();
         if (!callback) return;
+        const ContextCallbackGuard operation(owner_);
+        if (!operation) return;
         if (const auto state = state_.lock()) {
             try {
                 state->observe_reader(status.last_subscription_handle, status.current_count_change);
@@ -199,6 +204,7 @@ public:
 
 private:
     std::weak_ptr<ResponseState> state_;
+    Context* owner_;
     CallbackInFlightGate callbacks_;
 };
 

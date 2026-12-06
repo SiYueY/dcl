@@ -212,6 +212,8 @@ install(
 )
 
 if(BUILD_TESTING)
+    # Internal tests include profile-dependent implementation headers.
+    add_compile_definitions(DMW_RMW_GID_SIZE=${dmw_rmw_gid_size})
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         add_compile_options(-UNDEBUG)
     endif()
@@ -391,6 +393,12 @@ if(BUILD_TESTING)
     target_link_libraries(dmw_temporary_sample_test PRIVATE dmw::fastdds_binding)
     add_test(NAME dmw.temporary_sample COMMAND dmw_temporary_sample_test)
     set_tests_properties(dmw.temporary_sample PROPERTIES LABELS "unit")
+
+    add_executable(dmw_listener_barrier_test test/listener_barrier_test.cpp)
+    target_include_directories(dmw_listener_barrier_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(dmw_listener_barrier_test PRIVATE dmw::dmw)
+    add_test(NAME dmw.listener_barrier COMMAND dmw_listener_barrier_test)
+    set_tests_properties(dmw.listener_barrier PROPERTIES LABELS "unit;lifecycle" TIMEOUT 15)
 
     add_executable(dmw_event_parent_state_test test/event_parent_state_test.cpp)
     target_include_directories(dmw_event_parent_state_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

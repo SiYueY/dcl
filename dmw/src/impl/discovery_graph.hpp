@@ -23,6 +23,7 @@
 #include "dmw/qos.hpp"
 #include "dmw/type_identity.hpp"
 #include "impl/graph_metadata.hpp"
+#include "impl/context_callback.hpp"
 #include "impl/lock_rank.hpp"
 #include "impl/native_type_identity.hpp"
 #include "impl/qos.hpp"
@@ -847,6 +848,14 @@ public:
     // listener callback thread is outside DMW's mutex/condition-variable
     // synchronization domain.
     void activate() noexcept { active_.store(true, std::memory_order_release); }
+    void bind_owner(Context* owner) noexcept {
+        // Finish pre-Context construction callbacks before publishing the owner.
+        active_.store(false, std::memory_order_release);
+        std::unique_lock lock(mutex_);
+        cv_.wait(lock, [&] { return in_flight_ == 0; });
+        owner_ = owner;
+        active_.store(true, std::memory_order_release);
+    }
     void close_and_drain() noexcept {
         active_.store(false, std::memory_order_release);
         std::unique_lock lock(mutex_);
@@ -870,68 +879,65 @@ public:
     void on_subscriber_discovery(
         eprosima::fastdds::dds::DomainParticipant*,
         eprosima::fastrtps::rtps::ReaderDiscoveryInfo&& info) override {
-        const auto type_name = info.info.typeName().to_string();
-        TypeIdentity identity;
-        const eprosima::fastrtps::types::TypeInformation* raw_info = nullptr;
-        if (info.info.has_type_information()) {
-            raw_info = &info.info.type_information().type_information;
-            identity = capture_discovered_type_identity(*raw_info, type_name);
-        } else if (!type_name.empty()) {
-            identity = TypeIdentityAccess::create(type_name, {}, {});
-        }
-        auto partitions = info.info.m_qos.m_partition.names();
-        endpoint(
-            info.info.guid(), EndpointKind::Reader, info.info.topicName().to_string(), type_name,
-            discovery_qos_or_unknown(info.info.m_qos),
-            info.status == eprosima::fastrtps::rtps::ReaderDiscoveryInfo::REMOVED_READER,
-            std::move(identity), std::move(partitions));
+        guard([&](DiscoveryGraph& graph) {
+            const auto type_name = info.info.typeName().to_string();
+            auto identity = info.info.has_type_information()
+                ? capture_discovered_type_identity(
+                      info.info.type_information().type_information, type_name)
+                : TypeIdentityAccess::create(type_name, {}, {});
+            graph.apply_endpoint(
+                info.info.guid(), EndpointKind::Reader, info.info.topicName().to_string(), type_name,
+                info.status == eprosima::fastrtps::rtps::ReaderDiscoveryInfo::REMOVED_READER
+                    ? DiscoveryChange::Removed : DiscoveryChange::Added,
+                discovery_qos_or_unknown(info.info.m_qos), std::move(identity),
+                info.info.m_qos.m_partition.names());
+        });
     }
     void on_publisher_discovery(
         eprosima::fastdds::dds::DomainParticipant*,
         eprosima::fastrtps::rtps::WriterDiscoveryInfo&& info) override {
-        const auto type_name = info.info.typeName().to_string();
-        TypeIdentity identity;
-        const eprosima::fastrtps::types::TypeInformation* raw_info = nullptr;
-        if (info.info.has_type_information()) {
-            raw_info = &info.info.type_information().type_information;
-            identity = capture_discovered_type_identity(*raw_info, type_name);
-        } else if (!type_name.empty()) {
-            identity = TypeIdentityAccess::create(type_name, {}, {});
-        }
-        auto partitions = info.info.m_qos.m_partition.names();
-        endpoint(
-            info.info.guid(), EndpointKind::Writer, info.info.topicName().to_string(), type_name,
-            discovery_qos_or_unknown(info.info.m_qos),
-            info.status == eprosima::fastrtps::rtps::WriterDiscoveryInfo::REMOVED_WRITER,
-            std::move(identity), std::move(partitions));
+        guard([&](DiscoveryGraph& graph) {
+            const auto type_name = info.info.typeName().to_string();
+            auto identity = info.info.has_type_information()
+                ? capture_discovered_type_identity(
+                      info.info.type_information().type_information, type_name)
+                : TypeIdentityAccess::create(type_name, {}, {});
+            graph.apply_endpoint(
+                info.info.guid(), EndpointKind::Writer, info.info.topicName().to_string(), type_name,
+                info.status == eprosima::fastrtps::rtps::WriterDiscoveryInfo::REMOVED_WRITER
+                    ? DiscoveryChange::Removed : DiscoveryChange::Added,
+                discovery_qos_or_unknown(info.info.m_qos), std::move(identity),
+                info.info.m_qos.m_partition.names());
+        });
     }
 
 private:
     template <class F>
     void guard(F&& callback) noexcept {
         if (!active_.load(std::memory_order_acquire)) return;
+        Context* owner;
         {
             std::lock_guard lock(mutex_);
             if (!accepting_) return;
             ++in_flight_;
+            owner = owner_;
         }
-        if (auto graph = graph_.lock()) callback(*graph);
+        const ContextCallbackGuard operation(owner);
+        if (operation) {
+            if (auto graph = graph_.lock()) {
+                try {
+                    callback(*graph);
+                } catch (...) {
+                    graph->unavailable();
+                }
+            }
+        }
         {
             std::lock_guard lock(mutex_);
             if (--in_flight_ == 0) cv_.notify_all();
         }
     }
-    void endpoint(
-        const eprosima::fastrtps::rtps::GUID_t& guid, EndpointKind kind, std::string topic,
-        std::string type, Qos qos, bool removed, TypeIdentity identity,
-        std::vector<std::string> partitions) noexcept {
-        guard([&](DiscoveryGraph& graph) {
-            graph.apply_endpoint(
-                guid, kind, std::move(topic), std::move(type),
-                removed ? DiscoveryChange::Removed : DiscoveryChange::Added, std::move(qos),
-                std::move(identity), std::move(partitions));
-        });
-    }
+    Context* owner_{nullptr};
     std::weak_ptr<DiscoveryGraph> graph_;
     std::atomic<bool> active_{false};
     RankedMutex<LockRank::ListenerState> mutex_;

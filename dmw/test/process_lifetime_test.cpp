@@ -14,7 +14,10 @@ thread_local bool reject_allocation = false;
 struct CommitValue {
     explicit CommitValue(int input) : value(input) {}
     CommitValue(const CommitValue& other) {
-        auto staged = std::make_unique<int>(other.value);
+        // A direct allocation-function call cannot be elided like a new
+        // expression in optimized Release builds, so the fault is real.
+        auto* storage = ::operator new(sizeof(int));
+        auto staged = std::unique_ptr<int>(new (storage) int(other.value));
         value = *staged;
     }
     friend void swap(CommitValue& left, CommitValue& right) noexcept {
