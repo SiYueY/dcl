@@ -175,9 +175,9 @@ def test_action_full_protocol_lane_feedback_reject_cancel_and_abort():
 
             # 3. Cancelable goal
             gid = uuid.uuid4()
-            pending_cancelable = client.send_goal_async(Fibonacci.Goal(order=99), goal_id=gid)
+            pending_cancelable = client.send_goal_async(Fibonacci.Goal(order=99), goal_id=gid.bytes)
             with pytest.raises(InvalidArgumentError):
-                client.send_goal_async(Fibonacci.Goal(order=99), goal_id=gid)
+                client.send_goal_async(Fibonacci.Goal(order=99), goal_id=gid.bytes)
             gh_can = await asyncio.wait_for(pending_cancelable, 5.0)
             assert gh_can.accepted
             cancel_resp = await asyncio.wait_for(gh_can.cancel_goal_async(), 5.0)

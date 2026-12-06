@@ -8,10 +8,11 @@ import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, Generic, NoReturn, TypeVar
 
 from . import _dclpy as _native
 from ._entity import Entity
+from ._protocols import CancelGoalResponse, GetResultResponse
 from ._time import _timeout
 from .exceptions import (
     ContextShutdownError,
@@ -21,8 +22,12 @@ from .exceptions import (
     InvalidStateError,
     ResourceExhaustedError,
 )
+from .future import Future
 
 _LOGGER = logging.getLogger(__name__)
+_G = TypeVar("_G")
+_R = TypeVar("_R")
+_F = TypeVar("_F")
 
 
 class GoalResponse(Enum):
@@ -42,18 +47,37 @@ class _EarlyActionResponse:
     candidates: frozenset[int]
 
 
-@dataclass
-class ClientGoalHandle:
-    _client: Any
-    goal_id: uuid.UUID
-    accepted: bool = False
-    status: Any = _native.GoalState.UNKNOWN
+class ClientGoalHandle(Generic[_R]):
+    def __init__(self, _factory: NoReturn, /) -> None:
+        raise TypeError("ClientGoalHandle is created by ActionClient")
 
-    def get_result_async(self, *, operation_timeout_sec: float | None = None) -> Any:
-        return self._client._get_result_async(self.goal_id, operation_timeout_sec)
+    @classmethod
+    def _create(cls, client: Any, identifier: uuid.UUID, accepted: bool = False,
+                status: Any = _native.GoalState.UNKNOWN) -> ClientGoalHandle:
+        handle = cls.__new__(cls)
+        handle._client = client
+        handle._identifier = identifier
+        handle._accepted = accepted
+        handle._status = status
+        return handle
 
-    def cancel_goal_async(self, *, operation_timeout_sec: float | None = None) -> Any:
-        return self._client._cancel_goal_async(self.goal_id, operation_timeout_sec)
+    @property
+    def goal_id(self) -> bytes:
+        return self._identifier.bytes
+
+    @property
+    def accepted(self) -> bool:
+        return self._accepted
+
+    @property
+    def status(self) -> _native.GoalState:
+        return self._status
+
+    def get_result_async(self, *, operation_timeout_sec: float | None = None) -> Future[GetResultResponse[_R]]:
+        return self._client._get_result_async(self._identifier, operation_timeout_sec)
+
+    def cancel_goal_async(self, *, operation_timeout_sec: float | None = None) -> Future[CancelGoalResponse]:
+        return self._client._cancel_goal_async(self._identifier, operation_timeout_sec)
 
 
 class ActionClient(Entity):
@@ -80,11 +104,9 @@ class ActionClient(Entity):
     def _uuid(value: Any) -> uuid.UUID:
         if value is None:
             return uuid.uuid4()
-        if isinstance(value, uuid.UUID):
-            return value
-        if isinstance(value, (bytes, bytearray)) and len(value) == 16:
+        if isinstance(value, bytes) and len(value) == 16:
             return uuid.UUID(bytes=bytes(value))
-        raise InvalidArgumentError("goal_id must be a UUID or 16-byte value")
+        raise InvalidArgumentError("goal_id must be 16 bytes")
 
     def _request(self, service: Any, **fields: Any) -> Any:
         request = service.Request()
@@ -107,7 +129,7 @@ class ActionClient(Entity):
         goal_id_message.uuid = list(identifier.bytes)
         request = self._request(self.action_type.Impl.SendGoalService, goal_id=goal_id_message, goal=goal)
         snapshot = self.context._bindings.snapshot(self.action_type.Impl.SendGoalService.Request, request)
-        handle = ClientGoalHandle(self, identifier)
+        handle = ClientGoalHandle._create(self, identifier)
         self._records[identifier] = handle
         if feedback_callback is not None:
             self._feedback_callbacks[identifier] = feedback_callback
@@ -234,12 +256,13 @@ class ActionClient(Entity):
                 self._owner._fail_operation(
                     operation_id, InvalidStateError("Goal response has no client record"))
             else:
-                handle.accepted = accepted
-                if accepted and handle.status == _native.GoalState.UNKNOWN:
-                    handle.status = _native.GoalState.ACCEPTED
+                handle._accepted = accepted
+                if accepted and handle._status == _native.GoalState.UNKNOWN:
+                    handle._status = _native.GoalState.ACCEPTED
                 if not accepted:
-                    self._feedback_callbacks.pop(handle.goal_id, None)
-                    self._records.pop(handle.goal_id, None)
+                    handle._status = _native.GoalState.UNKNOWN
+                if not accepted or self._terminal(handle.status):
+                    self._retire_goal(handle._identifier)
                 self._owner._complete_operation(operation_id, handle)
             return
         if kind == "result":
@@ -250,9 +273,8 @@ class ActionClient(Entity):
             goal_id = getattr(operation.future, "_action_goal_id", None)
             handle = self._records.get(goal_id)
             if handle is not None and self._terminal(state):
-                handle.status = state
-                self._feedback_callbacks.pop(goal_id, None)
-                self._records.pop(goal_id, None)
+                handle._status = state
+                self._retire_goal(goal_id)
         self._owner._complete_operation(operation_id, response)
 
     def _take_response(self, pin: Any) -> None:
@@ -330,9 +352,10 @@ class ActionClient(Entity):
                 state = _native.GoalState(entry.status)
             except (TypeError, ValueError):
                 continue
-            if self._terminal(handle.status) and not self._terminal(state):
-                continue
-            handle.status = state
+            if not (self._terminal(handle.status) and not self._terminal(state)):
+                handle._status = state
+            if handle.accepted and self._terminal(handle.status):
+                self._retire_goal(identifier)
 
     def _cancel_operation(self, operation_id: int, operation: Any) -> None:
         operation.native_work.cancel()
@@ -349,8 +372,11 @@ class ActionClient(Entity):
             return
         identifier = getattr(future, "_action_goal_id", None)
         if identifier is not None:
-            self._feedback_callbacks.pop(identifier, None)
-            self._records.pop(identifier, None)
+            self._retire_goal(identifier)
+
+    def _retire_goal(self, identifier: uuid.UUID) -> None:
+        self._feedback_callbacks.pop(identifier, None)
+        self._records.pop(identifier, None)
 
     def _retire_bindings(self) -> None:
         self._records.clear(); self._pending.clear(); self._early.clear(); self._unreconciled.clear(); self._tombstones.clear()
@@ -358,32 +384,57 @@ class ActionClient(Entity):
         super()._retire_bindings()
 
 
-@dataclass
-class ServerGoalHandle:
-    _server: Any
-    goal_id: uuid.UUID
-    request: Any
-    status: Any = _native.GoalState.ACCEPTED
+class ServerGoalHandle(Generic[_G, _R, _F]):
+    def __init__(self, _factory: NoReturn, /) -> None:
+        raise TypeError("ServerGoalHandle is created by ActionServer")
+
+    @classmethod
+    def _create(cls, server: Any, identifier: uuid.UUID, request: Any) -> ServerGoalHandle:
+        handle = cls.__new__(cls)
+        handle._server = server
+        handle._identifier = identifier
+        handle._request = request
+        handle._status = _native.GoalState.ACCEPTED
+        return handle
 
     @property
-    def is_active(self) -> bool:
-        return self.status in (_native.GoalState.ACCEPTED, _native.GoalState.EXECUTING,
-                               _native.GoalState.CANCELING)
+    def request(self) -> _G:
+        return self._request
+
+    @property
+    def goal_id(self) -> bytes:
+        return self._identifier.bytes
+
+    @property
+    def _is_active(self) -> bool:
+        return self._status in (_native.GoalState.ACCEPTED, _native.GoalState.EXECUTING,
+                                _native.GoalState.CANCELING)
 
     @property
     def is_cancel_requested(self) -> bool:
-        return self.status == _native.GoalState.CANCELING
+        return self._status == _native.GoalState.CANCELING
 
-    def succeed(self, result: Any) -> None:
-        self._server._terminal(self, _native._GoalEvent.SUCCEED, result)
+    def execute(self) -> None:
+        self._server._check_open()
+        self._server._execute(self)
 
-    def abort(self, result: Any | None = None) -> None:
-        self._server._terminal(self, _native._GoalEvent.ABORT, result)
+    def _finish(self, event: Any, result: Any) -> None:
+        self._server._check_open()
+        if not isinstance(result, self._server.action_type.Result):
+            raise TypeError("result has the wrong generated Action type")
+        self._server._terminal(self, event, result)
 
-    def canceled(self, result: Any) -> None:
-        self._server._terminal(self, _native._GoalEvent.CANCELED, result)
+    def succeed(self, result: _R) -> None:
+        self._finish(_native._GoalEvent.SUCCEED, result)
 
-    def publish_feedback(self, feedback: Any) -> None:
+    def abort(self, result: _R) -> None:
+        self._finish(_native._GoalEvent.ABORT, result)
+
+    def canceled(self, result: _R) -> None:
+        self._finish(_native._GoalEvent.CANCELED, result)
+
+    def publish_feedback(self, feedback: _F) -> None:
+        self._server._check_open()
         self._server._publish_feedback(self, feedback)
 
 
@@ -513,7 +564,7 @@ class ActionServer(Entity):
         info = _native._GoalInfo()
         info.goal_id = self._native_goal_id(identifier)
         info.accepted_stamp_ns = now
-        handle = ServerGoalHandle(self, identifier, request.goal)
+        handle = ServerGoalHandle._create(self, identifier, request.goal)
         work.accept(self._native, response, info, False)
         self._protocol[work.ticket] = ("accept", handle)
 
@@ -566,7 +617,7 @@ class ActionServer(Entity):
                 transition = self._native.update_goal_state(info.goal_id, _native._GoalEvent.CANCEL)
             except BaseException:
                 continue
-            handle.status = transition.current
+            handle._status = transition.current
             response.goals_canceling.append(self._cancel_goal_info(info, request.goal_info))
             committed.append(handle)
         response.return_code = response.ERROR_NONE if committed else response.ERROR_REJECTED
@@ -608,7 +659,7 @@ class ActionServer(Entity):
             completion.check()
             if operation[0] == "accept":
                 handle = operation[1]
-                self._goals[handle.goal_id] = handle
+                self._goals[handle._identifier] = handle
                 self._publish_status()
                 self._run_execute(handle)
         finally:
@@ -619,12 +670,19 @@ class ActionServer(Entity):
             if operation[0] != "result_delivery":
                 self._finish_lane(executor)
 
+    def _execute(self, handle: ServerGoalHandle) -> None:
+        self._assert_owner_thread()
+        if self._goals.get(handle._identifier) is not handle:
+            raise InvalidStateError("Goal does not belong to this ActionServer")
+        transition = self._native.update_goal_state(
+            self._native_goal_id(handle._identifier), _native._GoalEvent.EXECUTE)
+        handle._status = transition.current
+
     def _run_execute(self, handle: ServerGoalHandle) -> None:
         self._assert_owner_thread()
-        if not handle.is_active:
+        if not handle._is_active:
             return
-        self._native.update_goal_state(self._native_goal_id(handle.goal_id), _native._GoalEvent.EXECUTE)
-        handle.status = _native.GoalState.EXECUTING
+        self._execute(handle)
         try:
             result = self._execute_callback(handle)
             if inspect.isawaitable(result):
@@ -637,13 +695,13 @@ class ActionServer(Entity):
                 return
         except BaseException:
             result = self.action_type.Result()
-        if handle.is_active:
+        if handle._is_active:
             self.abort_goal(handle, result)
 
     def _finish_execute(self, handle: ServerGoalHandle, result: Any | None,
                         error: BaseException | None) -> None:
         self._assert_owner_thread()
-        if not handle.is_active:
+        if not handle._is_active:
             return
         self.abort_goal(handle, self.action_type.Result() if error is not None else result)
 
@@ -656,7 +714,7 @@ class ActionServer(Entity):
 
     def _terminal(self, handle: ServerGoalHandle, event: Any, result: Any | None) -> None:
         self._assert_owner_thread()
-        if self._goals.get(handle.goal_id) is not handle or not handle.is_active:
+        if self._goals.get(handle._identifier) is not handle or not handle._is_active:
             raise InvalidStateError("Goal is not active on this ActionServer")
         if result is None:
             result = self.action_type.Result()
@@ -665,11 +723,11 @@ class ActionServer(Entity):
                             _native._GoalEvent.CANCELED: 5 }[event]
         response.result = result
         payload = _native._ActionResultPayload(self._native, response)
-        transition = self._native.update_goal_state(self._native_goal_id(handle.goal_id), event)
-        handle.status = transition.current
-        self._results[handle.goal_id] = payload
+        transition = self._native.update_goal_state(self._native_goal_id(handle._identifier), event)
+        handle._status = transition.current
+        self._results[handle._identifier] = payload
         self._publish_status()
-        for request_id in self._native.take_pending_result_requests(self._native_goal_id(handle.goal_id)):
+        for request_id in self._native.take_pending_result_requests(self._native_goal_id(handle._identifier)):
             work = self._pending_results.pop(request_id, None)
             if work is not None:
                 self._protocol[work.ticket] = ("result_delivery", None)
@@ -690,12 +748,12 @@ class ActionServer(Entity):
 
     def _publish_feedback(self, handle: ServerGoalHandle, feedback: Any) -> None:
         self._assert_owner_thread()
-        if self._goals.get(handle.goal_id) is not handle or not handle.is_active:
+        if self._goals.get(handle._identifier) is not handle or not handle._is_active:
             raise InvalidStateError("Goal is not active on this ActionServer")
         if not isinstance(feedback, self.action_type.Feedback):
             raise TypeError("feedback has the wrong generated Action type")
         message = self.action_type.Impl.FeedbackMessage()
-        message.goal_id.uuid = list(handle.goal_id.bytes)
+        message.goal_id.uuid = list(handle._identifier.bytes)
         message.feedback = feedback
         self._publish(message, feedback=True)
 

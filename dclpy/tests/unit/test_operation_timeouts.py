@@ -58,7 +58,7 @@ def test_zero_action_deadlines_cover_all_request_kinds():
         # Public goal handles are normally returned by an accepted goal. These
         # internal handles isolate local timeout admission without a wire peer.
         assert not client._records
-        handle = ClientGoalHandle(client, uuid.uuid4(), accepted=True)
+        handle = ClientGoalHandle._create(client, uuid.uuid4(), accepted=True)
         for operation in (handle.get_result_async, handle.cancel_goal_async):
             future = operation(operation_timeout_sec=0)
             with pytest.raises(DclpyTimeoutError):

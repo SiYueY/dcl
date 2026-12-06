@@ -39,9 +39,9 @@ def test_action_client_rejects_invalid_and_duplicate_goal_ids():
         executor = SingleThreadedExecutor(context)
         executor.add_node(node)
         goal_id = uuid.uuid4()
-        client.send_goal_async(Move.Goal(), goal_id=goal_id)
+        client.send_goal_async(Move.Goal(), goal_id=goal_id.bytes)
         with pytest.raises(InvalidArgumentError):
-            client.send_goal_async(Move.Goal(), goal_id=goal_id)
+            client.send_goal_async(Move.Goal(), goal_id=goal_id.bytes)
         with pytest.raises(InvalidArgumentError):
             client.send_goal_async(Move.Goal(), goal_id=b"short")
         executor.request_shutdown()
@@ -58,7 +58,7 @@ def test_action_client_requires_an_executor_and_rejects_goal_handle_calls_after_
         with pytest.raises(InvalidStateError, match="attached executor"):
             client.send_goal_async(Move.Goal())
         client.close()
-        handle = ClientGoalHandle(client, uuid.uuid4(), accepted=True)
+        handle = ClientGoalHandle._create(client, uuid.uuid4(), accepted=True)
         with pytest.raises(EntityClosedError):
             handle.get_result_async()
         with pytest.raises(EntityClosedError):
@@ -83,18 +83,20 @@ def test_action_client_routes_feedback_and_prevents_terminal_status_downgrade():
 
     client = ActionClient.__new__(ActionClient)
     client._native = Native()
-    client._records = {identifier: ClientGoalHandle(client, identifier, True, native.GoalState.SUCCEEDED)}
+    handle = ClientGoalHandle._create(client, identifier, True, native.GoalState.SUCCEEDED)
+    client._records = {identifier: handle}
     client._feedback_callbacks = {identifier: delivered.append}
     client._take_ready(None, SimpleNamespace(_schedule_action_feedback=lambda entity, value: None))
 
     assert len(delivered) == 1
-    assert client._records[identifier].status == native.GoalState.SUCCEEDED
+    assert handle.status == native.GoalState.SUCCEEDED
+    assert client._records == {} and client._feedback_callbacks == {}
 
 
 def test_action_client_retires_tracking_when_goal_send_is_canceled():
     identifier = uuid.uuid4()
     client = ActionClient.__new__(ActionClient)
-    client._records = {identifier: ClientGoalHandle(client, identifier)}
+    client._records = {identifier: ClientGoalHandle._create(client, identifier)}
     client._feedback_callbacks = {identifier: lambda message: None}
     client._early = {}
     client._tombstones = OrderedDict()
@@ -133,7 +135,7 @@ def test_action_client_reconciles_a_goal_response_that_precedes_send_completion(
     operation = SimpleNamespace(future=future)
     client = ActionClient.__new__(ActionClient)
     client._native = Native()
-    client._records = {identifier: ClientGoalHandle(client, identifier)}
+    client._records = {identifier: ClientGoalHandle._create(client, identifier)}
     client._pending = {}
     client._early = {}
     client._unreconciled = {9}
@@ -272,10 +274,12 @@ def test_action_server_commits_goal_before_running_execute_callback():
         client_node = Node("action_server_accept_client", context=context)
 
         def execute(handle):
-            observed.append(handle.status)
+            identifier = native._GoalId()
+            identifier.data = list(handle.goal_id)
+            observed.append(server._native.goal_state(identifier))
             return Move.Result()
 
-        ActionServer(server_node, Move, "/action_server_accept", execute)
+        server = ActionServer(server_node, Move, "/action_server_accept", execute)
         client = ActionClient(client_node, Move, "/action_server_accept")
         executor = SingleThreadedExecutor(context)
         executor.add_node(server_node)
