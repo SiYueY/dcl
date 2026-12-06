@@ -35,6 +35,16 @@ int main() {
     first.release();
     second.release();
     assert(budget->snapshot()[0] == 0 && budget->snapshot()[1] == 256);
+    {
+        // Already occupied control reserves must not be subtracted again
+        // from the independently available ordinary capacity.
+        auto goal_first = OwnedSampleBudget::reserve(budget, 64, PayloadClass::GoalControl);
+        auto cancel_first = OwnedSampleBudget::reserve(budget, 64, PayloadClass::CancelControl);
+        auto ordinary_first = OwnedSampleBudget::reserve(budget, 64);
+        auto ordinary_second = OwnedSampleBudget::reserve(budget, 64);
+        assert(budget->snapshot()[0] == 256);
+    }
+    assert(budget->snapshot()[0] == 0);
     rejected([&] { (void)OwnedSampleBudget::reserve(budget, 65); });
     // Stack unwinding returns the preallocation reservation before any retry.
     try {

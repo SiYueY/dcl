@@ -6,6 +6,7 @@
 #include <deque>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include "topic.hpp"
 #include "wait_set.hpp"
@@ -92,8 +93,8 @@ private:
 
 class CompletionPort {
 public:
-  CompletionPort(std::uint64_t id, WorkLease<dmw::GuardCondition> wake)
-      : id_(id), wake_(std::move(wake)) {}
+  CompletionPort(std::uint64_t id, WorkLease<dmw::GuardCondition> wake, std::size_t capacity)
+      : id_(id), wake_(std::move(wake)), completions_(capacity) {}
   std::uint64_t id() const noexcept { return id_; }
   void notify() noexcept;
 
@@ -102,7 +103,7 @@ private:
   const std::uint64_t id_;
   WorkLease<dmw::GuardCondition> wake_;
   std::mutex mutex_;
-  std::array<std::size_t, 256> completions_{};
+  std::vector<std::size_t> completions_;
   std::size_t head_{0}, count_{0};
   std::size_t outstanding_{0}; // Protected by dispatcher admission mutex.
   bool accepting_{true};
@@ -110,7 +111,8 @@ private:
 
 class NativeIoDispatcher {
 public:
-  explicit NativeIoDispatcher(std::shared_ptr<NativeContext>);
+  explicit NativeIoDispatcher(std::shared_ptr<NativeContext>, std::size_t total = 256,
+                              std::size_t control = 32, std::size_t cancel = 8);
   ~NativeIoDispatcher() noexcept;
   NativeIoDispatcher(const NativeIoDispatcher &) = delete;
   NativeIoDispatcher &operator=(const NativeIoDispatcher &) = delete;
@@ -131,6 +133,7 @@ public:
   void acknowledge(const std::shared_ptr<CompletionPort> &, std::size_t);
   std::size_t outstanding(const std::shared_ptr<CompletionPort> &);
   void shutdown();
+  std::array<std::size_t, 4> snapshot();
 
 private:
   enum class SlotState {
@@ -145,16 +148,17 @@ private:
     std::size_t ticket{0};
     SlotState state{SlotState::Free};
     bool control{false};
+    bool cancel{false};
     bool priority{false};
     unsigned retries{0};
     std::chrono::steady_clock::time_point retry_due;
-    std::size_t next{256};
+    std::size_t next{0};
     CompletionRecord completion;
     std::shared_ptr<CompletionPort> port;
     std::shared_ptr<NativeJob> job;
   };
   struct Queue {
-    std::size_t head{256}, tail{256};
+    std::size_t head, tail;
   };
   void push(Queue &, std::size_t) noexcept;
   std::size_t pop(Queue &) noexcept;
@@ -166,10 +170,12 @@ private:
   std::mutex shutdown_mutex_;
   std::mutex mutex_;
   std::condition_variable wake_;
-  std::array<Slot, 256> slots_;
+  std::vector<Slot> slots_;
+  const std::size_t control_reserve_, cancel_reserve_;
   Queue control_queue_, user_queue_;
   std::unordered_map<std::uint64_t, std::shared_ptr<CompletionPort>> routes_;
-  std::size_t used_{0}, ordinary_used_{0};
+  std::size_t used_{0}, ordinary_used_{0}, cancel_used_{0};
+  std::size_t high_watermark_{0}, rejects_{0};
   std::size_t next_ticket_{1};
   std::uint64_t next_owner_{1};
   bool stopping_{false};

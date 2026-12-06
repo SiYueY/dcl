@@ -149,6 +149,25 @@ int main() {
     dispatcher.retire_route(port);
     wait_set->close();
     dispatcher.shutdown();
+    {
+        auto small_wait = std::make_shared<NativeWaitSet>(context);
+        NativeIoDispatcher small(context, 8, 4, 1);
+        auto route = small.open_route(small_wait);
+        std::vector<int> deliveries;
+        deliveries.reserve(24);
+        record.kind = NativeJobKind::Publish;
+        for (int index = 0; index < 24; ++index) {
+            auto ticket = small.reserve(route, record, false);
+            small.enqueue(ticket, std::make_unique<OrderedJob>(index, deliveries));
+            assert(!await_one(small, route, *small_wait).failed);
+        }
+        for (int index = 0; index < 24; ++index) assert(deliveries[index] == index);
+        assert(small.snapshot()[0] == 0 && small.snapshot()[1] == 1);
+        small.stop_route(route);
+        small.retire_route(route);
+        small_wait->close();
+        small.shutdown();
+    }
     context->stop_admission();
     context->close_children();
     context->finish_shutdown(std::nullopt);

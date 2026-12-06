@@ -175,7 +175,10 @@ void bind_native_io(py::module_ &module) {
       .def_property_readonly("executor_id", &CompletionPort::id);
   py::class_<NativeIoDispatcher, std::shared_ptr<NativeIoDispatcher>>(
       module, "_NativeIoDispatcher")
-      .def(py::init<std::shared_ptr<NativeContext>>(),
+      .def(py::init<std::shared_ptr<NativeContext>, std::size_t, std::size_t, std::size_t>(),
+           py::arg("context"), py::arg("total") = 256, py::arg("control") = 32, py::arg("cancel") = 8,
+           py::call_guard<py::gil_scoped_release>())
+      .def("snapshot", &NativeIoDispatcher::snapshot,
            py::call_guard<py::gil_scoped_release>())
       .def("open_route", &NativeIoDispatcher::open_route,
            py::call_guard<py::gil_scoped_release>())

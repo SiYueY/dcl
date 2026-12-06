@@ -32,17 +32,20 @@ public:
     class Lease {
     public:
         Lease() noexcept = default;
-        Lease(std::shared_ptr<OwnedSampleBudget> owner, std::size_t bytes) noexcept
-            : owner_(std::move(owner)), bytes_(bytes) {}
+        Lease(std::shared_ptr<OwnedSampleBudget> owner, std::size_t bytes,
+              PayloadClass kind) noexcept
+            : owner_(std::move(owner)), bytes_(bytes), kind_(kind) {}
         Lease(const Lease &) = delete;
         Lease &operator=(const Lease &) = delete;
         Lease(Lease &&other) noexcept
-            : owner_(std::move(other.owner_)), bytes_(std::exchange(other.bytes_, 0)) {}
+            : owner_(std::move(other.owner_)), bytes_(std::exchange(other.bytes_, 0)),
+              kind_(other.kind_) {}
         Lease &operator=(Lease &&other) noexcept {
             if (this != &other) {
                 release();
                 owner_ = std::move(other.owner_);
                 bytes_ = std::exchange(other.bytes_, 0);
+                kind_ = other.kind_;
             }
             return *this;
         }
@@ -53,6 +56,10 @@ public:
             {
                 std::lock_guard lock(owner_->mutex_);
                 owner_->used_ -= bytes_;
+                if (kind_ == PayloadClass::Ordinary)
+                    owner_->ordinary_used_ -= bytes_;
+                if (kind_ == PayloadClass::CancelControl)
+                    owner_->cancel_used_ -= bytes_;
             }
             owner_.reset();
             bytes_ = 0;
@@ -61,6 +68,7 @@ public:
     private:
         std::shared_ptr<OwnedSampleBudget> owner_;
         std::size_t bytes_{0};
+        PayloadClass kind_{PayloadClass::Ordinary};
     };
 
     static Lease reserve(const std::shared_ptr<OwnedSampleBudget> &owner, std::size_t bytes,
@@ -70,18 +78,24 @@ public:
         std::lock_guard lock(owner->mutex_);
         const auto single =
             kind == PayloadClass::Ordinary ? owner->single_ : owner->control_single_;
-        const auto limit = kind == PayloadClass::Ordinary      ? owner->total_ - owner->control_
-                           : kind == PayloadClass::GoalControl ? owner->total_ - owner->cancel_
-                                                               : owner->total_;
-        if (bytes > single || owner->used_ > limit || bytes > limit - owner->used_) {
+        const auto ordinary_limit = owner->total_ - owner->control_;
+        const auto noncancel_limit = owner->total_ - owner->cancel_;
+        const auto noncancel_used = owner->used_ - owner->cancel_used_;
+        if (bytes > single || bytes > owner->total_ - owner->used_ ||
+            (kind == PayloadClass::Ordinary && bytes > ordinary_limit - owner->ordinary_used_) ||
+            (kind != PayloadClass::CancelControl && bytes > noncancel_limit - noncancel_used)) {
             if (owner->rejects_ != std::numeric_limits<std::size_t>::max())
                 ++owner->rejects_;
             throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::ResourceExhausted,
                                                "Provider owned sample capacity exhausted"));
         }
         owner->used_ += bytes;
+        if (kind == PayloadClass::Ordinary)
+            owner->ordinary_used_ += bytes;
+        if (kind == PayloadClass::CancelControl)
+            owner->cancel_used_ += bytes;
         owner->high_watermark_ = std::max(owner->high_watermark_, owner->used_);
-        return Lease(owner, bytes);
+        return Lease(owner, bytes, kind);
     }
 
     std::array<std::size_t, 4> snapshot() const noexcept {
@@ -93,7 +107,7 @@ public:
 private:
     const std::size_t single_, total_, control_, control_single_, cancel_;
     mutable std::mutex mutex_;
-    std::size_t used_{0}, high_watermark_{0}, rejects_{0};
+    std::size_t used_{0}, ordinary_used_{0}, cancel_used_{0}, high_watermark_{0}, rejects_{0};
 };
 } // namespace dclpy
 #endif // DCLPY_OWNED_SAMPLE_BUDGET_HPP_

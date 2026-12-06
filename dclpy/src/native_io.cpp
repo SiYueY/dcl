@@ -7,6 +7,12 @@ namespace {
     throw MiddlewareFailure(dmw::Error(code, message));
 }
 
+std::size_t validated_capacity(std::size_t total, std::size_t control, std::size_t cancel) {
+    if (!cancel || cancel >= control || control >= total)
+        failure(dmw::ErrorCode::InvalidArgument, "Invalid native I/O control reserves");
+    return total;
+}
+
 template<class Function>
 void execute_step(CompletionRecord& record, Function&& function) noexcept {
     try { function(); }
@@ -38,11 +44,18 @@ void CompletionPort::notify() noexcept {
     }
 }
 
-NativeIoDispatcher::NativeIoDispatcher(std::shared_ptr<NativeContext> context)
-: context_(std::move(context)) {
+NativeIoDispatcher::NativeIoDispatcher(std::shared_ptr<NativeContext> context,
+                                     std::size_t total, std::size_t control, std::size_t cancel)
+try : context_(std::move(context)), slots_(validated_capacity(total, control, cancel)),
+      control_reserve_(control), cancel_reserve_(cancel),
+      control_queue_{total, total}, user_queue_{total, total} {
     if (!context_) failure(dmw::ErrorCode::InvalidArgument, "Missing dispatcher Context");
     auto admission = context_->operation();
     worker_ = std::thread([this] { worker(); });
+} catch (const std::bad_alloc&) {
+    failure(dmw::ErrorCode::ResourceExhausted, "Native I/O slot allocation failed");
+} catch (const std::length_error&) {
+    failure(dmw::ErrorCode::ResourceExhausted, "Native I/O capacity is not representable");
 }
 NativeIoDispatcher::~NativeIoDispatcher() noexcept {
     {
@@ -69,7 +82,7 @@ std::shared_ptr<CompletionPort> NativeIoDispatcher::open_route(const std::shared
     if (stopping_) failure(dmw::ErrorCode::InvalidState, "Native dispatcher is stopping");
     if (next_owner_ == std::numeric_limits<std::uint64_t>::max())
         failure(dmw::ErrorCode::ResourceExhausted, "Executor routing identities exhausted");
-    auto port = std::make_shared<CompletionPort>(next_owner_++, std::move(lease));
+    auto port = std::make_shared<CompletionPort>(next_owner_++, std::move(lease), slots_.size());
     routes_.emplace(port->id(), port);
     return port;
 }
@@ -104,8 +117,12 @@ std::size_t NativeIoDispatcher::reserve(const std::shared_ptr<CompletionPort>& p
         failure(dmw::ErrorCode::InvalidArgument, "Only Goal and Cancel transactions may use reserved control capacity");
     if (stopping_ || (!control && !port->accepting_))
         failure(dmw::ErrorCode::InvalidState, "Dispatcher route rejects new user work");
-    if (used_ == slots_.size() || (!control && ordinary_used_ == 224))
+    const bool cancel = control && record.kind == NativeJobKind::CancelResponse;
+    if (used_ == slots_.size() || (!control && ordinary_used_ == slots_.size() - control_reserve_) ||
+        (!cancel && used_ - cancel_used_ == slots_.size() - cancel_reserve_)) {
+        if (rejects_ != std::numeric_limits<std::size_t>::max()) ++rejects_;
         failure(dmw::ErrorCode::ResourceExhausted, "Native I/O admission capacity exhausted");
+    }
     if (next_ticket_ == std::numeric_limits<std::size_t>::max())
         failure(dmw::ErrorCode::ResourceExhausted, "Native I/O ticket identities exhausted");
     for (auto& slot : slots_) {
@@ -113,6 +130,7 @@ std::size_t NativeIoDispatcher::reserve(const std::shared_ptr<CompletionPort>& p
         slot.ticket = next_ticket_++;
         slot.state = SlotState::Reserved;
         slot.control = control;
+        slot.cancel = cancel;
         slot.priority = record.kind == NativeJobKind::ServiceResponse ||
                         record.kind == NativeJobKind::DiscardRequest ||
                         record.kind == NativeJobKind::GoalResponse ||
@@ -123,7 +141,9 @@ std::size_t NativeIoDispatcher::reserve(const std::shared_ptr<CompletionPort>& p
         slot.completion = record;
         slot.port = port;
         ++used_;
+        high_watermark_ = std::max(high_watermark_, used_);
         if (!control) ++ordinary_used_;
+        if (cancel) ++cancel_used_;
         ++port->outstanding_;
         return slot.ticket;
     }
@@ -201,7 +221,7 @@ bool NativeIoDispatcher::cancel_queued(std::size_t ticket) {
     slot.completion.skipped = true;
     slot.state = SlotState::Completed;
     std::lock_guard port_lock(slot.port->mutex_);
-    auto tail = (slot.port->head_ + slot.port->count_) % 256;
+    auto tail = (slot.port->head_ + slot.port->count_) % slot.port->completions_.size();
     slot.port->completions_[tail] = index;
     ++slot.port->count_;
     slot.port->notify();
@@ -214,6 +234,7 @@ std::shared_ptr<NativeJob> NativeIoDispatcher::release_slot(std::size_t index) {
     --slot.port->outstanding_;
     --used_;
     if (!slot.control) --ordinary_used_;
+    if (slot.cancel) --cancel_used_;
     slot.port.reset();
     slot.state = SlotState::Free;
     for (const auto& route : routes_) route.second->notify();
@@ -292,9 +313,9 @@ void NativeIoDispatcher::worker() noexcept {
         }
         {
             std::lock_guard lock(slot.port->mutex_);
-            // At most 256 outstanding tickets exist globally, so this ring
+            // The mailbox has the configured global ticket capacity, so this ring
             // cannot overflow. Publishing never allocates, including errors.
-            auto tail = (slot.port->head_ + slot.port->count_) % 256;
+            auto tail = (slot.port->head_ + slot.port->count_) % slot.port->completions_.size();
             slot.port->completions_[tail] = index;
             ++slot.port->count_;
             slot.port->notify();
@@ -321,7 +342,7 @@ void NativeIoDispatcher::acknowledge(const std::shared_ptr<CompletionPort>& port
         std::lock_guard port_lock(port->mutex_);
         if (!port->count_ || port->completions_[port->head_] != index || slots_[index].port != port)
             failure(dmw::ErrorCode::InvalidState, "Completion ACK does not match the owner mailbox head");
-        port->head_ = (port->head_ + 1) % 256;
+        port->head_ = (port->head_ + 1) % port->completions_.size();
         --port->count_;
         job = release_slot(index);
     }
@@ -330,6 +351,10 @@ std::size_t NativeIoDispatcher::outstanding(const std::shared_ptr<CompletionPort
     std::lock_guard lock(mutex_);
     validate_route(port);
     return port->outstanding_;
+}
+std::array<std::size_t, 4> NativeIoDispatcher::snapshot() {
+    std::lock_guard lock(mutex_);
+    return {used_, high_watermark_, rejects_, 0};
 }
 void NativeIoDispatcher::shutdown() {
     std::lock_guard shutdown_lock(shutdown_mutex_);

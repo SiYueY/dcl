@@ -266,13 +266,19 @@ class Context:
                     drops=self._resource_drops[k],
                 )
         out["owned_payload_bytes"] = ResourceCounter(*self._sample_budget.snapshot())
+        if self._dispatcher is not None:
+            out["io_tickets"] = ResourceCounter(*self._dispatcher.snapshot())
         return MappingProxyType(out)
 
     def _get_dispatcher(self) -> Any:
         with self._lock:
             self._check_open()
             if self._dispatcher is None:
-                self._dispatcher = _native._NativeIoDispatcher(self._native)
+                policy = self._resource_policy
+                self._dispatcher = _native._NativeIoDispatcher(
+                    self._native, policy.total_io_tickets,
+                    policy.reserved_goal_cancel_tickets, policy.reserved_cancel_tickets,
+                )
             return self._dispatcher
 
     def create_clock(self, clock_type: Any) -> Any:
