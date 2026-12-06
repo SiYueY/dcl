@@ -228,56 +228,37 @@ class Context:
 
     def resource_usage(self) -> ResourceUsage:
         with self._lock:
-            owners = tuple(self._owners)
-        pending_ops = 0
-        cb_tasks = 0
-        srv_tasks = 0
-        exec_tasks = 0
-        for owner in owners:
-            pending_ops += len(getattr(owner, "_operations", ()))
-            task_counts = getattr(owner, "_task_counts", None)
-            if isinstance(task_counts, dict):
-                for key, cnt in task_counts.items():
-                    kind = key[0] if isinstance(key, tuple) and key else ""
-                    if kind == "service":
-                        srv_tasks += int(cnt)
-                    elif kind == "execute":
-                        exec_tasks += int(cnt)
-                    else:
-                        cb_tasks += int(cnt)
-        currents: dict[ResourceKind, int] = {
-            "io_tickets": pending_ops,
-            "pending_operations": pending_ops,
-            "owned_payload_bytes": 0,
-            "goal_storage_bytes": 0,
-            "await_bridges": 0,
-            "future_callbacks": 0,
-            "tombstones": 0,
-            "early_responses": 0,
-            "goal_records": 0,
-            "callback_tasks": cb_tasks,
-            "service_tasks": srv_tasks,
-            "execute_tasks": exec_tasks,
-        }
-        out: dict[ResourceKind, ResourceCounter] = {}
-        with self._lock:
-            for kind in ("await_bridges", "future_callbacks"):
-                currents[kind] = self._resource_current[kind]
-            for k in _ALL_RESOURCE_KINDS:
-                cur = currents[k]
-                if cur > self._resource_high_watermarks[k]:
-                    self._resource_high_watermarks[k] = cur
-                out[k] = ResourceCounter(
-                    current=cur,
-                    high_watermark=self._resource_high_watermarks[k],
-                    rejects=self._resource_rejects[k],
-                    drops=self._resource_drops[k],
+            out = {
+                kind: ResourceCounter(
+                    current=self._resource_current[kind],
+                    high_watermark=self._resource_high_watermarks[kind],
+                    rejects=self._resource_rejects[kind],
+                    drops=self._resource_drops[kind],
                 )
+                for kind in _ALL_RESOURCE_KINDS
+            }
         out["pending_operations"] = ResourceCounter(*self._operation_budget.snapshot())
         out["owned_payload_bytes"] = ResourceCounter(*self._sample_budget.snapshot())
         if self._dispatcher is not None:
             out["io_tickets"] = ResourceCounter(*self._dispatcher.snapshot())
         return MappingProxyType(out)
+
+    def _resource_acquired(self, kind: ResourceKind) -> None:
+        with self._lock:
+            self._resource_current[kind] += 1
+            self._resource_high_watermarks[kind] = max(
+                self._resource_high_watermarks[kind], self._resource_current[kind])
+
+    def _resource_released(self, kind: ResourceKind) -> None:
+        with self._lock:
+            if self._resource_current[kind] == 0:
+                raise InvalidStateError("Unbalanced resource retirement")
+            self._resource_current[kind] -= 1
+
+    def _resource_denied(self, kind: ResourceKind, *, drop: bool = False) -> None:
+        with self._lock:
+            counters = self._resource_drops if drop else self._resource_rejects
+            counters[kind] += 1
 
     def _reserve_future_resource(self, kind: ResourceKind) -> Any:
         # Bridge capacity is charged to the same native operation pool as I/O

@@ -4,16 +4,18 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import struct
 import threading
 import time
 from typing import Any
 
 from . import _dclpy as _native
-from .context import Context, _timeout
+from .context import Context, ResourceKind, _timeout
 from .exceptions import (
     DclpyTimeoutError,
     InvalidArgumentError,
     InvalidStateError,
+    ResourceExhaustedError,
 )
 from .executors import ExecutorState, SingleThreadedExecutor
 
@@ -24,18 +26,25 @@ _FAULTED_OWNERS: set[Any] = set()
 
 
 class AsyncIOExecutor(SingleThreadedExecutor):
-    def __init__(self, context: Context, *, loop: asyncio.AbstractEventLoop | None = None,
-                 max_callback_tasks: int = 64, max_service_tasks_per_service: int = 8,
-                 max_execute_tasks_per_server: int = 8) -> None:
-        for value in (max_callback_tasks, max_service_tasks_per_service, max_execute_tasks_per_server):
-            if type(value) is not int or value <= 0:
-                raise InvalidArgumentError("Task capacity must be a positive integer")
-        self.loop = loop or asyncio.get_running_loop()
+    def __init__(self, context: Context, loop: asyncio.AbstractEventLoop | None = None,
+                 max_callback_tasks: int | None = None, max_service_tasks_per_service: int | None = None,
+                 max_execute_tasks_per_server: int | None = None) -> None:
+        policy = context._resource_policy
+        values = (
+            policy.max_callback_tasks if max_callback_tasks is None else max_callback_tasks,
+            policy.max_service_tasks_per_service if max_service_tasks_per_service is None else max_service_tasks_per_service,
+            policy.max_execute_tasks_per_server if max_execute_tasks_per_server is None else max_execute_tasks_per_server,
+        )
+        maximum = (1 << (8 * struct.calcsize("P"))) - 1
+        if any(type(value) is not int or not 0 < value <= maximum for value in values):
+            raise InvalidArgumentError("Task capacity must be a positive size_t integer")
+        self.loop = asyncio.get_running_loop() if loop is None else loop
+        if not isinstance(self.loop, asyncio.AbstractEventLoop):
+            raise TypeError("loop must be an AbstractEventLoop")
         if self.loop.is_closed():
             raise InvalidStateError("Executor cannot bind a closed event loop")
-        self._limits = {"general": max_callback_tasks, "service": max_service_tasks_per_service,
-                        "execute": max_execute_tasks_per_server}
-        self._tasks: dict[asyncio.Task, tuple[Any, Any, tuple[str, Any]]] = {}
+        self._limits = dict(zip(("general", "service", "execute"), values, strict=True))
+        self._tasks: dict[asyncio.Task, tuple[Any, Any, tuple[str, Any], Any]] = {}
         self._task_counts: dict[tuple[str, Any], int] = {}
         self._cancel_requested: set[asyncio.Task] = set()
         self._pending_batch = None
@@ -131,6 +140,29 @@ class AsyncIOExecutor(SingleThreadedExecutor):
     def _has_task_capacity(self, entity: Any, kind: str = "general") -> bool:
         return self._task_counts.get(self._task_key(entity, kind), 0) < self._limits[kind]
 
+    @staticmethod
+    def _task_resource(kind: str) -> ResourceKind:
+        return {"general": "callback_tasks", "service": "service_tasks", "execute": "execute_tasks"}[kind]
+
+    def _acquire_task_slot(self, entity: Any, kind: str) -> tuple[str, Any]:
+        key = self._task_key(entity, kind)
+        with self._lock:
+            if self._task_counts.get(key, 0) >= self._limits[kind]:
+                self.context._resource_denied(self._task_resource(kind))
+                raise ResourceExhaustedError("Task capacity is exhausted")
+            self._task_counts[key] = self._task_counts.get(key, 0) + 1
+            self.context._resource_acquired(self._task_resource(kind))
+        return key
+
+    def _release_task_slot(self, key: tuple[str, Any]) -> None:
+        with self._lock:
+            remaining = self._task_counts[key] - 1
+            if remaining:
+                self._task_counts[key] = remaining
+            else:
+                del self._task_counts[key]
+            self.context._resource_released(self._task_resource(key[0]))
+
     def _pause_registration(self, record: Any) -> None:
         self._suspend_registration(record.entity)
 
@@ -142,7 +174,8 @@ class AsyncIOExecutor(SingleThreadedExecutor):
                 entity = record.entity
                 if (record.registration is None and not entity._closing and
                         isinstance(entity._native, _native._Waitable) and
-                        self._has_task_capacity(entity)):
+                        entity._dispatch_kind != "action_server" and
+                        self._has_task_capacity(entity, "service" if entity._dispatch_kind == "service" else "general")):
                     token = self._wait_set.add(entity._native, record.generation)
                     record.registration = token
                     self._registrations[token] = record
@@ -150,9 +183,38 @@ class AsyncIOExecutor(SingleThreadedExecutor):
     def _restore_registration(self, entity: Any) -> None:
         super()._restore_registration(entity)
 
+    def _start_task(self, entity: Any, lease: Any, key: tuple[str, Any],
+                    awaitable: Any, completed: Any = None) -> None:
+        gate = None
+        coroutine = None
+        task = None
+        try:
+            gate = self.loop.create_future()
+
+            async def invoke() -> Any:
+                await gate
+                return await awaitable
+
+            coroutine = invoke()
+            task = self.loop.create_task(coroutine)
+            self._tasks[task] = (entity, lease, key, awaitable)
+            task.add_done_callback(self._task_done if completed is None else completed)
+            if not gate.done():
+                gate.set_result(None)
+        except BaseException:
+            if gate is not None and not gate.done():
+                gate.cancel()
+            if task is not None:
+                self._tasks.pop(task, None)
+                task.cancel()
+            elif coroutine is not None:
+                coroutine.close()
+            if inspect.iscoroutine(awaitable):
+                awaitable.close()
+            raise
+
     def _create_callback_task(self, entity: Any, message: Any, lease: Any,
                               kind: str = "general") -> None:
-        key = self._task_key(entity, kind)
         async def invoke() -> None:
             if self.state is not ExecutorState.RUNNING or not self.context.ok() or entity._closing:
                 return
@@ -162,66 +224,50 @@ class AsyncIOExecutor(SingleThreadedExecutor):
             result = entity.callback(message)
             if inspect.isawaitable(result):
                 await result
-        coroutine = invoke()
-        try:
-            task = self.loop.create_task(coroutine)
-            self._tasks[task] = (entity, lease, key)
-            task.add_done_callback(self._task_done)
-        except BaseException:
-            coroutine.close()
-            raise
+
+        self._start_task(entity, lease, self._task_key(entity, kind), invoke())
 
     def _schedule_action_feedback(self, entity: Any, awaitable: Any) -> None:
         if not self._has_task_capacity(entity):
             if inspect.iscoroutine(awaitable):
                 awaitable.close()
+            self.context._resource_denied("callback_tasks", drop=True)
             _LOGGER.warning("Dropping Action feedback because callback capacity is exhausted")
             return
-        lease = entity._native.work_lease()
-        key = self._task_key(entity, "general")
-
-        async def invoke() -> None:
-            await awaitable
-
-        coroutine = invoke()
-        self._task_counts[key] = self._task_counts.get(key, 0) + 1
+        lease = key = None
         try:
-            task = self.loop.create_task(coroutine)
-            self._tasks[task] = (entity, lease, key)
-            task.add_done_callback(self._task_done)
+            lease = entity._native.work_lease()
+            key = self._acquire_task_slot(entity, "general")
+            self._start_task(entity, lease, key, awaitable)
         except BaseException:
-            coroutine.close()
-            lease.release()
-            self._task_counts[key] -= 1
+            if inspect.iscoroutine(awaitable):
+                awaitable.close()
+            if lease is not None:
+                lease.release()
+            if key is not None:
+                self._release_task_slot(key)
             raise
 
     def _schedule_action_execute(self, server: Any, handle: Any, awaitable: Any) -> None:
         if not self._has_task_capacity(server, "execute"):
             if inspect.iscoroutine(awaitable):
                 awaitable.close()
+            self.context._resource_denied("execute_tasks")
             server._finish_execute(handle, None,
                                    InvalidStateError("Action execute task capacity is exhausted"))
             return
-        lease = server._native.work_lease()
-        key = self._task_key(server, "execute")
-
-        async def invoke() -> Any:
-            return await awaitable
-
-        coroutine = invoke()
-        self._task_counts[key] = self._task_counts.get(key, 0) + 1
-        try:
-            task = self.loop.create_task(coroutine)
-        except BaseException:
-            coroutine.close()
-            lease.release()
-            self._task_counts[key] -= 1
-            raise
 
         def complete(done: asyncio.Task) -> None:
+            entry = self._tasks.get(done)
+            if entry is None:
+                return
+            _, lease, key, source = entry
+            self._cancel_requested.discard(done)
             error: BaseException | None = None
             result = None
             try:
+                if inspect.iscoroutine(source):
+                    source.close()
                 if done.cancelled():
                     error = asyncio.CancelledError()
                 else:
@@ -229,32 +275,45 @@ class AsyncIOExecutor(SingleThreadedExecutor):
                     if error is None:
                         result = done.result()
                 server._finish_execute(handle, result, error)
-            except BaseException as cleanup_error:
-                self._record_fault(cleanup_error)
-            finally:
                 lease.release()
-                self._task_counts[key] -= 1
-                try:
-                    self._control()
-                    self._restore_registrations()
-                except BaseException as control_error:
-                    self._record_fault(control_error)
+                self._release_task_slot(key)
+                self._tasks.pop(done)
+                self._control()
+                self._restore_registrations()
+            except BaseException as cleanup_error:
+                # Keep the record/lease pinned if native cleanup did not finish.
+                self._record_fault(cleanup_error)
 
-        self._tasks[task] = (server, lease, key)
-        task.add_done_callback(lambda done: (self._tasks.pop(done, None), complete(done)))
+        lease = key = None
+        try:
+            lease = server._native.work_lease()
+            key = self._acquire_task_slot(server, "execute")
+            self._start_task(server, lease, key, awaitable, complete)
+        except BaseException:
+            if inspect.iscoroutine(awaitable):
+                awaitable.close()
+            if lease is not None:
+                lease.release()
+            if key is not None:
+                self._release_task_slot(key)
+            raise
 
     def _task_done(self, task: asyncio.Task) -> None:
-        entity, lease, key = self._tasks.pop(task)
+        entry = self._tasks.get(task)
+        if entry is None:
+            return
+        _, lease, key, source = entry
         self._cancel_requested.discard(task)
         try:
+            if inspect.iscoroutine(source):
+                source.close()
             if not task.cancelled():
                 error = task.exception()
                 if error is not None:
                     _LOGGER.error("Callback task failed", exc_info=(type(error), error, error.__traceback__))
-        finally:
             lease.release()
-            self._task_counts[key] -= 1
-        try:
+            self._release_task_slot(key)
+            self._tasks.pop(task)
             self._control()
             self._restore_registrations()
         except BaseException as error:
@@ -301,7 +360,7 @@ class AsyncIOExecutor(SingleThreadedExecutor):
                                                         completion, entity._native)
                 else:
                     lease = entity._native.work_lease()
-                self._task_counts[key] = self._task_counts.get(key, 0) + 1
+                key = self._acquire_task_slot(entity, kind)
                 accepted = False
                 try:
                     message = (lease.receive(entity._native, ready.pin)
@@ -311,7 +370,7 @@ class AsyncIOExecutor(SingleThreadedExecutor):
                         accepted = True
                 finally:
                     if not accepted:
-                        self._task_counts[key] -= 1
+                        self._release_task_slot(key)
                         lease.release()
                 if not self._has_task_capacity(entity, kind):
                     self._pause_registration(record)
