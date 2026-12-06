@@ -105,14 +105,20 @@ std::size_t OwnedSample::measure() const {
 
 OwnedSample OwnedSample::clone() const {
     if (!sample_) throw std::logic_error("Cannot clone a moved OwnedSample");
-    auto lease = OwnedSampleBudget::reserve(binding_->budget, measure(), kind_);
+    OwnedSampleBudget::Lease lease;
+    GoalStorageBudget::Lease goal_lease;
+    if (goal_lease_.owner())
+        goal_lease = GoalStorageBudget::reserve(goal_lease_.owner(), goal_lease_.server(), measure());
+    else lease = OwnedSampleBudget::reserve(binding_->budget, measure(), kind_);
     DclpyBindingErrorV1 error{};
     auto* clone = binding_->binding->clone_sample(sample_, &error);
     if (!clone || error.code != DclpyBindingErrorCodeV1::None) {
         if (clone) binding_->binding->destroy_sample(clone);
         adapter_failure(error);
     }
-    return OwnedSample(binding_, clone, std::move(lease), kind_);
+    OwnedSample result(binding_, clone, std::move(lease), kind_);
+    result.goal_lease_ = std::move(goal_lease);
+    return result;
 }
 
 std::size_t OwnedSample::measure_python(const std::shared_ptr<const MessageBindingHandle>& handle,
@@ -150,6 +156,24 @@ OwnedSample OwnedSample::freeze(std::shared_ptr<const MessageBindingHandle> hand
         adapter_failure(error);
     }
     return OwnedSample(std::move(handle), sample, std::move(lease), kind, std::move(prepaid));
+}
+
+OwnedSample OwnedSample::freeze_goal(std::shared_ptr<const MessageBindingHandle> handle, py::handle message,
+                                    const std::shared_ptr<GoalStorageBudget>& budget, std::uint64_t server) {
+    const auto bytes = measure_python(handle, message);
+    if (bytes > handle->budget->max_sample())
+        throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::ResourceExhausted, "Goal sample exceeds sample limit"));
+    auto lease = GoalStorageBudget::reserve(budget, server, bytes);
+    auto* source = handle->binding->sample_ptr(message.ptr());
+    DclpyBindingErrorV1 error{};
+    auto* sample = handle->binding->clone_sample(source, &error);
+    if (!sample || error.code != DclpyBindingErrorCodeV1::None) {
+        if (sample) handle->binding->destroy_sample(sample);
+        adapter_failure(error);
+    }
+    OwnedSample result(std::move(handle), sample, {});
+    result.goal_lease_ = std::move(lease);
+    return result;
 }
 
 py::object OwnedSample::materialize() const {

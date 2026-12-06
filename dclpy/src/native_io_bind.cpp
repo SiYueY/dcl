@@ -100,7 +100,7 @@ void bind_native_io(py::module_ &module) {
   py::class_<ActionResultPayload, std::shared_ptr<ActionResultPayload>>(
       module, "_ActionResultPayload")
       .def(py::init([](NativeActionServer &server, py::handle response) {
-        return std::make_shared<ActionResultPayload>(server.type(), response);
+        return std::make_shared<ActionResultPayload>(server, response);
       }));
   py::class_<CancelResponseSlot>(module, "_CancelResponseSlot")
       .def(py::init<std::shared_ptr<NativeIoDispatcher>, std::shared_ptr<CompletionPort>,

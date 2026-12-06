@@ -4,6 +4,9 @@
 namespace py = pybind11;
 namespace dclpy {
 void bind_context(py::module_& module) {
+    py::class_<GoalStorageBudget, std::shared_ptr<GoalStorageBudget>>(module, "_GoalStorageBudget")
+        .def(py::init<std::size_t, std::size_t>())
+        .def("snapshot", &GoalStorageBudget::snapshot);
     py::class_<OperationBudget::Lease, std::shared_ptr<OperationBudget::Lease>>(module, "_OperationReservation");
     py::class_<OperationBudget, std::shared_ptr<OperationBudget>>(module, "_OperationBudget")
         .def(py::init<std::size_t, std::size_t, std::size_t, std::size_t>())
@@ -47,8 +50,9 @@ void bind_context(py::module_& module) {
         .def_readwrite("deployment", &dmw::ContextOptions::deployment)
         .def_readwrite("native_limits", &dmw::ContextOptions::native_limits);
     py::class_<NativeContext, std::shared_ptr<NativeContext>>(module, "_Context")
-        .def(py::init<const dmw::ContextOptions&, std::shared_ptr<OwnedSampleBudget>, std::shared_ptr<OperationBudget>>(),
+        .def(py::init<const dmw::ContextOptions&, std::shared_ptr<OwnedSampleBudget>, std::shared_ptr<OperationBudget>, std::shared_ptr<GoalStorageBudget>>(),
              py::arg("options"), py::arg("sample_budget") = nullptr, py::arg("operation_budget") = nullptr,
+             py::arg("goal_storage_budget") = nullptr,
              py::call_guard<py::gil_scoped_release>())
         .def("stop_admission", &NativeContext::stop_admission,
              py::call_guard<py::gil_scoped_release>())

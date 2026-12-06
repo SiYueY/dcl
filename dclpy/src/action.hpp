@@ -34,6 +34,9 @@ private:
 
 class NativeActionServer final : public NativeWaitable {
 public:
+  const std::shared_ptr<GoalStorageBudget>& goal_storage_budget() const noexcept {
+    return context_->goal_storage_budget();
+  }
   NativeActionServer(std::shared_ptr<NativeNode> node,
                      std::shared_ptr<const ActionBindingHandle> type,
                      const std::string &name,

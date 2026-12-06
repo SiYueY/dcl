@@ -1,4 +1,5 @@
 #include "owned_sample_budget.hpp"
+#include "goal_storage_budget.hpp"
 
 #include <cassert>
 #include <future>
@@ -20,6 +21,48 @@ template <class Function> void rejected(Function function) {
 } // namespace
 
 int main() {
+    {
+        using dclpy::GoalStorageBudget;
+        auto goals = std::make_shared<GoalStorageBudget>(100, 60);
+        auto first_goal = GoalStorageBudget::reserve(goals, 1, 60);
+        rejected([&] { (void)GoalStorageBudget::reserve(goals, 1, 1); });
+        auto other_server = GoalStorageBudget::reserve(goals, 2, 40);
+        rejected([&] { (void)GoalStorageBudget::reserve(goals, 3, 1); });
+        assert(goals->snapshot()[0] == 100 && goals->snapshot()[2] == 2);
+        rejected([&] { (void)GoalStorageBudget::reserve(goals, 3, std::numeric_limits<std::size_t>::max()); });
+        first_goal = {};
+        assert(goals->snapshot()[0] == 40);
+        auto replacement = GoalStorageBudget::reserve(goals, 1, 60);
+        auto retained = std::make_shared<GoalStorageBudget::Lease>(std::move(replacement));
+        auto delivery = retained;
+        retained.reset();
+        assert(goals->snapshot()[0] == 100);
+        delivery.reset();
+        assert(goals->snapshot()[0] == 40);
+        std::weak_ptr<GoalStorageBudget> last = goals;
+        goals.reset();
+        assert(!last.expired());
+        other_server = {};
+        assert(last.expired());
+    }
+    {
+        auto goals = std::make_shared<dclpy::GoalStorageBudget>(100, 60);
+        std::vector<std::future<void>> contenders;
+        for (int index = 0; index < 8; ++index) {
+            contenders.push_back(std::async(std::launch::async, [goals] {
+                for (int iteration = 0; iteration < 100; ++iteration) {
+                    try {
+                        auto lease = dclpy::GoalStorageBudget::reserve(goals, 1, 40);
+                        assert(goals->snapshot()[0] <= 60);
+                    } catch (const dclpy::MiddlewareFailure& error) {
+                        assert(error.code == dmw::ErrorCode::ResourceExhausted);
+                    }
+                }
+            }));
+        }
+        for (auto& contender : contenders) contender.get();
+        assert(goals->snapshot()[0] == 0);
+    }
     auto budget = std::make_shared<OwnedSampleBudget>(64, 256, 128, 64, 64);
     auto first = OwnedSampleBudget::reserve(budget, 64);
     auto second = OwnedSampleBudget::reserve(budget, 64);

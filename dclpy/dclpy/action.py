@@ -779,16 +779,16 @@ class ActionServer(Entity):
         if accepted:
             self._publish_status()
 
-    def _unknown_result_payload(self) -> Any:
+    def _unknown_result_response(self) -> Any:
         response = self.action_type.Impl.GetResultService.Response()
         response.status = int(_native.GoalState.UNKNOWN)
         response.result = self.action_type.Result()
-        return _native._ActionResultPayload(self._native, response)
+        return response
 
     def _take_result(self, work: Any, request: Any, executor: Any) -> bool:
         identifier = self._uuid_from_goal(request.goal_id)
         if identifier is None:
-            work.respond_payload(self._unknown_result_payload())
+            work.respond(self._native, self._unknown_result_response())
             self._protocol[work.ticket] = ("result", None)
             return False
         disposition = self._native.associate_result_request(
@@ -799,8 +799,9 @@ class ActionServer(Entity):
             return True
         payload = self._results.get(identifier)
         if disposition == _native._ResultRequestDisposition.UNKNOWN_GOAL or payload is None:
-            payload = self._unknown_result_payload()
-        work.respond_payload(payload)
+            work.respond(self._native, self._unknown_result_response())
+        else:
+            work.respond_payload(payload)
         self._protocol[work.ticket] = ("result", None)
         return False
 

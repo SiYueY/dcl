@@ -184,7 +184,10 @@ class Context:
             policy.max_pending_operations, policy.max_pending_operations_per_entity,
             policy.reserved_control_operations, policy.reserved_cancel_operations,
         )
-        self._native = _native._Context(options, self._sample_budget, self._operation_budget)
+        self._goal_storage_budget = _native._GoalStorageBudget(
+            policy.max_goal_storage_bytes, policy.max_goal_storage_bytes_per_server)
+        self._native = _native._Context(options, self._sample_budget, self._operation_budget,
+                                       self._goal_storage_budget)
         self._bindings = _native._BindingRegistry(self._sample_budget)
         self._lock = threading.RLock()
         self._state = _State.OPEN
@@ -239,6 +242,7 @@ class Context:
             }
         out["pending_operations"] = ResourceCounter(*self._operation_budget.snapshot())
         out["owned_payload_bytes"] = ResourceCounter(*self._sample_budget.snapshot())
+        out["goal_storage_bytes"] = ResourceCounter(*self._goal_storage_budget.snapshot())
         if self._dispatcher is not None:
             out["io_tickets"] = ResourceCounter(*self._dispatcher.snapshot())
         return MappingProxyType(out)

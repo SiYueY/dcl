@@ -87,11 +87,17 @@ enum class ActionServerRequestKind { Goal, Cancel, Result };
 
 class ActionResultPayload {
 public:
-  ActionResultPayload(std::shared_ptr<const ActionBindingHandle> type,
-                      pybind11::handle response)
-      : sample_(OwnedSample::freeze(type->get_result->response, response)) {}
+  ActionResultPayload(NativeActionServer &server, pybind11::handle response)
+      : backing_(server.backing()),
+        sample_(OwnedSample::freeze_goal(server.type()->get_result->response, response,
+                                        server.goal_storage_budget(), server.entity_id())) {}
   const OwnedSample &sample() const noexcept { return sample_; }
+  bool belongs_to(const WorkLease<dmw::ActionServer>& lease) const noexcept {
+    const auto backing = backing_.lock();
+    return backing && lease.belongs_to(backing.get());
+  }
 private:
+  std::weak_ptr<EntityBacking<dmw::ActionServer>> backing_;
   OwnedSample sample_;
 };
 
@@ -110,6 +116,7 @@ public:
   const std::shared_ptr<const OwnedSampleBudget::Lease>& prepaid() const noexcept { return prepaid_; }
   void retire_for_reuse() noexcept override {
     response_.reset();
+    result_payload_.reset();
     accepted_goal_.reset();
     failure_.reset();
     request_id_ = {};
@@ -136,6 +143,15 @@ public:
                                          "Foreign Action response descriptor"));
     response_.emplace(std::move(sample));
     accepted_goal_.reset();
+    discard_ = false;
+  }
+  void result_response(std::shared_ptr<const ActionResultPayload> payload) {
+    if (kind_ != ActionServerRequestKind::Result || !payload ||
+        !payload->belongs_to(lease_) ||
+        payload->sample().binding()->binding != type_->get_result->response->binding)
+      throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::TypeMismatch, "Foreign cached Action result"));
+    result_payload_ = std::move(payload);
+    response_.reset();
     discard_ = false;
   }
   void accept(OwnedSample sample, dmw::GoalInfo info, dmw::GoalAcceptMode mode) {
@@ -180,7 +196,7 @@ public:
       if (failure_) record = *failure_;
       return;
     }
-    if (!response_)
+    if (!response_ && !result_payload_)
       throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidState,
                                          "Action request has no response payload"));
     if (accepted_goal_) {
@@ -196,7 +212,8 @@ public:
       unwrap(lease_->write_cancel_response(request_id_, response_->get()));
       break;
     case ActionServerRequestKind::Result:
-      unwrap(lease_->write_result_response(request_id_, response_->get()));
+      unwrap(lease_->write_result_response(request_id_, result_payload_ ?
+                                          result_payload_->sample().get() : response_->get()));
       break;
     }
   }
@@ -232,6 +249,7 @@ private:
   ActionServerRequestKind kind_;
   dmw::RequestId request_id_;
   std::optional<OwnedSample> response_;
+  std::shared_ptr<const ActionResultPayload> result_payload_;
   std::optional<std::pair<dmw::GoalInfo, dmw::GoalAcceptMode>> accepted_goal_;
   std::optional<CompletionRecord> failure_;
   bool discard_{true}, cleanup_pending_{false}, canceled_before_start_{false};
@@ -380,11 +398,15 @@ public:
     dispatcher_->enqueue_prepared(ticket_);
     submitted_ = true;
   }
-  void respond_payload(const ActionResultPayload &payload) {
+  void respond_payload(std::shared_ptr<const ActionResultPayload> payload) {
+    std::lock_guard lock(mutex_);
+    require_accepted();
     if (kind_ != ActionServerRequestKind::Result)
       throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidState,
                                          "Only GetResult accepts a ResultPayload"));
-    respond(payload.sample().clone());
+    job_->result_response(std::move(payload));
+    dispatcher_->enqueue_prepared(ticket_);
+    submitted_ = true;
   }
   void accept(OwnedSample sample, dmw::GoalInfo info, dmw::GoalAcceptMode mode) {
     std::lock_guard lock(mutex_);

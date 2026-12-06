@@ -10,6 +10,7 @@ namespace pybind11 { class handle; class object; class module_; }
 #include "dmw/fastdds/message_type.hpp"
 #include "error.hpp"
 #include "owned_sample_budget.hpp"
+#include "goal_storage_budget.hpp"
 
 namespace dclpy {
 
@@ -53,13 +54,14 @@ public:
     OwnedSample(const OwnedSample&) = delete;
     OwnedSample& operator=(const OwnedSample&) = delete;
     OwnedSample(OwnedSample&& other) noexcept
-    : lease_(std::move(other.lease_)), kind_(other.kind_), prepaid_(std::move(other.prepaid_)), binding_(std::move(other.binding_)), sample_(std::exchange(other.sample_, nullptr)) {}
+    : lease_(std::move(other.lease_)), kind_(other.kind_), prepaid_(std::move(other.prepaid_)), goal_lease_(std::move(other.goal_lease_)), binding_(std::move(other.binding_)), sample_(std::exchange(other.sample_, nullptr)) {}
     OwnedSample& operator=(OwnedSample&& other) noexcept {
         if (this != &other) {
             reset();
             lease_ = std::move(other.lease_);
             kind_ = other.kind_;
             prepaid_ = std::move(other.prepaid_);
+            goal_lease_ = std::move(other.goal_lease_);
             binding_ = std::move(other.binding_);
             sample_ = std::exchange(other.sample_, nullptr);
         }
@@ -75,6 +77,8 @@ public:
     static OwnedSample freeze(std::shared_ptr<const MessageBindingHandle>, pybind11::handle,
                               PayloadClass kind = PayloadClass::Ordinary,
                               std::shared_ptr<const OwnedSampleBudget::Lease> prepaid = {});
+    static OwnedSample freeze_goal(std::shared_ptr<const MessageBindingHandle>, pybind11::handle,
+                                   const std::shared_ptr<GoalStorageBudget>&, std::uint64_t server);
     pybind11::object materialize() const;
 
 private:
@@ -84,6 +88,7 @@ private:
     OwnedSampleBudget::Lease lease_;
     PayloadClass kind_{PayloadClass::Ordinary};
     std::shared_ptr<const OwnedSampleBudget::Lease> prepaid_;
+    GoalStorageBudget::Lease goal_lease_;
     std::shared_ptr<const MessageBindingHandle> binding_;
     void* sample_{nullptr};
 };

@@ -10,6 +10,7 @@
 #include "entity.hpp"
 #include "owned_sample_budget.hpp"
 #include "operation_budget.hpp"
+#include "goal_storage_budget.hpp"
 
 namespace dclpy {
 
@@ -20,9 +21,11 @@ class NativeContext : public std::enable_shared_from_this<NativeContext> {
 public:
     explicit NativeContext(const dmw::ContextOptions& options,
                            std::shared_ptr<OwnedSampleBudget> budget = {},
-                           std::shared_ptr<OperationBudget> operations = {})
+                           std::shared_ptr<OperationBudget> operations = {},
+                           std::shared_ptr<GoalStorageBudget> goals = {})
     : operation_budget_(operations ? std::move(operations) : std::make_shared<OperationBudget>()),
       sample_budget_(budget ? std::move(budget) : std::make_shared<OwnedSampleBudget>()),
+      goal_storage_budget_(goals ? std::move(goals) : std::make_shared<GoalStorageBudget>()),
       admission_(std::make_shared<ContextAdmission>()),
       backing_(std::make_shared<EntityBacking<dmw::Context>>(
           admission_, unwrap(dmw::Context::create(options)))),
@@ -36,6 +39,7 @@ public:
     const std::shared_ptr<OperationBudget>& operation_budget() const noexcept { return operation_budget_; }
 
     const std::shared_ptr<OwnedSampleBudget>& sample_budget() const noexcept { return sample_budget_; }
+    const std::shared_ptr<GoalStorageBudget>& goal_storage_budget() const noexcept { return goal_storage_budget_; }
 
     const std::shared_ptr<ContextAdmission>& admission() const noexcept { return admission_; }
     OperationLease<dmw::Context> operation() { return backing_->operation(); }
@@ -117,6 +121,7 @@ public:
 private:
     std::shared_ptr<OperationBudget> operation_budget_;
     std::shared_ptr<OwnedSampleBudget> sample_budget_;
+    std::shared_ptr<GoalStorageBudget> goal_storage_budget_;
     std::shared_ptr<ContextAdmission> admission_;
     std::shared_ptr<EntityBacking<dmw::Context>> backing_;
     WorkLease<dmw::Context> control_;
