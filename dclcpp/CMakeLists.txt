@@ -211,7 +211,7 @@ if(BUILD_TESTING)
             target_compile_options(dclcpp_ros2_peer_smoke_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
             add_test(NAME dclcpp.ros2_peer_smoke COMMAND dclcpp_ros2_peer_smoke_test)
             set_tests_properties(dclcpp.ros2_peer_smoke PROPERTIES
-                ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4;RMW_IMPLEMENTATION=rmw_fastrtps_cpp;ROS_LOG_DIR=/tmp/dcl_ros_log"
+                ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4;RMW_IMPLEMENTATION=rmw_fastrtps_cpp;ROS_LOG_DIR=/tmp/dcl_ros_log;ROS_DOMAIN_ID=211"
                 LABELS "interop;s3-03" TIMEOUT 45)
         endif()
     endif()
