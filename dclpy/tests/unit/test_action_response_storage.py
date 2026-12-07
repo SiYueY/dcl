@@ -223,11 +223,12 @@ def test_actual_early_action_channels_hold_distinct_loans_and_kind_specific_cand
                 assert operation.future._action_operation == early.kind
                 assert operation.native_work.response_storage.try_loan() is None
             del early, operation
+            metadata_bytes = sum(entry.candidates.bytes for entry in client._early.values())
             charged = client_context.resource_usage()["owned_payload_bytes"].current
             assert charged >= 256 and not goal.done() and not cancel.done()
             assert goal.cancel() and cancel.cancel()
             await until(lambda: not client._early and not client._unreconciled)
-            assert client_context.resource_usage()["owned_payload_bytes"].current == charged
+            assert client_context.resource_usage()["owned_payload_bytes"].current == charged - metadata_bytes
             client_owner._drain_completions = original
             client_owner._wake_control()
             await until(lambda: not client_owner._operations)

@@ -11,7 +11,7 @@ from typing import Any, Generic, NoReturn, TypeVar
 
 from . import _dclpy as _native
 from ._entity import Entity
-from ._tracking import _Tombstones, _TrackedMap
+from ._tracking import _Tombstones, _TrackedMap, _capture_candidates
 from ._protocols import CancelGoalResponse, GetResultResponse
 from ._time import _timeout
 from .exceptions import (
@@ -45,7 +45,7 @@ class CancelResponse(Enum):
 class _EarlyActionResponse:
     response: Any
     kind: str
-    candidates: frozenset[int]
+    candidates: Any
     storage: Any
 
 
@@ -203,10 +203,8 @@ class ActionClient(Entity):
         for request_id, early in tuple(self._early.items()):
             if operation_id not in early.candidates:
                 continue
-            candidates = early.candidates - {operation_id}
-            if candidates:
-                early.candidates = candidates
-            else:
+            early.candidates.discard(operation_id)
+            if not early.candidates:
                 self._early.pop(request_id)
 
     def _tombstone(self, request_id: Any) -> None:
@@ -324,23 +322,19 @@ class ActionClient(Entity):
                 self._tombstone(request_id)
                 self._complete_response(pending[0], pending[1], kind, response)
                 continue
-            with self._owner._lock:
-                candidates = frozenset(
-                    operation_id for operation_id in self._unreconciled
-                    if self._owner._operations[operation_id].native_work.send_started and
-                    self._owner._operations[operation_id].future._action_operation == kind)
-            if not candidates:
-                _LOGGER.debug("Dropping unknown Action response with no unreconciled native send")
-                continue
             if request_id in self._early:
                 continue
-            if len(self._early) >= min(self.context._resource_policy.max_early_responses, len(self._unreconciled)):
+            try:
+                candidates = _capture_candidates(self, kind)
+            except ResourceExhaustedError as cause:
                 self.context._resource_denied("early_responses")
-                cause = ResourceExhaustedError("Action early response staging capacity exhausted")
                 self._request_close(cause)
                 self._owner._cancel_entity_operations(self, cause)
                 self._early.clear()
                 return
+            if not candidates:
+                _LOGGER.debug("Dropping unknown Action response with no unreconciled native send")
+                continue
             self._early[request_id] = _EarlyActionResponse(response, kind, candidates, storage)
 
     @staticmethod

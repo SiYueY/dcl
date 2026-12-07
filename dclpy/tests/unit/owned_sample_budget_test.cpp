@@ -1,11 +1,23 @@
 #include "owned_sample_budget.hpp"
 #include "goal_storage_budget.hpp"
 #include "response_storage.hpp"
+#include "early_response_storage.hpp"
 
 #include <cassert>
+#include <cstdlib>
+#include <new>
 #include <future>
 #include <thread>
 #include <vector>
+
+namespace { bool fail_candidate_array = false; }
+void* operator new[](std::size_t size) {
+    if (fail_candidate_array) { fail_candidate_array = false; throw std::bad_alloc(); }
+    if (auto* value = std::malloc(size ? size : 1)) return value;
+    throw std::bad_alloc();
+}
+void operator delete[](void* value) noexcept { std::free(value); }
+void operator delete[](void* value, std::size_t) noexcept { std::free(value); }
 
 using dclpy::OwnedSampleBudget;
 using dclpy::PayloadClass;
@@ -23,6 +35,30 @@ template <class Function> void rejected(Function function) {
 } // namespace
 
 int main() {
+    {
+        auto budget = std::make_shared<OwnedSampleBudget>(1, 512, 128, 1, 8);
+        fail_candidate_array = true;
+        bool allocation_failed = false;
+        try { dclpy::EarlyResponseStorage failed(budget, 8); }
+        catch (const std::bad_alloc&) { allocation_failed = true; }
+        assert(allocation_failed && !fail_candidate_array && budget->snapshot()[0] == 0);
+        auto first = std::make_unique<dclpy::EarlyResponseStorage>(budget, 8);
+        const auto bytes = first->bytes();
+        assert(bytes > budget->max_sample() && budget->snapshot()[0] == bytes);
+        for (std::size_t id = 1; id <= 8; ++id) first->append(id);
+        first->discard(3);
+        first->discard(99);
+        assert(!first->contains(3) && first->contains(8) && first->size() == 7);
+        assert(budget->snapshot()[0] == bytes);
+        auto second = std::make_unique<dclpy::EarlyResponseStorage>(budget, 8);
+        rejected([&] { dclpy::EarlyResponseStorage third(budget, 8); });
+        assert(budget->snapshot()[0] == 2 * bytes);
+        first.reset();
+        second.reset();
+        assert(budget->snapshot()[0] == 0);
+        rejected([&] { dclpy::EarlyResponseStorage overflow(budget, std::numeric_limits<std::size_t>::max()); });
+        assert(budget->snapshot()[0] == 0);
+    }
     {
         auto budget = std::make_shared<dclpy::OwnedSampleBudget>(128, 2048, 512, 64, 128);
         auto storage = std::make_shared<dclpy::ResponseStorage>(nullptr, budget, 1);

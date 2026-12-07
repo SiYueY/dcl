@@ -7,7 +7,7 @@ from typing import Any
 
 from . import _dclpy as _native
 from ._entity import Entity
-from ._tracking import _Tombstones, _TrackedMap
+from ._tracking import _Tombstones, _TrackedMap, _capture_candidates
 from ._time import _timeout
 from .exceptions import (
     ContextShutdownError,
@@ -24,7 +24,7 @@ _LOGGER = logging.getLogger(__name__)
 @dataclass
 class _EarlyResponse:
     response: Any
-    candidates: frozenset[int]
+    candidates: Any
     storage: Any
 
 
@@ -82,10 +82,8 @@ class Client(Entity):
         for request_id, early in tuple(self._early.items()):
             if operation_id not in early.candidates:
                 continue
-            candidates = early.candidates - {operation_id}
-            if candidates:
-                early.candidates = candidates
-            else:
+            early.candidates.discard(operation_id)
+            if not early.candidates:
                 self._early.pop(request_id)
 
     def _send_committed(self, operation_id: int, operation: Any, completion: Any) -> bool:
@@ -151,20 +149,18 @@ class Client(Entity):
             self._tombstone(request_id)
             self._owner._complete_request(operation_id, response)
             return
-        with self._owner._lock:
-            candidates = frozenset(operation_id for operation_id in self._unreconciled
-                                   if self._owner._operations[operation_id].native_work.send_started)
-        if not candidates:
-            _LOGGER.debug("Dropping unknown service response with no unreconciled native send")
-            return
         if request_id in self._early:
             return
-        if len(self._early) >= min(self.context._resource_policy.max_early_responses, len(self._unreconciled)):
+        try:
+            candidates = _capture_candidates(self)
+        except ResourceExhaustedError as cause:
             self.context._resource_denied("early_responses")
-            cause = ResourceExhaustedError("Early response staging capacity exhausted")
             self._request_close(cause)
             self._owner._cancel_entity_operations(self, cause)
             self._early.clear()
+            return
+        if not candidates:
+            _LOGGER.debug("Dropping unknown service response with no unreconciled native send")
             return
         self._early[request_id] = _EarlyResponse(response, candidates, storage)
 

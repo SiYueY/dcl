@@ -94,6 +94,18 @@ public:
 
     static Lease reserve(const std::shared_ptr<OwnedSampleBudget> &owner, std::size_t bytes,
                          PayloadClass kind = PayloadClass::Ordinary) {
+        return reserve_impl(owner, bytes, kind, false);
+    }
+
+    // Internal tracking records are not samples, but share the ordinary
+    // aggregate byte budget and cannot consume protocol control reserves.
+    static Lease reserve_metadata(const std::shared_ptr<OwnedSampleBudget>& owner, std::size_t bytes) {
+        return reserve_impl(owner, bytes, PayloadClass::Ordinary, true);
+    }
+
+private:
+    static Lease reserve_impl(const std::shared_ptr<OwnedSampleBudget>& owner, std::size_t bytes,
+                              PayloadClass kind, bool metadata) {
         if (!owner)
             throw std::logic_error("Owned sample budget is missing");
         std::lock_guard lock(owner->mutex_);
@@ -102,7 +114,7 @@ public:
         const auto ordinary_limit = owner->total_ - owner->control_;
         const auto noncancel_limit = owner->total_ - owner->cancel_;
         const auto noncancel_used = owner->used_ - owner->cancel_used_;
-        if (bytes > single || bytes > owner->total_ - owner->used_ ||
+        if ((!metadata && bytes > single) || bytes > owner->total_ - owner->used_ ||
             (kind == PayloadClass::Ordinary && bytes > ordinary_limit - owner->ordinary_used_) ||
             (kind != PayloadClass::CancelControl && bytes > noncancel_limit - noncancel_used)) {
             if (owner->rejects_ != std::numeric_limits<std::size_t>::max())
@@ -119,6 +131,7 @@ public:
         return Lease(owner, bytes, kind);
     }
 
+public:
     std::array<std::size_t, 4> snapshot() const noexcept {
         std::lock_guard lock(mutex_);
         return {used_, high_watermark_, rejects_, drops_};

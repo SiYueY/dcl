@@ -1,9 +1,21 @@
 #include "module.hpp"
+#include "early_response_storage.hpp"
 #include <pybind11/stl.h>
 
 namespace py = pybind11;
 namespace dclpy {
 void bind_context(py::module_& module) {
+    py::class_<EarlyResponseStorage>(module, "_EarlyResponseStorage")
+        .def(py::init<const std::shared_ptr<OwnedSampleBudget>&, std::size_t>(),
+             py::call_guard<py::gil_scoped_release>())
+        .def("append", &EarlyResponseStorage::append)
+        .def("discard", &EarlyResponseStorage::discard)
+        .def("__contains__", &EarlyResponseStorage::contains)
+        .def("__len__", &EarlyResponseStorage::size)
+        .def("__iter__", [](const EarlyResponseStorage& self) {
+            return py::make_iterator(self.begin(), self.end());
+        }, py::keep_alive<0, 1>())
+        .def_property_readonly("bytes", &EarlyResponseStorage::bytes);
     py::class_<GoalStorageBudget, std::shared_ptr<GoalStorageBudget>>(module, "_GoalStorageBudget")
         .def(py::init<std::size_t, std::size_t>())
         .def("snapshot", &GoalStorageBudget::snapshot);

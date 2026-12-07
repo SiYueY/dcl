@@ -42,8 +42,9 @@ def test_real_early_response_keeps_original_backing_until_candidate_and_send_ret
             early = next(iter(client._early.values()))
             work = next(operation.native_work for operation in owner._operations.values())
             assert early.storage is not None and work.response_storage.try_loan() is None
+            metadata_bytes = early.candidates.bytes
             del early, work
-            assert context.resource_usage()["owned_payload_bytes"].current == 129
+            assert context.resource_usage()["owned_payload_bytes"].current == 129 + metadata_bytes
             assert future.cancel()
             await until(lambda: not client._early and not client._unreconciled)
             # Future cancellation retires candidates, but the native send owner

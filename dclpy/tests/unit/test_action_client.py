@@ -150,9 +150,10 @@ def test_action_client_reconciles_a_goal_response_that_precedes_send_completion(
         _resource_released=lambda kind: None, _resource_denied=lambda kind, **kwargs: None))
     client._feedback_callbacks = {}
     client._closing = False
-    client.context = SimpleNamespace(_resource_policy=ResourcePolicy())
+    client.context = SimpleNamespace(_resource_policy=ResourcePolicy(),
+                                     _sample_budget=native._OwnedSampleBudget(1024, 4096, 1024, 64, 256))
     client._owner = SimpleNamespace(
-        _lock=threading.RLock(),
+        _lock=threading.RLock(), _next_operation=10,
         _operations={9: SimpleNamespace(entity=client, future=future, native_work=SimpleNamespace(
             send_started=True, response_storage=SimpleNamespace(try_loan=lambda: object())))},
         _complete_operation=lambda operation_id, value: result.append((operation_id, value)),

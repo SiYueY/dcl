@@ -4,6 +4,7 @@ import threading
 from time import monotonic
 
 from .exceptions import ResourceExhaustedError
+from . import _dclpy as _native
 
 
 class _TrackedMap(dict):
@@ -74,3 +75,29 @@ class _Tombstones:
     def clear(self):
         while self._entries:
             self._pop()
+
+
+def _capture_candidates(entity, kind=None):
+    owner = entity._owner
+    with owner._lock:
+        def eligible(identifier):
+            operation = owner._operations[identifier]
+            return kind is None or operation.future._action_operation == kind
+
+        if not any(eligible(identifier) and owner._operations[identifier].native_work.send_started
+                   for identifier in entity._unreconciled):
+            return None
+        if len(entity._early) >= min(entity.context._resource_policy.max_early_responses,
+                                     len(entity._unreconciled)):
+            raise ResourceExhaustedError("Early response staging capacity exhausted")
+        # Freeze the admission watermark/count, then allocate outside this
+        # owner domain. IDs are monotonic: later sends cannot join this entry.
+        watermark = owner._next_operation
+        capacity = sum(eligible(identifier) for identifier in entity._unreconciled)
+    candidates = _native._EarlyResponseStorage(entity.context._sample_budget, capacity)
+    with owner._lock:
+        for identifier in entity._unreconciled:
+            if (identifier < watermark and eligible(identifier) and
+                    owner._operations[identifier].native_work.send_started):
+                candidates.append(identifier)
+    return candidates
