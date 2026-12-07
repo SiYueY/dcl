@@ -347,6 +347,40 @@ void test_official_action_provider(std::uint32_t domain_id) {
     dclcpp::value_or_throw(ctx->shutdown());
 }
 
+void test_cancel_slot_returns_after_native_close_with_retained_facade(std::uint32_t domain) {
+    dclcpp::ContextOptions options;
+    options.runtime.domain_id = domain;
+    options.max_pending_operations = 10;
+    options.max_pending_operations_per_entity = 6;
+    options.reserved_control_operations = 4;
+    options.reserved_cancel_operations = 1;
+    options.max_pending_payload_bytes = 512;
+    options.reserved_control_payload_bytes = 256;
+    options.max_sample_bytes = 128;
+    options.max_control_sample_bytes = 64;
+    auto context = dclcpp::value_or_throw(dclcpp::Context::create(options));
+    dclcpp::NodeOptions node_options;
+    node_options.enable_parameter_services = node_options.enable_parameter_events = false;
+    node_options.runtime.node_name = "cancel_slot_return";
+    auto node = dclcpp::value_or_throw(context->create_node(node_options));
+    using Action = example_interfaces::action::Fibonacci;
+    dclcpp::ActionServerCallbacks<Action> callbacks;
+    callbacks.goal = [](const auto&, auto) { return dclcpp::GoalResponse::Reject; };
+    callbacks.cancel = [](auto) { return dclcpp::CancelResponse::Reject; };
+    callbacks.accepted = [](auto) {};
+    dmw::ActionServerOptions server_options;
+    server_options.max_goal_records = 1;
+    auto first = dclcpp::value_or_throw(node->create_action_server<Action>("/first_slot", callbacks, server_options));
+    auto full = node->create_action_server<Action>("/second_slot", callbacks, server_options);
+    assert(!full && full.error().code() == dclcpp::ErrorCode::ResourceExhausted);
+    dclcpp::value_or_throw(first->close());
+    assert(first->is_closed());
+    // Retaining the closed public facade cannot pin its internal Cancel slot.
+    auto next = dclcpp::value_or_throw(node->create_action_server<Action>("/second_slot", callbacks, server_options));
+    dclcpp::value_or_throw(next->close());
+    dclcpp::value_or_throw(context->shutdown());
+}
+
 }  // namespace
 
 int main() {
@@ -355,6 +389,7 @@ int main() {
     test_parameter_mutation_coordinator(base + 1);
     test_application_contracts(base + 2);
     test_official_action_provider(base + 3);
+    test_cancel_slot_returns_after_native_close_with_retained_facade(base + 4);
     std::cout << "dclcpp_contract_closure_test PASSED\n";
     return 0;
 }

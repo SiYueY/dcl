@@ -65,37 +65,40 @@ struct ActiveSpinScope {
 };
 
 struct AdmissionLedger {
+    enum class WorkClass { Ordinary, Control, Cancel };
     std::mutex mutex;
     ContextOptions options;
-    std::size_t pending_ops{0};
-    std::size_t pending_payload_bytes{0};
+    std::size_t pending_ops{0}, pending_payload_bytes{0};
+    std::size_t ordinary_ops{0}, ordinary_bytes{0};
+    std::size_t cancel_ops{0}, cancel_bytes{0};
     std::size_t reserved_cancel_servers{0};
 
     explicit AdmissionLedger(const ContextOptions& opts) : options(opts) {}
 
     struct Lease {
         AdmissionLedger* ledger{nullptr};
-        std::size_t ops{0};
-        std::size_t bytes{0};
+        std::size_t ops{0}, bytes{0};
+        WorkClass kind{WorkClass::Ordinary};
         bool cancel_server{false};
 
         Lease() noexcept = default;
-        Lease(AdmissionLedger* l, std::size_t o, std::size_t b, bool cs = false) noexcept
-        : ledger(l), ops(o), bytes(b), cancel_server(cs) {}
+        Lease(AdmissionLedger* l, std::size_t o, std::size_t b,
+              WorkClass k = WorkClass::Ordinary, bool cs = false) noexcept
+        : ledger(l), ops(o), bytes(b), kind(k), cancel_server(cs) {}
         ~Lease() noexcept { release(); }
         Lease(const Lease&) = delete;
         Lease& operator=(const Lease&) = delete;
         Lease(Lease&& other) noexcept
         : ledger(std::exchange(other.ledger, nullptr)),
-          ops(std::exchange(other.ops, 0)),
-          bytes(std::exchange(other.bytes, 0)),
-          cancel_server(std::exchange(other.cancel_server, false)) {}
+          ops(std::exchange(other.ops, 0)), bytes(std::exchange(other.bytes, 0)),
+          kind(other.kind), cancel_server(std::exchange(other.cancel_server, false)) {}
         Lease& operator=(Lease&& other) noexcept {
             if (this != &other) {
                 release();
                 ledger = std::exchange(other.ledger, nullptr);
                 ops = std::exchange(other.ops, 0);
                 bytes = std::exchange(other.bytes, 0);
+                kind = other.kind;
                 cancel_server = std::exchange(other.cancel_server, false);
             }
             return *this;
@@ -103,49 +106,107 @@ struct AdmissionLedger {
         void release() noexcept {
             if (!ledger) return;
             std::lock_guard<std::mutex> lock(ledger->mutex);
-            ledger->pending_ops = (ops <= ledger->pending_ops) ? (ledger->pending_ops - ops) : 0;
-            ledger->pending_payload_bytes =
-                (bytes <= ledger->pending_payload_bytes) ? (ledger->pending_payload_bytes - bytes) : 0;
-            if (cancel_server && ledger->reserved_cancel_servers > 0) {
-                --ledger->reserved_cancel_servers;
+            ledger->pending_ops -= ops;
+            ledger->pending_payload_bytes -= bytes;
+            if (kind == WorkClass::Ordinary) {
+                ledger->ordinary_ops -= ops;
+                ledger->ordinary_bytes -= bytes;
+            } else if (kind == WorkClass::Cancel) {
+                ledger->cancel_ops -= ops;
+                ledger->cancel_bytes -= bytes;
             }
+            if (cancel_server) --ledger->reserved_cancel_servers;
             ledger = nullptr;
-            ops = 0;
-            bytes = 0;
+            ops = bytes = 0;
             cancel_server = false;
         }
     };
 
     Result<Lease> reserve(std::size_t ops, std::size_t bytes, bool is_control = false) {
-        std::lock_guard<std::mutex> lock(mutex);
-        const std::size_t max_sample =
-            is_control ? options.max_control_sample_bytes : options.max_sample_bytes;
-        if (bytes > max_sample) {
-            return Result<Lease>::failure(
-                Error(ErrorCode::ResourceExhausted, "Sample exceeds max_sample_bytes"));
+        const auto kind = is_control ? WorkClass::Control : WorkClass::Ordinary;
+        Denial denied;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            denied = check(ops, bytes, kind);
+            if (denied == Denial::None) {
+                commit(ops, bytes, kind);
+                return Result<Lease>::success(Lease(this, ops, bytes, kind));
+            }
         }
-        if (ops > options.max_pending_operations - pending_ops) {
-            return Result<Lease>::failure(
-                Error(ErrorCode::ResourceExhausted, "Context pending operations exhausted"));
-        }
-        if (bytes > options.max_pending_payload_bytes - pending_payload_bytes) {
-            return Result<Lease>::failure(
-                Error(ErrorCode::ResourceExhausted, "Context pending payload bytes exhausted"));
-        }
-        pending_ops += ops;
-        pending_payload_bytes += bytes;
-        return Result<Lease>::success(Lease(this, ops, bytes, false));
+        // Error strings may allocate. No allocator/provider/native/user code
+        // runs while the admission counter lock is held.
+        return failure(denied);
     }
 
     Result<Lease> reserve_cancel_server_slot() {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (reserved_cancel_servers >= options.reserved_cancel_operations) {
-            return Result<Lease>::failure(Error(
-                ErrorCode::ResourceExhausted,
-                "Context reserved_cancel_operations exhausted for ActionServer"));
+        Denial denied;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            denied = reserved_cancel_servers >= options.reserved_cancel_operations
+                         ? Denial::CancelServers
+                         : check(1, options.max_control_sample_bytes, WorkClass::Cancel);
+            if (denied == Denial::None) {
+                commit(1, options.max_control_sample_bytes, WorkClass::Cancel);
+                ++reserved_cancel_servers;
+                return Result<Lease>::success(
+                    Lease(this, 1, options.max_control_sample_bytes, WorkClass::Cancel, true));
+            }
         }
-        ++reserved_cancel_servers;
-        return Result<Lease>::success(Lease(this, 0, 0, true));
+        return failure(denied);
+    }
+
+private:
+    enum class Denial { None, Sample, Operations, Bytes, OrdinaryOperations,
+                        OrdinaryBytes, CancelOperations, CancelBytes, CancelServers };
+
+    Denial check(std::size_t ops, std::size_t bytes, WorkClass kind) const noexcept {
+        const auto single = kind == WorkClass::Ordinary ? options.max_sample_bytes
+                                                       : options.max_control_sample_bytes;
+        if (bytes > single) return Denial::Sample;
+        if (ops > options.max_pending_operations - pending_ops) return Denial::Operations;
+        if (bytes > options.max_pending_payload_bytes - pending_payload_bytes) return Denial::Bytes;
+        if (kind == WorkClass::Ordinary) {
+            if (ops > options.max_pending_operations - options.reserved_control_operations - ordinary_ops)
+                return Denial::OrdinaryOperations;
+            if (bytes > options.max_pending_payload_bytes - options.reserved_control_payload_bytes - ordinary_bytes)
+                return Denial::OrdinaryBytes;
+        }
+        if (kind != WorkClass::Cancel) {
+            if (ops > options.max_pending_operations - options.reserved_cancel_operations -
+                          (pending_ops - cancel_ops)) return Denial::CancelOperations;
+            const auto reserved = options.reserved_cancel_operations * options.max_control_sample_bytes;
+            if (bytes > options.max_pending_payload_bytes - reserved -
+                            (pending_payload_bytes - cancel_bytes)) return Denial::CancelBytes;
+        }
+        return Denial::None;
+    }
+
+    void commit(std::size_t ops, std::size_t bytes, WorkClass kind) noexcept {
+        pending_ops += ops;
+        pending_payload_bytes += bytes;
+        if (kind == WorkClass::Ordinary) {
+            ordinary_ops += ops;
+            ordinary_bytes += bytes;
+        } else if (kind == WorkClass::Cancel) {
+            cancel_ops += ops;
+            cancel_bytes += bytes;
+        }
+    }
+
+    static Result<Lease> failure(Denial denied) {
+        const char* message = "Context admission capacity exhausted";
+        switch (denied) {
+            case Denial::Sample: message = "Sample exceeds its owned byte limit"; break;
+            case Denial::Operations: message = "Context pending operations exhausted"; break;
+            case Denial::Bytes: message = "Context pending payload bytes exhausted"; break;
+            case Denial::OrdinaryOperations: message = "Ordinary work cannot consume control operation reserves"; break;
+            case Denial::OrdinaryBytes: message = "Ordinary work cannot consume control payload reserves"; break;
+            case Denial::CancelOperations: message = "Non-Cancel work cannot consume Cancel operation reserves"; break;
+            case Denial::CancelBytes: message = "Non-Cancel work cannot consume Cancel payload reserves"; break;
+            case Denial::CancelServers: message = "Context Cancel slots exhausted for ActionServer"; break;
+            case Denial::None: break;
+        }
+        return Result<Lease>::failure(Error(ErrorCode::ResourceExhausted, message));
     }
 };
 

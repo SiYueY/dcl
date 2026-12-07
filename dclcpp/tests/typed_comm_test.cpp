@@ -30,6 +30,7 @@ void test_typed_topic_all_overloads_and_negatives() {
     opts.runtime.domain_id = 171;
     opts.runtime.runtime_mode = dclcpp::RuntimeMode::DDS;
     opts.max_sample_bytes = 256;
+    opts.max_control_sample_bytes = 256;
     auto ctx = dclcpp::value_or_throw(dclcpp::Context::create(opts));
     auto node = dclcpp::value_or_throw(ctx->create_node("topic_node"));
     auto exec = dclcpp::value_or_throw(dclcpp::SingleThreadedExecutor::create(ctx));

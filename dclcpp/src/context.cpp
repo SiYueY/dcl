@@ -19,6 +19,15 @@ Result<void> validate_context_options(const ContextOptions& o) {
             ErrorCode::InvalidArgument,
             "reserved_cancel_operations must be strictly less than reserved_control_operations"));
     }
+    if (o.reserved_control_operations >= o.max_pending_operations ||
+        o.max_pending_operations_per_entity > o.max_pending_operations) {
+        return Result<void>::failure(Error(
+            ErrorCode::InvalidArgument, "Context operation reserve/per-entity limits exceed total"));
+    }
+    if (o.max_control_sample_bytes > o.max_sample_bytes) {
+        return Result<void>::failure(Error(
+            ErrorCode::InvalidArgument, "max_control_sample_bytes exceeds max_sample_bytes"));
+    }
     if (o.max_sample_bytes > o.max_pending_payload_bytes) {
         return Result<void>::failure(Error(
             ErrorCode::InvalidArgument, "max_sample_bytes exceeds max_pending_payload_bytes"));
@@ -28,14 +37,14 @@ Result<void> validate_context_options(const ContextOptions& o) {
             ErrorCode::InvalidArgument,
             "max_goal_storage_bytes_per_server exceeds max_goal_storage_bytes"));
     }
-    if (o.reserved_cancel_operations >
+    if (o.reserved_control_operations >
         std::numeric_limits<std::size_t>::max() / o.max_control_sample_bytes) {
         return Result<void>::failure(
-            Error(ErrorCode::InvalidArgument, "Cancel payload byte reservation overflows size_t"));
+            Error(ErrorCode::InvalidArgument, "Control payload byte reservation overflows size_t"));
     }
-    const std::size_t cancel_bytes = o.reserved_cancel_operations * o.max_control_sample_bytes;
-    if (cancel_bytes > o.reserved_control_payload_bytes ||
-        o.reserved_control_payload_bytes > o.max_pending_payload_bytes) {
+    const std::size_t control_bytes = o.reserved_control_operations * o.max_control_sample_bytes;
+    if (control_bytes > o.reserved_control_payload_bytes ||
+        o.reserved_control_payload_bytes >= o.max_pending_payload_bytes) {
         return Result<void>::failure(Error(
             ErrorCode::InvalidArgument,
             "Cancel/control payload reservation exceeds configured bounds"));
@@ -54,10 +63,10 @@ Result<void> validate_executor_options(const ExecutorOptions& o) {
             ErrorCode::InvalidArgument,
             "reserved_cancel_work must be strictly less than reserved_goal_cancel_work"));
     }
-    if (o.reserved_goal_cancel_work > o.max_protocol_work) {
+    if (o.reserved_goal_cancel_work >= o.max_protocol_work) {
         return Result<void>::failure(Error(
             ErrorCode::InvalidArgument,
-            "reserved_goal_cancel_work must not exceed max_protocol_work"));
+            "reserved_goal_cancel_work must be less than max_protocol_work"));
     }
     return Result<void>::success();
 }

@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -37,6 +38,43 @@ int main() {
         bad2.max_sample_bytes = bad2.max_pending_payload_bytes + 1;
         auto r2 = dclcpp::Context::create(bad2);
         assert(!r2 && r2.error().code() == dclcpp::ErrorCode::InvalidArgument);
+
+        const auto invalid = [](dclcpp::ContextOptions options) {
+            auto result = dclcpp::Context::create(options);
+            assert(!result && result.error().code() == dclcpp::ErrorCode::InvalidArgument);
+        };
+        auto limits = dclcpp::ContextOptions{};
+        limits.reserved_control_operations = limits.max_pending_operations;
+        invalid(limits);
+        limits = {};
+        limits.max_pending_operations_per_entity = limits.max_pending_operations + 1;
+        invalid(limits);
+        limits = {};
+        limits.max_control_sample_bytes = limits.max_sample_bytes + 1;
+        invalid(limits);
+        limits = {};
+        limits.reserved_control_payload_bytes = limits.max_pending_payload_bytes;
+        invalid(limits);
+        limits = {};
+        --limits.reserved_control_payload_bytes;  // Must cover all control slots, not only Cancel.
+        invalid(limits);
+        limits = {};
+        limits.max_pending_operations = std::numeric_limits<std::size_t>::max();
+        limits.reserved_control_operations = std::numeric_limits<std::size_t>::max() / 2 + 1;
+        limits.reserved_cancel_operations = 1;
+        limits.max_sample_bytes = limits.max_control_sample_bytes = 2;
+        limits.max_pending_payload_bytes = std::numeric_limits<std::size_t>::max();
+        limits.reserved_control_payload_bytes = limits.max_pending_payload_bytes - 1;
+        invalid(limits);  // Checked multiplication before any native Context is created.
+    }
+
+    {
+        auto context = dclcpp::value_or_throw(dclcpp::Context::create());
+        dclcpp::ExecutorOptions options;
+        options.reserved_goal_cancel_work = options.max_protocol_work;
+        auto invalid = dclcpp::SingleThreadedExecutor::create(context, options);
+        assert(!invalid && invalid.error().code() == dclcpp::ErrorCode::InvalidArgument);
+        dclcpp::value_or_throw(context->shutdown());
     }
 
     // 3. Context / Node / Clock / Logger / Parameter / Graph queries
