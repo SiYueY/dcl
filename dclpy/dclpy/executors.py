@@ -340,6 +340,7 @@ class SingleThreadedExecutor:
                 operation.operation_lease = self._dispatcher.operation_reservation(operation.ticket)
             except BaseException as error:
                 entity._retire_candidate(operation_id)
+                entity._retire_goal_future(future)
                 self._pop_operation(operation_id)
                 future._try_set_exception(error)
             return future

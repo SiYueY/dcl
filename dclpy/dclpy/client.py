@@ -2,13 +2,12 @@
 from __future__ import annotations
 
 import logging
-import time
-from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
 from . import _dclpy as _native
 from ._entity import Entity
+from ._tracking import _Tombstones, _TrackedMap
 from ._time import _timeout
 from .exceptions import (
     ContextShutdownError,
@@ -41,8 +40,9 @@ class Client(Entity):
         native = _native._Client(node._native, binding, service_name, _profile(qos_profile)._to_native())
         super().__init__(node, native)
         self._pending: dict[Any, int] = {}
-        self._early: dict[Any, _EarlyResponse] = {}
-        self._tombstones: OrderedDict[Any, float] = OrderedDict()
+        self._early: dict[Any, _EarlyResponse] = _TrackedMap(
+            self.context, "early_responses", self.context._resource_policy.max_early_responses)
+        self._tombstones = _Tombstones(self.context)
         self._unreconciled: set[int] = set()
         node._add_entity(self)
 
@@ -75,14 +75,7 @@ class Client(Entity):
             raise EntityClosedError("Client closed during availability wait") from error
 
     def _tombstone(self, request_id: Any) -> None:
-        now = time.monotonic()
-        while self._tombstones and next(iter(self._tombstones.values())) <= now:
-            self._tombstones.popitem(last=False)
-        if request_id in self._tombstones:
-            return
-        if len(self._tombstones) == 4096:
-            self._tombstones.popitem(last=False)
-        self._tombstones[request_id] = now + 60
+        self._tombstones.remember(request_id)
 
     def _retire_candidate(self, operation_id: int) -> None:
         self._unreconciled.discard(operation_id)
@@ -124,23 +117,25 @@ class Client(Entity):
         return keep
 
     def _response_loan(self) -> Any:
-        pending = False
         with self._owner._lock:
             for operation in self._owner._operations.values():
                 if operation.entity is self and operation.native_work is not None:
-                    pending = True
                     loan = operation.native_work.response_storage.try_loan()
                     if loan is not None:
                         return loan
-        if pending:
-            raise ResourceExhaustedError("Prepaid response backing is retained by early responses")
-        # Unknown/late responses still require bounded admission before take.
+        # Early responses may retain every original loan. A bounded temporary
+        # scratch still drains foreign/duplicate samples on this shared DDS
+        # response topic; it never acquires a second operation or ticket.
         return self._native.response_storage().try_loan()
 
     def _take_response(self, pin: Any) -> None:
         try:
             storage = self._response_loan()
             received = self._native.receive(pin, storage)
+        except (ContextShutdownError, EntityClosedError, InterruptedError):
+            if self._closing or not self.context.ok():
+                return
+            raise
         except ResourceExhaustedError as cause:
             self._request_close(cause)
             self._owner._cancel_entity_operations(self, cause)
@@ -149,12 +144,8 @@ class Client(Entity):
         if received is None:
             return
         request_id, response = received
-        now = time.monotonic()
-        expiry = self._tombstones.get(request_id)
-        if expiry is not None:
-            if expiry > now:
-                return
-            del self._tombstones[request_id]
+        if self._tombstones.contains_active(request_id):
+            return
         operation_id = self._pending.pop(request_id, None)
         if operation_id is not None:
             self._tombstone(request_id)
@@ -168,7 +159,8 @@ class Client(Entity):
             return
         if request_id in self._early:
             return
-        if len(self._early) == 4096:
+        if len(self._early) >= min(self.context._resource_policy.max_early_responses, len(self._unreconciled)):
+            self.context._resource_denied("early_responses")
             cause = ResourceExhaustedError("Early response staging capacity exhausted")
             self._request_close(cause)
             self._owner._cancel_entity_operations(self, cause)

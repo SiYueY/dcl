@@ -1,4 +1,3 @@
-from collections import OrderedDict
 import threading
 import uuid
 from types import SimpleNamespace
@@ -9,6 +8,8 @@ import pytest
 from dclpy import ActionClient, ActionServer, Context, GoalResponse
 from dclpy import _dclpy as native
 from dclpy.action import ClientGoalHandle
+from dclpy._tracking import _Tombstones
+from dclpy import ResourcePolicy
 from dclpy.exceptions import EntityClosedError, InvalidArgumentError, InvalidStateError
 from dclpy.executors import SingleThreadedExecutor
 from dclpy.future import Future
@@ -102,7 +103,9 @@ def test_action_client_retires_tracking_when_goal_send_is_canceled():
     client._records = {identifier: ClientGoalHandle._create(client, identifier)}
     client._feedback_callbacks = {identifier: lambda message: None}
     client._early = {}
-    client._tombstones = OrderedDict()
+    client._tombstones = _Tombstones(SimpleNamespace(
+        _resource_policy=ResourcePolicy(), _resource_acquired=lambda kind: None,
+        _resource_released=lambda kind: None, _resource_denied=lambda kind, **kwargs: None))
     client._unreconciled = {4}
     work = type("Work", (), {"cancel": lambda self: None})()
     future = type("Future", (), {"_action_goal_id": identifier, "_action_operation": "goal"})()
@@ -142,9 +145,12 @@ def test_action_client_reconciles_a_goal_response_that_precedes_send_completion(
     client._pending = {}
     client._early = {}
     client._unreconciled = {9}
-    client._tombstones = OrderedDict()
+    client._tombstones = _Tombstones(SimpleNamespace(
+        _resource_policy=ResourcePolicy(), _resource_acquired=lambda kind: None,
+        _resource_released=lambda kind: None, _resource_denied=lambda kind, **kwargs: None))
     client._feedback_callbacks = {}
     client._closing = False
+    client.context = SimpleNamespace(_resource_policy=ResourcePolicy())
     client._owner = SimpleNamespace(
         _lock=threading.RLock(),
         _operations={9: SimpleNamespace(entity=client, future=future, native_work=SimpleNamespace(

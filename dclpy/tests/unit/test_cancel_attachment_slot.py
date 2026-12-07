@@ -99,12 +99,13 @@ def test_server_goal_limit_matches_cancel_envelope_bound_before_goal_callback():
 
         server = ActionServer(node, Fibonacci, "/cancel_envelope_goal_cap", execute, goal_callback=accept)
         client = ActionClient(node, Fibonacci, "/cancel_envelope_goal_cap")
+        second_client = ActionClient(node, Fibonacci, "/cancel_envelope_goal_cap")
         owner.add_node(node)
         owner.start()
         try:
             first = await asyncio.wait_for(client.send_goal_async(Fibonacci.Goal(order=1)), 3)
             await asyncio.wait_for(entered.wait(), 3)
-            second = await asyncio.wait_for(client.send_goal_async(Fibonacci.Goal(order=2)), 3)
+            second = await asyncio.wait_for(second_client.send_goal_async(Fibonacci.Goal(order=2)), 3)
             assert first.accepted and not second.accepted
             assert callbacks == [1] and len(server._goals) == 1
             assert owner._fault is None

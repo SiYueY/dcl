@@ -5,13 +5,13 @@ import inspect
 import logging
 import time
 import uuid
-from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Generic, NoReturn, TypeVar
 
 from . import _dclpy as _native
 from ._entity import Entity
+from ._tracking import _Tombstones, _TrackedMap
 from ._protocols import CancelGoalResponse, GetResultResponse
 from ._time import _timeout
 from .exceptions import (
@@ -85,21 +85,20 @@ class ClientGoalHandle(Generic[_R]):
 class ActionClient(Entity):
     _dispatch_kind = "action_client"
 
-    def __init__(self, node: Any, action_type: type, action_name: str, *,
-                 max_goal_records: int = 4096) -> None:
-        if type(max_goal_records) is not int or max_goal_records <= 0:
-            raise InvalidArgumentError("max_goal_records must be positive")
+    def __init__(self, node: Any, action_type: type, action_name: str) -> None:
         node._check_open()
         self.action_type, self.action_name = action_type, action_name
         self._native = _native._ActionClient(node._native, node.context._bindings, action_type, action_name)
         super().__init__(node, self._native)
-        self._records: dict[uuid.UUID, ClientGoalHandle] = {}
+        self._records: dict[uuid.UUID, ClientGoalHandle] = _TrackedMap(
+            self.context, "goal_records", self.context._resource_policy.max_goal_records)
         self._pending: dict[Any, tuple[int, Any, str]] = {}
-        self._early: dict[Any, _EarlyActionResponse] = {}
+        self._early: dict[Any, _EarlyActionResponse] = _TrackedMap(
+            self.context, "early_responses", self.context._resource_policy.max_early_responses)
         self._unreconciled: set[int] = set()
-        self._tombstones: OrderedDict[Any, float] = OrderedDict()
+        self._tombstones = _Tombstones(self.context)
         self._feedback_callbacks: dict[uuid.UUID, Any] = {}
-        self._max_goal_records = max_goal_records
+        self._max_goal_records = self.context._resource_policy.max_goal_records
         node._add_entity(self)
 
     @staticmethod
@@ -123,28 +122,35 @@ class ActionClient(Entity):
         if feedback_callback is not None and not callable(feedback_callback):
             raise TypeError("feedback_callback must be callable")
         identifier = self._uuid(goal_id)
-        if identifier in self._records:
-            raise InvalidArgumentError("goal_id is already tracked by this ActionClient")
-        if len(self._records) >= self._max_goal_records:
-            raise ResourceExhaustedError("ActionClient goal record capacity exhausted")
-        goal_id_message = self.action_type.Impl.SendGoalService.Request().goal_id
-        goal_id_message.uuid = list(identifier.bytes)
-        request = self._request(self.action_type.Impl.SendGoalService, goal_id=goal_id_message, goal=goal)
-        snapshot = self.context._bindings.snapshot(self.action_type.Impl.SendGoalService.Request, request)
-        handle = ClientGoalHandle._create(self, identifier)
-        self._records[identifier] = handle
-        if feedback_callback is not None:
-            self._feedback_callbacks[identifier] = feedback_callback
-        try:
-            owner = self._owner
-            if owner is None:
-                raise InvalidStateError("send_goal_async requires an attached executor")
-            future = owner._submit_action_request(self, snapshot, _native._ActionRequestKind.GOAL, deadline, identifier)
-            return future
-        except BaseException:
-            self._records.pop(identifier, None)
-            self._feedback_callbacks.pop(identifier, None)
-            raise
+        owner = self._owner
+        if owner is None:
+            raise InvalidStateError("send_goal_async requires an attached executor")
+        # Public send may enter from another thread while the owner reconciles
+        # native work. Reserve the record and submit in the same owner domain.
+        with owner._lock:
+            self._check_open()
+            if identifier in self._records:
+                raise InvalidArgumentError("goal_id is already tracked by this ActionClient")
+            if len(self._records) >= self._max_goal_records:
+                self.context._resource_denied("goal_records")
+                raise ResourceExhaustedError("ActionClient goal record capacity exhausted")
+            request = snapshot = handle = None
+            try:
+                handle = ClientGoalHandle._create(self, identifier)
+                self._records[identifier] = handle
+                if feedback_callback is not None:
+                    self._feedback_callbacks[identifier] = feedback_callback
+                goal_id_message = self.action_type.Impl.SendGoalService.Request().goal_id
+                goal_id_message.uuid = list(identifier.bytes)
+                request = self._request(self.action_type.Impl.SendGoalService, goal_id=goal_id_message, goal=goal)
+                snapshot = self.context._bindings.snapshot(self.action_type.Impl.SendGoalService.Request, request)
+                return owner._submit_action_request(self, snapshot, _native._ActionRequestKind.GOAL,
+                                                    deadline, identifier)
+            except BaseException:
+                self._retire_goal(identifier)
+                raise
+            finally:
+                request = snapshot = handle = None
 
     def server_is_ready(self) -> bool:
         self._check_open()
@@ -204,14 +210,7 @@ class ActionClient(Entity):
                 self._early.pop(request_id)
 
     def _tombstone(self, request_id: Any) -> None:
-        now = time.monotonic()
-        while self._tombstones and next(iter(self._tombstones.values())) <= now:
-            self._tombstones.popitem(last=False)
-        if request_id in self._tombstones:
-            return
-        if len(self._tombstones) == 4096:
-            self._tombstones.popitem(last=False)
-        self._tombstones[request_id] = now + 60
+        self._tombstones.remember(request_id)
 
     def _send_committed(self, operation_id: int, operation: Any, completion: Any) -> bool:
         try:
@@ -281,17 +280,15 @@ class ActionClient(Entity):
         self._owner._complete_operation(operation_id, response)
 
     def _response_loan(self, kind: str) -> Any:
-        pending = False
         with self._owner._lock:
             for operation in self._owner._operations.values():
                 if (operation.entity is self and operation.native_work is not None and
                         operation.future._action_operation == kind):
-                    pending = True
                     loan = operation.native_work.response_storage.try_loan()
                     if loan is not None:
                         return loan
-        if pending:
-            raise ResourceExhaustedError("Prepaid Action response backing is retained by early responses")
+        # Already-staged bodies can hold every original loan. Bound any
+        # additional foreign/duplicate receive scratch without new operations.
         return self._native.response_storage(kind).try_loan()
 
     def _take_response(self, pin: Any, mask: int) -> None:
@@ -304,6 +301,10 @@ class ActionClient(Entity):
             try:
                 storage = self._response_loan(kind)
                 received = receiver(pin, storage)
+            except (ContextShutdownError, EntityClosedError, InterruptedError):
+                if self._closing or not self.context.ok():
+                    return
+                raise
             except ResourceExhaustedError as cause:
                 self._request_close(cause)
                 self._owner._cancel_entity_operations(self, cause)
@@ -312,11 +313,8 @@ class ActionClient(Entity):
             if received is None:
                 continue
             request_id, response = received
-            expiry = self._tombstones.get(request_id)
-            if expiry is not None:
-                if expiry > time.monotonic():
-                    continue
-                del self._tombstones[request_id]
+            if self._tombstones.contains_active(request_id):
+                continue
             pending = self._pending.pop(request_id, None)
             if pending is not None:
                 if pending[2] != kind:
@@ -336,7 +334,8 @@ class ActionClient(Entity):
                 continue
             if request_id in self._early:
                 continue
-            if len(self._early) == 4096:
+            if len(self._early) >= min(self.context._resource_policy.max_early_responses, len(self._unreconciled)):
+                self.context._resource_denied("early_responses")
                 cause = ResourceExhaustedError("Action early response staging capacity exhausted")
                 self._request_close(cause)
                 self._owner._cancel_entity_operations(self, cause)
