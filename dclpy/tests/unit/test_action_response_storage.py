@@ -8,6 +8,7 @@ from _peer_setup import peer_barrier
 from example_interfaces_dclpy.action import Fibonacci
 from std_msgs_dclpy.msg import Int8, String
 
+from dclpy import _dclpy as native
 from dclpy import (ActionClient, ActionServer, AsyncIOExecutor, CancelResponse, Context,
                    GoalResponse, ResourceExhaustedError, ResourcePolicy)
 
@@ -102,7 +103,9 @@ def test_action_response_uses_original_reservation_at_full_ordinary_capacity(cha
             assert filled and client_owner._fault is None and server_owner._fault is None
             assert not client._closing and client_context.resource_usage()["owned_payload_bytes"].rejects == 0
             fillers.clear()
-            await until(lambda: client_context.resource_usage()["owned_payload_bytes"].current == 0)
+            tombstones = 3 if channel == "cancel" else 2
+            await until(lambda: client_context.resource_usage()["owned_payload_bytes"].current ==
+                        tombstones * native._TOMBSTONE_BYTES)
         finally:
             release.set()
             fillers.clear()
@@ -233,7 +236,7 @@ def test_actual_early_action_channels_hold_distinct_loans_and_kind_specific_cand
             client_owner._drain_completions = original
             client_owner._wake_control()
             await until(lambda: not client_owner._operations)
-            assert client_context.resource_usage()["owned_payload_bytes"].current == 0
+            assert client_context.resource_usage()["owned_payload_bytes"].current == 2 * native._TOMBSTONE_BYTES
             assert client_owner._fault is None and server_owner._fault is None
         finally:
             release.set()

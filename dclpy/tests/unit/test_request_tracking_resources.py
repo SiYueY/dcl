@@ -93,14 +93,16 @@ def test_goal_record_and_snapshot_roll_back_when_response_reservation_rejects_be
     owner = SingleThreadedExecutor(context)
     client = ActionClient(node, Fibonacci, "/goal_tracking_rollback")
     owner.add_node(node)
-    fillers = [context._bindings.snapshot(String, String(data="x" * 31))]
+    # Goal record + envelope + tombstone fit; the response max-sample does not.
+    # Keep the original 256-byte ordinary capacity to target that exact phase.
+    fillers = []
     try:
-        assert context.resource_usage()["owned_payload_bytes"].current == 64
+        assert context.resource_usage()["owned_payload_bytes"].current == 0
         future = client.send_goal_async(Fibonacci.Goal(), feedback_callback=lambda feedback: None)
         with pytest.raises(ResourceExhaustedError):
             future.result(0)
         assert not owner._operations and not client._records and not client._feedback_callbacks
-        assert context.resource_usage()["owned_payload_bytes"].current == 64
+        assert context.resource_usage()["owned_payload_bytes"].current == 0
         assert context.resource_usage()["goal_records"].current == 0
         assert context.resource_usage()["goal_records"].high_watermark == 1
         assert context.resource_usage()["pending_operations"].current == 0

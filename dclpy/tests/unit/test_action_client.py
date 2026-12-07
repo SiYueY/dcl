@@ -152,6 +152,7 @@ def test_action_client_reconciles_a_goal_response_that_precedes_send_completion(
     client._closing = False
     client.context = SimpleNamespace(_resource_policy=ResourcePolicy(),
                                      _sample_budget=native._OwnedSampleBudget(1024, 4096, 1024, 64, 256))
+    operation.tombstone_storage = client.context._sample_budget.reserve_tombstone()
     client._owner = SimpleNamespace(
         _lock=threading.RLock(), _next_operation=10,
         _operations={9: SimpleNamespace(entity=client, future=future, native_work=SimpleNamespace(

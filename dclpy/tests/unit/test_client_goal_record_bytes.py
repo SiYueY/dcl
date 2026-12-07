@@ -25,7 +25,8 @@ def test_record_byte_budget_is_aggregate_and_rejects_before_snapshot_or_send():
     try:
         futures = [client.send_goal_async(Fibonacci.Goal()) for client in clients[:2]]
         assert context.resource_usage()["goal_records"].current == 2
-        target = 768 - native._CLIENT_GOAL_RECORD_BYTES + 1
+        target = max(768 - native._CLIENT_GOAL_RECORD_BYTES + 1,
+                     context.resource_usage()["owned_payload_bytes"].current)
         while target - context.resource_usage()["owned_payload_bytes"].current >= 33:
             size = min(128, target - context.resource_usage()["owned_payload_bytes"].current)
             fillers.append(context._bindings.snapshot(String, String(data="x" * (size - 33))))
@@ -68,7 +69,7 @@ def test_rejected_user_handle_does_not_keep_internal_goal_record_bytes():
             handle = await asyncio.wait_for(client.send_goal_async(Fibonacci.Goal()), 5)
             assert not handle.accepted
             assert client_context.resource_usage()["goal_records"].current == 0
-            assert client_context.resource_usage()["owned_payload_bytes"].current == 0
+            assert client_context.resource_usage()["owned_payload_bytes"].current == native._TOMBSTONE_BYTES
             assert client_context.resource_usage()["owned_payload_bytes"].high_watermark >= native._CLIENT_GOAL_RECORD_BYTES
             assert not client._records and not client._records._storage
             assert client_owner._fault is None and server_owner._fault is None

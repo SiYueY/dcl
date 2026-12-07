@@ -63,36 +63,63 @@ class _Tombstones:
         self.context = context
         self.limit, self.ttl = policy.max_tombstones, policy.tombstone_ttl_sec
         self._entries = OrderedDict()
+        self._lock = threading.RLock()
 
     def __len__(self):
-        return len(self._entries)
+        with self._lock:
+            return len(self._entries)
 
     def _pop(self):
-        self._entries.popitem(last=False)
         self.context._resource_released("tombstones")
+        self._entries.popitem(last=False)
 
     def _prune(self, now):
-        while self._entries and next(iter(self._entries.values())) <= now:
+        while self._entries and next(iter(self._entries.values()))[0] <= now:
             self._pop()
 
-    def remember(self, request_id):
-        now = monotonic()
-        self._prune(now)
-        if request_id in self._entries:
-            return
-        if len(self._entries) == self.limit:
-            self._pop()
-            self.context._resource_denied("tombstones", drop=True)
-        self._entries[request_id] = now + self.ttl
-        self.context._resource_acquired("tombstones")
+    def prune(self):
+        with self._lock:
+            self._prune(monotonic())
+
+    def remaining(self):
+        with self._lock:
+            if not self._entries:
+                return None
+            return max(0.0, next(iter(self._entries.values()))[0] - monotonic())
+
+    def remember(self, request_id, storage=None):
+        # Production sends supply their original pre-admission reservation.
+        # The optional path is only for direct private cache use.
+        try:
+            with self._lock:
+                now = monotonic()
+                self._prune(now)
+                if request_id in self._entries:
+                    return
+                if storage is None:
+                    storage = self.context._sample_budget.reserve_tombstone()
+                if len(self._entries) == self.limit:
+                    self._pop()
+                    self.context._resource_denied("tombstones", drop=True)
+                self.context._resource_acquired("tombstones")
+                try:
+                    self._entries[request_id] = (now + self.ttl, storage)
+                except BaseException:
+                    self.context._resource_released("tombstones")
+                    raise
+        finally:
+            # A retained traceback must not keep an unpublished reservation.
+            storage = None
 
     def contains_active(self, request_id):
-        self._prune(monotonic())
-        return request_id in self._entries
+        with self._lock:
+            self._prune(monotonic())
+            return request_id in self._entries
 
     def clear(self):
-        while self._entries:
-            self._pop()
+        with self._lock:
+            self.context._resource_released("tombstones", len(self._entries))
+            self._entries.clear()
 
 
 def _capture_candidates(entity, kind=None):

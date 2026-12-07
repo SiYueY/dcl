@@ -3,6 +3,7 @@ import time
 
 from std_srvs_dclpy.srv import Trigger
 
+from dclpy import _dclpy as native
 from dclpy import AsyncIOExecutor, Context, ResourcePolicy
 
 
@@ -44,16 +45,16 @@ def test_real_early_response_keeps_original_backing_until_candidate_and_send_ret
             assert early.storage is not None and work.response_storage.try_loan() is None
             metadata_bytes = early.candidates.bytes
             del early, work
-            assert context.resource_usage()["owned_payload_bytes"].current == 129 + metadata_bytes
+            assert context.resource_usage()["owned_payload_bytes"].current == 129 + metadata_bytes + native._TOMBSTONE_BYTES
             assert future.cancel()
             await until(lambda: not client._early and not client._unreconciled)
             # Future cancellation retires candidates, but the native send owner
             # and its response reservation remain until the delayed ACK.
-            assert context.resource_usage()["owned_payload_bytes"].current == 129
+            assert context.resource_usage()["owned_payload_bytes"].current == 129 + native._TOMBSTONE_BYTES
             owner._drain_completions = original
             owner._wake_control()
             await until(lambda: not owner._operations)
-            assert context.resource_usage()["owned_payload_bytes"].current == 0
+            assert context.resource_usage()["owned_payload_bytes"].current == native._TOMBSTONE_BYTES
             assert owner._fault is None and server_owner._fault is None
         finally:
             owner._drain_completions = original

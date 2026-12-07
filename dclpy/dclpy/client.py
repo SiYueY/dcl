@@ -74,8 +74,10 @@ class Client(Entity):
                 raise ContextShutdownError("Context shut down during availability wait") from error
             raise EntityClosedError("Client closed during availability wait") from error
 
-    def _tombstone(self, request_id: Any) -> None:
-        self._tombstones.remember(request_id)
+    def _tombstone(self, request_id: Any, operation: Any = None) -> None:
+        self._tombstones.remember(request_id, None if operation is None else operation.tombstone_storage)
+        if operation is not None:
+            operation.tombstone_storage = None
 
     def _retire_candidate(self, operation_id: int) -> None:
         self._unreconciled.discard(operation_id)
@@ -102,10 +104,10 @@ class Client(Entity):
         operation.request_id = request_id
         early = self._early.pop(request_id, None)
         if operation.future.done() or self._closing:
-            self._tombstone(request_id)
+            self._tombstone(request_id, operation)
             keep = False
         elif early is not None:
-            self._tombstone(request_id)
+            self._tombstone(request_id, operation)
             operation.future._try_set_result(early.response)
             keep = False
         else:
@@ -146,7 +148,8 @@ class Client(Entity):
             return
         operation_id = self._pending.pop(request_id, None)
         if operation_id is not None:
-            self._tombstone(request_id)
+            operation = self._owner._operations[operation_id]
+            self._tombstone(request_id, operation)
             self._owner._complete_request(operation_id, response)
             return
         if request_id in self._early:
@@ -170,7 +173,7 @@ class Client(Entity):
         if request_id is not None:
             self._pending.pop(request_id, None)
             self._early.pop(request_id, None)
-            self._tombstone(request_id)
+            self._tombstone(request_id, operation)
         self._retire_candidate(operation_id)
 
     def _retire_bindings(self) -> None:

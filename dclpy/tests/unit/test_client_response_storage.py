@@ -7,6 +7,7 @@ from _peer_setup import peer_barrier
 from std_msgs_dclpy.msg import Int8, String
 from std_srvs_dclpy.srv import Trigger
 
+from dclpy import _dclpy as native
 from dclpy import AsyncIOExecutor, Context, ResourceExhaustedError, ResourcePolicy, SingleThreadedExecutor
 
 
@@ -64,7 +65,7 @@ def test_service_response_uses_send_reservation_when_ordinary_bytes_are_full():
             future = client.call_async(Trigger.Request())
             await asyncio.wait_for(entered.wait(), 5)
             await until(lambda: client_context.resource_usage()["io_tickets"].current == 0)
-            assert client_context.resource_usage()["owned_payload_bytes"].current == 129
+            assert client_context.resource_usage()["owned_payload_bytes"].current == 129 + native._TOMBSTONE_BYTES
             fillers = fill(client_context, 1024)
             assert client_context.resource_usage()["owned_payload_bytes"].current == 1024
             before = client_context.resource_usage()["owned_payload_bytes"].rejects
@@ -76,7 +77,7 @@ def test_service_response_uses_send_reservation_when_ordinary_bytes_are_full():
             assert client_context.resource_usage()["pending_operations"].current == 0
             assert client_owner._fault is None
             fillers.clear()
-            assert client_context.resource_usage()["owned_payload_bytes"].current == 0
+            assert client_context.resource_usage()["owned_payload_bytes"].current == native._TOMBSTONE_BYTES
             assert result.message == "prepaid"  # Terminal user value is independent of pending storage.
         finally:
             release.set()
@@ -131,13 +132,13 @@ def test_response_reservation_failure_rolls_back_request_before_native_send():
     owner = SingleThreadedExecutor(context)
     client = node.create_client(Trigger, "/response_pre_admission")
     owner.add_node(node)
-    fillers = fill(context, 1000)
+    fillers = fill(context, 900)
     try:
         future = client.call_async(Trigger.Request())
         with pytest.raises(ResourceExhaustedError):
             future.result(0)
         assert not owner._operations and not client._unreconciled
-        assert context.resource_usage()["owned_payload_bytes"].current == 1000
+        assert context.resource_usage()["owned_payload_bytes"].current == 900
         assert context.resource_usage()["io_tickets"].current == 0
         assert context.resource_usage()["pending_operations"].current == 0
     finally:

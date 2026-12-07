@@ -58,6 +58,7 @@ class _OutboundOperation:
     send_reconciled: bool = False
     deadline: Any = None
     operation_lease: Any = None
+    tombstone_storage: Any = None
 
 
 class SingleThreadedExecutor:
@@ -181,6 +182,10 @@ class SingleThreadedExecutor:
             record.registration = None
         if record.entity._dispatch_kind == "action_server":
             record.entity._detach_cancel_slot()
+        # Once this generation is quiescent there is no live Future to dedup.
+        # Retire its bounded cache before detaching the only expiry owner.
+        if record.entity._dispatch_kind in ("client", "action_client"):
+            record.entity._tombstones.clear()
         record.entity._owner = None
         self._records.pop(record.entity, None)
 
@@ -291,6 +296,8 @@ class SingleThreadedExecutor:
             completion.operation_id = operation_id
             completion.entity_id = entity._native.entity_id
             try:
+                operation.tombstone_storage = self.context._sample_budget.reserve_tombstone()
+                self._wait_set.wake()
                 operation.native_work = _native._ClientRequestWork(entity._native, snapshot, deadline)
                 future._set_cancel_hook(operation.native_work.cancel)
                 future._add_internal_done_callback(lambda done: self._operation_terminal(operation_id))
@@ -332,6 +339,8 @@ class SingleThreadedExecutor:
             completion.operation_id = operation_id
             completion.entity_id = entity._native.entity_id
             try:
+                operation.tombstone_storage = self.context._sample_budget.reserve_tombstone()
+                self._wait_set.wake()
                 operation.native_work = _native._ActionRequestWork(entity._native, snapshot, request_kind, deadline)
                 future._set_cancel_hook(operation.native_work.cancel)
                 future._add_internal_done_callback(lambda done: self._operation_terminal(operation_id))
@@ -351,6 +360,7 @@ class SingleThreadedExecutor:
             # ACKed native sends have no further use of these snapshots. Free
             # them before returning operation capacity to another owner.
             operation.native_work = None
+            operation.tombstone_storage = None
             operation.operation_lease = None
             if self._dispatcher is not None:
                 self._dispatcher.wake_routes()
@@ -532,6 +542,14 @@ class SingleThreadedExecutor:
 
     def _operation_wait_timeout(self, timeout: float | None) -> float | None:
         with self._lock:
+            # ResourcePolicy TTL accepts every finite positive float. Bound a
+            # far-future wait to a representable native duration, without polling.
+            for record in self._records.values():
+                if record.entity._dispatch_kind in ("client", "action_client"):
+                    remaining = record.entity._tombstones.remaining()
+                    if remaining is not None:
+                        remaining = min(remaining, 4_000_000_000.0)
+                        timeout = remaining if timeout is None else min(timeout, remaining)
             for operation in self._operations.values():
                 if operation.deadline is None or operation.future.done():
                     continue
@@ -541,6 +559,10 @@ class SingleThreadedExecutor:
         return timeout
 
     def _control(self) -> None:
+        with self._lock:
+            for record in self._records.values():
+                if record.entity._dispatch_kind in ("client", "action_client"):
+                    record.entity._tombstones.prune()
         self._expire_operations()
         with self._lock:
             closing = [record for record in self._records.values() if record.entity._closing]

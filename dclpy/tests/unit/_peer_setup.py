@@ -35,9 +35,11 @@ def peer_barrier(client_node, server_node, name):
             client.close()
             service.close()
             while ((client._native.state != native._EntityState.CLOSED or
-                    service._native.state != native._EntityState.CLOSED) and
+                    service._native.state != native._EntityState.CLOSED or
+                    client._owner is not None or service._owner is not None) and
                    time.monotonic() < deadline):
                 await asyncio.sleep(0.01)
             assert client._native.state == service._native.state == native._EntityState.CLOSED
+            assert client._owner is service._owner is None
 
     return establish

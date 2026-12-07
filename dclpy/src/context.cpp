@@ -34,11 +34,18 @@ void bind_context(py::module_& module) {
     constexpr auto goal_record_bytes = sizeof(dmw::GoalId) + 8 * sizeof(std::size_t) +
                                        sizeof(OwnedSampleBudget::Lease);
     module.attr("_CLIENT_GOAL_RECORD_BYTES") = goal_record_bytes;
+    // Correlation ID, steady expiry, ordered-map links/owners and its lease.
+    constexpr auto tombstone_bytes = sizeof(dmw::RequestId) + sizeof(double) +
+                                    4 * sizeof(std::size_t) + sizeof(OwnedSampleBudget::Lease);
+    module.attr("_TOMBSTONE_BYTES") = tombstone_bytes;
     py::class_<OwnedSampleBudget, std::shared_ptr<OwnedSampleBudget>>(module, "_OwnedSampleBudget")
         .def(py::init<std::size_t, std::size_t, std::size_t, std::size_t, std::size_t>())
         .def("snapshot", &OwnedSampleBudget::snapshot)
         .def("reserve_goal_record", [](const std::shared_ptr<OwnedSampleBudget>& self) {
             return OwnedSampleBudget::reserve_metadata(self, goal_record_bytes);
+        }, py::call_guard<py::gil_scoped_release>())
+        .def("reserve_tombstone", [](const std::shared_ptr<OwnedSampleBudget>& self) {
+            return OwnedSampleBudget::reserve_metadata(self, tombstone_bytes);
         }, py::call_guard<py::gil_scoped_release>());
 
     py::enum_<EntityState>(module, "_EntityState")

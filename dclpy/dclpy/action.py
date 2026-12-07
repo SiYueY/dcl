@@ -207,8 +207,10 @@ class ActionClient(Entity):
             if not early.candidates:
                 self._early.pop(request_id)
 
-    def _tombstone(self, request_id: Any) -> None:
-        self._tombstones.remember(request_id)
+    def _tombstone(self, request_id: Any, operation: Any = None) -> None:
+        self._tombstones.remember(request_id, None if operation is None else operation.tombstone_storage)
+        if operation is not None:
+            operation.tombstone_storage = None
 
     def _send_committed(self, operation_id: int, operation: Any, completion: Any) -> bool:
         try:
@@ -228,7 +230,7 @@ class ActionClient(Entity):
                  _native._JobKind.RESULT_REQUEST: "result" }[completion.kind]
         early = self._early.pop(request_id, None)
         if operation.future.done() or self._closing:
-            self._tombstone(request_id)
+            self._tombstone(request_id, operation)
             self._retire_goal_future(operation.future)
             self._retire_candidate(operation_id)
             return False
@@ -237,10 +239,10 @@ class ActionClient(Entity):
                 error = InvalidStateError("Action response kind does not match its request")
                 operation.future._try_set_exception(error)
                 self._retire_goal_future(operation.future)
-                self._tombstone(request_id)
+                self._tombstone(request_id, operation)
                 self._retire_candidate(operation_id)
                 return False
-            self._tombstone(request_id)
+            self._tombstone(request_id, operation)
             self._complete_response(operation_id, operation, kind, early.response)
             self._retire_candidate(operation_id)
             return False
@@ -315,11 +317,12 @@ class ActionClient(Entity):
                 continue
             pending = self._pending.pop(request_id, None)
             if pending is not None:
+                self._tombstone(request_id, pending[1])
                 if pending[2] != kind:
+                    self._retire_goal_future(pending[1].future)
                     self._owner._fail_operation(
                         pending[0], InvalidStateError("Action response kind does not match its request"))
                     continue
-                self._tombstone(request_id)
                 self._complete_response(pending[0], pending[1], kind, response)
                 continue
             if request_id in self._early:
@@ -387,7 +390,7 @@ class ActionClient(Entity):
         if request_id is not None:
             self._pending.pop(request_id, None)
             self._early.pop(request_id, None)
-            self._tombstone(request_id)
+            self._tombstone(request_id, operation)
         self._retire_goal_future(operation.future)
         self._retire_candidate(operation_id)
 

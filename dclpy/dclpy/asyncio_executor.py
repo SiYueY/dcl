@@ -106,7 +106,7 @@ class AsyncIOExecutor(SingleThreadedExecutor):
                 with self._lock:
                     if self._wait_stop:
                         return
-                batch = self._wait_set.wait(self._operation_wait_timeout(0.1))
+                batch = self._wait_set.wait(self._operation_wait_timeout(None))
                 with self._lock:
                     if self._wait_stop:
                         batch.release()
