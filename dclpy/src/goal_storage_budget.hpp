@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -42,18 +43,35 @@ public:
         ~Lease() noexcept { release(); }
         const std::shared_ptr<GoalStorageBudget>& owner() const noexcept { return owner_; }
         std::uint64_t server() const noexcept { return server_; }
+        std::size_t bytes() const noexcept { return bytes_; }
+        void shrink(std::size_t bytes) {
+            if (!owner_ || !bytes || bytes > bytes_) throw std::logic_error("Invalid Goal receive shrink");
+            std::shared_ptr<const std::function<void()>> wake;
+            {
+                std::lock_guard lock(owner_->mutex_);
+                const auto difference = bytes_ - bytes;
+                owner_->used_ -= difference;
+                owner_->servers_.find(server_)->second -= difference;
+                bytes_ = bytes;
+                wake = owner_->wake_;
+            }
+            if (wake) (*wake)();
+        }
     private:
         friend class GoalStorageBudget;
         void release() noexcept {
             if (!owner_) return;
+            std::shared_ptr<const std::function<void()>> wake;
             {
                 std::lock_guard lock(owner_->mutex_);
                 auto found = owner_->servers_.find(server_);
                 owner_->used_ -= bytes_;
                 found->second -= bytes_;
                 if (!found->second) owner_->servers_.erase(found);
+                wake = owner_->wake_;
             }
             owner_.reset();
+            if (wake) (*wake)();
         }
         std::shared_ptr<GoalStorageBudget> owner_;
         std::uint64_t server_{0};
@@ -84,13 +102,28 @@ public:
 
     std::array<std::size_t, 4> snapshot() const noexcept {
         std::lock_guard lock(mutex_);
-        return {used_, high_watermark_, rejects_, 0};
+        return {used_, high_watermark_, rejects_, drops_};
+    }
+    bool available(std::uint64_t server, std::size_t bytes) const noexcept {
+        std::lock_guard lock(mutex_);
+        const auto found = servers_.find(server);
+        const auto current = found == servers_.end() ? 0 : found->second;
+        return server && bytes && bytes <= total_ - used_ && bytes <= per_server_ - current;
+    }
+    void set_wake(std::shared_ptr<const std::function<void()>> wake) {
+        std::lock_guard lock(mutex_);
+        wake_ = std::move(wake);
+    }
+    void record_drop() noexcept {
+        std::lock_guard lock(mutex_);
+        if (drops_ != std::numeric_limits<std::size_t>::max()) ++drops_;
     }
 private:
     const std::size_t total_, per_server_;
     mutable std::mutex mutex_;
     std::unordered_map<std::uint64_t, std::size_t> servers_;
-    std::size_t used_{0}, high_watermark_{0}, rejects_{0};
+    std::size_t used_{0}, high_watermark_{0}, rejects_{0}, drops_{0};
+    std::shared_ptr<const std::function<void()>> wake_;
 };
 } // namespace dclpy
 #endif // DCLPY_GOAL_STORAGE_BUDGET_HPP_

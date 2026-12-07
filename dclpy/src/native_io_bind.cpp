@@ -126,6 +126,7 @@ void bind_native_io(py::module_ &module) {
       .def("cleanup_pin", &ActionServerRequestWork::cleanup_pin,
            py::call_guard<py::gil_scoped_release>())
       .def_property_readonly("ticket", &ActionServerRequestWork::ticket)
+      .def_property_readonly("was_taken", &ActionServerRequestWork::was_taken)
       .def_property_readonly("request_id", &ActionServerRequestWork::request_id,
                              py::return_value_policy::copy)
       .def("receive", [](ActionServerRequestWork &work, NativeActionServer &server,
@@ -136,14 +137,20 @@ void bind_native_io(py::module_ &module) {
           throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::TypeMismatch,
                                              "Foreign ActionServer dispatch pin"));
         if (!typed->lease) throw EntityClosed();
-        const auto *binding = work.kind() == ActionServerRequestKind::Goal
-                                  ? server.type()->send_goal->request->binding
+        const auto type = work.kind() == ActionServerRequestKind::Goal
+                                  ? server.type()->send_goal->request
                               : work.kind() == ActionServerRequestKind::Cancel
-                                  ? server.type()->cancel_goal->request->binding
-                                  : server.type()->get_result->request->binding;
+                                  ? server.type()->cancel_goal->request
+                                  : server.type()->get_result->request;
+        const auto* binding = type->binding;
         auto *instance = binding->create_instance();
         if (!instance) throw py::error_already_set();
         auto object = py::reinterpret_steal<py::object>(instance);
+        // Cancel/GetResult contain only fixed canonical UUID/time fields.
+        // Their preallocated exclusive slot/ticket provides bounded admission
+        // without competing for ordinary bytes needed by other sub-channels.
+        if (work.kind() != ActionServerRequestKind::Goal)
+          work.fixed_receive_bound(OwnedSample::measure_python(type, object));
         auto *sample = binding->sample_ptr(object.ptr());
         if (!sample) {
           if (PyErr_Occurred()) throw py::error_already_set();
@@ -157,6 +164,7 @@ void bind_native_io(py::module_ &module) {
                                : typed->lease->read_result_request(sample, request_id);
         if (!unwrap(taken)) return py::none();
         work.accepted(request_id);
+        if (!work.received_size(OwnedSample::measure_python(type, object))) return py::none();
         return object;
       })
       .def("respond", [](ActionServerRequestWork &work, NativeActionServer &server,
@@ -228,6 +236,15 @@ void bind_native_io(py::module_ &module) {
         record.kind = NativeJobKind::ServiceResponse;
         return self.available(port, record, false) &&
                service.type()->request->budget->available(service.type()->request->budget->max_sample());
+      }, py::call_guard<py::gil_scoped_release>())
+      .def("action_receive_available", [](NativeIoDispatcher& self,
+            const std::shared_ptr<CompletionPort>& port, CompletionRecord record, NativeActionServer& server) {
+        auto admission = server.backing()->operation();
+        const bool goal = record.kind == NativeJobKind::GoalResponse;
+        if (!goal && record.kind != NativeJobKind::ResultResponse)
+          throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidArgument, "Invalid Action receive channel"));
+        return self.available(port, record, goal) && (!goal || server.goal_storage_budget()->available(
+            server.entity_id(), server.type()->send_goal->request->budget->max_sample()));
       }, py::call_guard<py::gil_scoped_release>())
       .def("snapshot", &NativeIoDispatcher::snapshot,
            py::call_guard<py::gil_scoped_release>())

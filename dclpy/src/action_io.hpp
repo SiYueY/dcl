@@ -332,9 +332,14 @@ public:
       auto borrowed = cancel_slot->borrow(server, record);
       ticket_ = borrowed.first;
       job_ = std::move(borrowed.second);
+      sample_budget_ = server.type()->cancel_goal->request->budget;
       return;
     }
-    job_ = std::make_shared<ActionServerDeliveryJob>(server.backing()->work(), server.type(), kind);
+    job_ = make_job(server, kind);
+    sample_budget_ = server.type()->send_goal->request->budget;
+    if (kind == ActionServerRequestKind::Goal)
+      receive_ = GoalStorageBudget::reserve(server.goal_storage_budget(), server.entity_id(),
+                                            sample_budget_->max_sample());
     record.kind = kind == ActionServerRequestKind::Goal ? NativeJobKind::GoalResponse : NativeJobKind::ResultResponse;
     ticket_ = dispatcher_->reserve(port, record, kind == ActionServerRequestKind::Goal);
     try { dispatcher_->install(ticket_, job_); }
@@ -345,6 +350,26 @@ public:
   }
   std::size_t ticket() const noexcept { return ticket_; }
   ActionServerRequestKind kind() const noexcept { return kind_; }
+  bool was_taken() const noexcept { return accepted_; }
+  void fixed_receive_bound(std::size_t bytes) {
+    if (kind_ == ActionServerRequestKind::Goal) return;
+    if (!bytes || bytes > sample_budget_->max_sample())
+      throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::ResourceExhausted, "Fixed Action request exceeds sample limit"));
+    fixed_receive_bound_ = bytes;
+  }
+  bool received_size(std::size_t bytes) {
+    if (kind_ == ActionServerRequestKind::Goal) {
+      if (bytes > receive_.bytes()) {
+        receive_.owner()->record_drop();
+        return false;
+      }
+      receive_.shrink(bytes);
+    } else if (bytes > fixed_receive_bound_) {
+      sample_budget_->record_drop();
+      return false;
+    }
+    return true;
+  }
   const dmw::RequestId &request_id() const {
     if (!accepted_ || !job_)
       throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidState,
@@ -447,6 +472,11 @@ public:
   }
 
 private:
+  static std::shared_ptr<ActionServerDeliveryJob> make_job(NativeActionServer& server,
+                                                         ActionServerRequestKind kind) {
+    auto lease = server.backing()->work();
+    return std::make_shared<ActionServerDeliveryJob>(std::move(lease), server.type(), kind);
+  }
   void require_accepted() const {
     if (submitted_ || !accepted_)
       throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::InvalidState,
@@ -464,6 +494,9 @@ private:
   std::shared_ptr<NativeIoDispatcher> dispatcher_;
   ActionServerRequestKind kind_;
   std::shared_ptr<ActionServerDeliveryJob> job_;
+  std::shared_ptr<OwnedSampleBudget> sample_budget_;
+  GoalStorageBudget::Lease receive_;
+  std::size_t fixed_receive_bound_{0};
   std::size_t ticket_{0};
   std::mutex mutex_;
   bool accepted_{false}, submitted_{false};

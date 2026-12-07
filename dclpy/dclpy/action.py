@@ -547,14 +547,19 @@ class ActionServer(Entity):
         completion.entity_id = self._native.entity_id
         completion.attachment_generation = record.generation
         before = self._suppressed_requests
-        for bit, kind, control in (
-            (_native._ACTION_GOAL_REQUEST, _native._JobKind.GOAL_RESPONSE, True),
-            (_native._ACTION_RESULT_REQUEST, _native._JobKind.RESULT_RESPONSE, False),
+        for bit, kind in (
+            (_native._ACTION_GOAL_REQUEST, _native._JobKind.GOAL_RESPONSE),
+            (_native._ACTION_RESULT_REQUEST, _native._JobKind.RESULT_RESPONSE),
         ):
             if self._suppressed_requests & bit:
                 completion.kind = kind
-                if owner._dispatcher.available(owner._port, completion, control):
-                    self._suppressed_requests &= ~bit
+                try:
+                    if owner._dispatcher.action_receive_available(owner._port, completion, self._native):
+                        self._suppressed_requests &= ~bit
+                except (ContextShutdownError, EntityClosedError, InterruptedError):
+                    if not self._execution_allowed():
+                        return
+                    raise
         if before != self._suppressed_requests and record.registration is not None:
             self._apply_interest(owner, record.registration)
 
@@ -584,6 +589,7 @@ class ActionServer(Entity):
         if self._lane_busy:
             return
         self._begin_lane(executor)
+        retained_lane = False
         try:
             expired = self._native.take_expired_goals()
             if expired:
@@ -611,8 +617,11 @@ class ActionServer(Entity):
                     self._suppressed_requests |= bit
                     continue
                 try:
+                    self._protocol[work.ticket] = ("discard", None)
                     request = work.receive(self._native, pin)
                     if request is None:
+                        if work.was_taken:
+                            return  # Oversized taken input discards through this original owner.
                         continue
                     self._request_cursor = (index + 1) % 3
                     if kind == _native._ActionServerRequestKind.GOAL:
@@ -624,15 +633,22 @@ class ActionServer(Entity):
                             work = None
                     return
                 finally:
+                    request = None
                     if work is not None:
+                        retained_lane = work.was_taken
+                        if not retained_lane:
+                            self._protocol.pop(work.ticket, None)
                         work.release()
+                        work = None
             self._finish_lane(executor)
         except (ContextShutdownError, EntityClosedError, InterruptedError):
-            self._finish_lane(executor)
+            if not retained_lane:
+                self._finish_lane(executor)
             if self._execution_allowed():
                 raise
         except BaseException:
-            self._finish_lane(executor)
+            if not retained_lane:
+                self._finish_lane(executor)
             raise
 
     def _take_goal(self, work: Any, request: Any) -> None:

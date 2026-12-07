@@ -47,6 +47,20 @@ int main() {
     }
     {
         auto goals = std::make_shared<dclpy::GoalStorageBudget>(100, 60);
+        unsigned notifications = 0;
+        std::weak_ptr<dclpy::GoalStorageBudget> weak = goals;
+        goals->set_wake(std::make_shared<const std::function<void()>>([weak, &notifications] {
+            ++notifications;
+            if (const auto pool = weak.lock()) (void)pool->snapshot();
+        }));
+        auto receive = dclpy::GoalStorageBudget::reserve(goals, 1, 40);
+        receive.shrink(20);
+        assert(goals->snapshot()[0] == 20 && notifications == 1 && goals->available(1, 40));
+        receive = {};
+        assert(goals->snapshot()[0] == 0 && notifications == 2);
+        goals->record_drop();
+        assert(goals->snapshot()[3] == 1);
+        goals->set_wake({});
         std::vector<std::future<void>> contenders;
         for (int index = 0; index < 8; ++index) {
             contenders.push_back(std::async(std::launch::async, [goals] {

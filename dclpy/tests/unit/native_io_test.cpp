@@ -123,12 +123,17 @@ int main() {
         auto transient = std::make_unique<NativeIoDispatcher>(context);
         transient->connect_budget_wake();
         auto bytes = OwnedSampleBudget::reserve(context->sample_budget(), 1);
-        std::thread releasing([lease = std::move(bytes)]() mutable { lease.release(); });
+        auto goal = GoalStorageBudget::reserve(context->goal_storage_budget(), 31, 1);
+        std::thread releasing([lease = std::move(bytes), goal = std::move(goal)]() mutable {
+            lease.release();
+            goal = {};
+        });
         // Wake notification borrows the dispatcher, so racing its last owner
         // cannot cause UAF or move destruction/self-join onto the worker.
         transient.reset();
         releasing.join();
         assert(context->sample_budget()->snapshot()[0] == 0);
+        assert(context->goal_storage_budget()->snapshot()[0] == 0);
     }
     auto wait_set = std::make_shared<NativeWaitSet>(context);
     NativeIoDispatcher dispatcher(context);

@@ -83,8 +83,9 @@ void NativeIoDispatcher::connect_budget_wake() {
     // A weak_ptr.lock() callback could become its last owner on the native
     // worker and destroy/join that very worker from inside a sample release.
     auto signal = resource_wake_;
-    context_->sample_budget()->set_wake(std::make_shared<const std::function<void()>>(
-        [signal]() noexcept { signal->notify(); }));
+    auto wake = std::make_shared<const std::function<void()>>([signal]() noexcept { signal->notify(); });
+    context_->sample_budget()->set_wake(wake);
+    context_->goal_storage_budget()->set_wake(std::move(wake));
 }
 
 void NativeIoDispatcher::validate_route(const std::shared_ptr<CompletionPort>& port) {
