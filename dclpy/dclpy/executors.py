@@ -119,6 +119,15 @@ class SingleThreadedExecutor:
         if self._state in (ExecutorState.STOPPING, ExecutorState.STOPPED):
             raise ExecutorStoppedError("Executor no longer accepts work")
 
+    def _check_outbound_admission(self, entity: Any) -> _EntityRecord:
+        # Caller holds the attachment/admission domain through snapshot/submit.
+        self._check_admission()
+        entity._check_open()
+        record = self._records.get(entity)
+        if record is None or entity._owner is not self:
+            raise InvalidStateError("Asynchronous work needs an attached executor owner")
+        return record
+
     def add_node(self, node: Any) -> bool:
         if node.context is not self.context:
             raise InvalidStateError("Node belongs to a different Context")
@@ -252,10 +261,7 @@ class SingleThreadedExecutor:
 
     def _submit_publish(self, entity: Any, snapshot: Any) -> Future:
         with self._lock:
-            self._check_admission()
-            record = self._records.get(entity)
-            if record is None or entity._owner is not self:
-                raise InvalidStateError("Publisher needs an attached executor owner")
+            record = self._check_outbound_admission(entity)
             self._ensure_route()
             future = Future(executor=self)
             operation_id = self._next_operation
@@ -276,10 +282,7 @@ class SingleThreadedExecutor:
 
     def _submit_request(self, entity: Any, snapshot: Any, deadline: Any = None) -> Future:
         with self._lock:
-            self._check_admission()
-            record = self._records.get(entity)
-            if record is None or entity._owner is not self:
-                raise InvalidStateError("Client needs an attached executor owner")
+            record = self._check_outbound_admission(entity)
             self._ensure_route()
             deadline = deadline if deadline is not None else _native._OperationDeadline()
             future = Future(executor=self)
@@ -312,10 +315,7 @@ class SingleThreadedExecutor:
     def _submit_action_request(self, entity: Any, snapshot: Any, request_kind: Any,
                                deadline: Any = None, goal_id: Any = None) -> Future:
         with self._lock:
-            self._check_admission()
-            record = self._records.get(entity)
-            if record is None or entity._owner is not self:
-                raise InvalidStateError("ActionClient needs an attached executor owner")
+            record = self._check_outbound_admission(entity)
             self._ensure_route()
             deadline = deadline if deadline is not None else _native._OperationDeadline()
             future = Future(executor=self)

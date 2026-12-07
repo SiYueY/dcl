@@ -128,7 +128,8 @@ class ActionClient(Entity):
         # Public send may enter from another thread while the owner reconciles
         # native work. Reserve the record and submit in the same owner domain.
         with owner._lock:
-            self._check_open()
+            owner._check_outbound_admission(self)
+            self._tombstones.prune()
             if identifier in self._records:
                 raise InvalidArgumentError("goal_id is already tracked by this ActionClient")
             if len(self._records) >= self._max_goal_records:
@@ -176,13 +177,19 @@ class ActionClient(Entity):
         owner = self._owner
         if owner is None:
             raise InvalidStateError("get_result_async requires an attached executor")
-        message = self.action_type.Impl.GetResultService.Request().goal_id
-        message.uuid = list(goal_id.bytes)
-        request = self._request(self.action_type.Impl.GetResultService, goal_id=message)
-        future = owner._submit_action_request(
-            self, self.context._bindings.snapshot(self.action_type.Impl.GetResultService.Request, request),
-            _native._ActionRequestKind.RESULT, deadline, goal_id)
-        return future
+        with owner._lock:
+            owner._check_outbound_admission(self)
+            self._tombstones.prune()
+            message = request = snapshot = None
+            try:
+                message = self.action_type.Impl.GetResultService.Request().goal_id
+                message.uuid = list(goal_id.bytes)
+                request = self._request(self.action_type.Impl.GetResultService, goal_id=message)
+                snapshot = self.context._bindings.snapshot(self.action_type.Impl.GetResultService.Request, request)
+                return owner._submit_action_request(self, snapshot, _native._ActionRequestKind.RESULT,
+                                                    deadline, goal_id)
+            finally:
+                message = request = snapshot = None
 
     def _cancel_goal_async(self, goal_id: uuid.UUID, operation_timeout_sec: float | None = None) -> Any:
         deadline = _native._OperationDeadline(_timeout(operation_timeout_sec))
@@ -190,13 +197,19 @@ class ActionClient(Entity):
         owner = self._owner
         if owner is None:
             raise InvalidStateError("cancel_goal_async requires an attached executor")
-        info = self.action_type.Impl.CancelGoalService.Request().goal_info
-        info.goal_id.uuid = list(goal_id.bytes)
-        request = self._request(self.action_type.Impl.CancelGoalService, goal_info=info)
-        future = owner._submit_action_request(
-            self, self.context._bindings.snapshot(self.action_type.Impl.CancelGoalService.Request, request),
-            _native._ActionRequestKind.CANCEL, deadline, goal_id)
-        return future
+        with owner._lock:
+            owner._check_outbound_admission(self)
+            self._tombstones.prune()
+            info = request = snapshot = None
+            try:
+                info = self.action_type.Impl.CancelGoalService.Request().goal_info
+                info.goal_id.uuid = list(goal_id.bytes)
+                request = self._request(self.action_type.Impl.CancelGoalService, goal_info=info)
+                snapshot = self.context._bindings.snapshot(self.action_type.Impl.CancelGoalService.Request, request)
+                return owner._submit_action_request(self, snapshot, _native._ActionRequestKind.CANCEL,
+                                                    deadline, goal_id)
+            finally:
+                info = request = snapshot = None
 
     def _retire_candidate(self, operation_id: int) -> None:
         self._unreconciled.discard(operation_id)

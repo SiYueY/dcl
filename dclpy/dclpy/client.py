@@ -49,11 +49,18 @@ class Client(Entity):
     def call_async(self, request: Any, *, operation_timeout_sec: float | None = None) -> Any:
         deadline = _native._OperationDeadline(_timeout(operation_timeout_sec))
         self._check_open()
-        snapshot = self.context._bindings.snapshot(self.service_type.Request, request)
         owner = self._owner
         if owner is None:
             raise InvalidStateError("call_async requires an attached executor")
-        return owner._submit_request(self, snapshot, deadline)
+        with owner._lock:
+            owner._check_outbound_admission(self)
+            self._tombstones.prune()
+            snapshot = None
+            try:
+                snapshot = self.context._bindings.snapshot(self.service_type.Request, request)
+                return owner._submit_request(self, snapshot, deadline)
+            finally:
+                snapshot = None
 
     def service_is_ready(self) -> bool:
         self._check_open()

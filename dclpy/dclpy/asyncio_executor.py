@@ -67,6 +67,12 @@ class AsyncIOExecutor(SingleThreadedExecutor):
     def _is_managed_current_task(self) -> bool:
         return self._on_loop() and asyncio.current_task() in self._tasks
 
+    def _check_outbound_admission(self, entity: Any) -> Any:
+        record = super()._check_outbound_admission(entity)
+        if self._state is not ExecutorState.RUNNING or not self.loop.is_running() or self.loop.is_closed():
+            raise InvalidStateError("Asynchronous work requires a started executor and live event loop")
+        return record
+
     def start(self) -> None:
         if not self._on_loop():
             raise InvalidStateError("start must run on the bound event loop")

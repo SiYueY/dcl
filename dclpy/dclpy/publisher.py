@@ -30,12 +30,18 @@ class Publisher(Entity):
 
     def publish_async(self, message: Any) -> Any:
         self._check_open()
-        snapshot = self.context._bindings.snapshot(self.message_type, message)
         owner = self._owner
         if owner is None:
             from .exceptions import InvalidStateError
             raise InvalidStateError("publish_async requires an attached executor")
-        return owner._submit_publish(self, snapshot)
+        with owner._lock:
+            owner._check_outbound_admission(self)
+            snapshot = None
+            try:
+                snapshot = self.context._bindings.snapshot(self.message_type, message)
+                return owner._submit_publish(self, snapshot)
+            finally:
+                snapshot = None
 
     def actual_qos(self) -> Qos:
         self._check_open()
