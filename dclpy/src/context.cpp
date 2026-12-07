@@ -28,7 +28,8 @@ void bind_context(py::module_& module) {
         })
         .def("snapshot", &OperationBudget::snapshot);
     py::class_<OwnedSampleBudget::Lease>(module, "_OwnedStorageReservation")
-        .def_property_readonly("bytes", &OwnedSampleBudget::Lease::bytes);
+        .def_property_readonly("bytes", &OwnedSampleBudget::Lease::bytes)
+        .def("shrink", &OwnedSampleBudget::Lease::shrink);
     // UUID plus handle/state/feedback/map/storage owner fields and the native
     // bookkeeping lease. Logical retained storage, not Python heap/RSS bytes.
     constexpr auto goal_record_bytes = sizeof(dmw::GoalId) + 8 * sizeof(std::size_t) +
@@ -44,6 +45,13 @@ void bind_context(py::module_& module) {
         .def("receive_available", [](const OwnedSampleBudget& self) {
             return self.available(self.max_sample());
         })
+        .def("reserve_sample", [](const std::shared_ptr<OwnedSampleBudget>& self,
+                                  const std::optional<std::size_t>& bytes) {
+            auto wrapper = py::cast(OwnedSampleBudget::Lease{});
+            wrapper.cast<OwnedSampleBudget::Lease&>() =
+                OwnedSampleBudget::reserve(self, bytes.value_or(self->max_sample()));
+            return wrapper;
+        }, py::arg("bytes") = py::none())
         .def("reserve_goal_record", [](const std::shared_ptr<OwnedSampleBudget>& self) {
             return OwnedSampleBudget::reserve_metadata(self, goal_record_bytes);
         }, py::call_guard<py::gil_scoped_release>())

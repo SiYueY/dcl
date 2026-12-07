@@ -176,15 +176,24 @@ OwnedSample OwnedSample::freeze_goal(std::shared_ptr<const MessageBindingHandle>
     return result;
 }
 
-py::object OwnedSample::materialize() const {
+namespace {
+py::object materialize_value(const std::shared_ptr<const MessageBindingHandle>& binding,
+                             const void* sample, bool bounded_default) {
     check_gil();
-    auto instance = py::reinterpret_steal<py::object>(binding_->binding->create_instance());
+    auto instance = py::reinterpret_steal<py::object>(binding->binding->create_instance());
     if (!instance) throw py::error_already_set();
-    auto* destination = binding_->binding->sample_ptr(instance.ptr());
+    auto* destination = binding->binding->sample_ptr(instance.ptr());
     if (!destination) throw py::import_error("Message factory returned an invalid instance");
+    if (bounded_default) {
+        const auto bytes = OwnedSample::measure_python(binding, instance);
+        if (bytes > binding->budget->max_sample()) {
+            // The existing single-sample rejection path records the failure.
+            (void)OwnedSampleBudget::reserve(binding->budget, bytes);
+        }
+    }
     using Status = dmw::fastdds::MessageTypeAdapter::ReceiveCommitStatus;
     const auto status =
-        dmw::fastdds::MessageTypeAdapter::receive_commit(binding_->type)(sample_, destination);
+        dmw::fastdds::MessageTypeAdapter::receive_commit(binding->type)(sample, destination);
     if (status == Status::AllocationFailure) throw std::bad_alloc();
     if (status != Status::Success) {
         const auto code = status == Status::ResourceExhausted ? dmw::ErrorCode::ResourceExhausted
@@ -192,6 +201,11 @@ py::object OwnedSample::materialize() const {
         throw MiddlewareFailure(dmw::Error(code, "Receive commit provider failed"));
     }
     return instance;
+}
+} // namespace
+
+py::object OwnedSample::materialize() const {
+    return materialize_value(binding_, sample_, false);
 }
 
 void BindingRegistry::retain_provider(py::handle type) {
@@ -355,7 +369,22 @@ void bind_type_support(py::module_& module) {
             }
             return wrapper;
         })
-        .def("materialize", &OwnedSample::materialize);
+        .def("materialize", &OwnedSample::materialize)
+        .def("materialize_owned", [](const OwnedSample& self) {
+            // Allocate the value holder before any quota handoff. Both the
+            // default destination and transactional commit scratch are paid.
+            auto storage = py::cast(OwnedSampleBudget::Lease{});
+            auto& reservation = storage.cast<OwnedSampleBudget::Lease&>();
+            const auto& budget = self.binding()->budget;
+            reservation = OwnedSampleBudget::reserve(budget, budget->max_sample());
+            auto scratch = OwnedSampleBudget::reserve(budget, self.measure());
+            auto value = materialize_value(self.binding(), self.get(), true);
+            const auto bytes = OwnedSample::measure_python(self.binding(), value);
+            if (bytes > reservation.bytes())
+                (void)OwnedSampleBudget::reserve(budget, bytes);
+            reservation.shrink(bytes);
+            return py::make_tuple(value, storage);
+        });
     py::class_<BindingRegistry>(module, "_BindingRegistry")
         .def(py::init<std::shared_ptr<OwnedSampleBudget>>(), py::arg("sample_budget") = nullptr)
         .def("message", &BindingRegistry::message)

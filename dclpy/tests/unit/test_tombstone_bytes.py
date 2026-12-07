@@ -118,6 +118,7 @@ def test_tombstone_deadline_wakes_infinite_spin_and_restores_suspended_service()
         peer_owner.add_node(peer)
         errors = []
         waits = []
+        waiting = threading.Event()
         owner._ensure_route()
         original_wait_set = owner._wait_set
 
@@ -127,7 +128,11 @@ def test_tombstone_deadline_wakes_infinite_spin_and_restores_suspended_service()
 
             def wait(self, timeout):
                 waits.append(timeout)
-                return original_wait_set.wait(timeout)
+                waiting.set()
+                try:
+                    return original_wait_set.wait(timeout)
+                finally:
+                    waiting.clear()
 
         owner._wait_set = WaitSet()
 
@@ -147,8 +152,12 @@ def test_tombstone_deadline_wakes_infinite_spin_and_restores_suspended_service()
             future = source.call_async(Trigger.Request())
             await asyncio.wait_for(future, 5)
             deadline = time.monotonic() + 5
-            while owner._operations and time.monotonic() < deadline:
+            while time.monotonic() < deadline:
+                if (not owner._operations and waiting.is_set() and
+                        context.resource_usage()["owned_payload_bytes"].current == native._TOMBSTONE_BYTES):
+                    break
                 await asyncio.sleep(0.001)
+            assert waiting.is_set() and not owner._operations
             assert context.resource_usage()["owned_payload_bytes"].current == native._TOMBSTONE_BYTES
             # Exactly 129 ordinary bytes held: the next max-sample receive
             # cannot fit. Only TTL retirement can restore it while fillers live.

@@ -109,11 +109,19 @@ class ActionClient(Entity):
             return uuid.UUID(bytes=bytes(value))
         raise InvalidArgumentError("goal_id must be 16 bytes")
 
-    def _request(self, service: Any, **fields: Any) -> Any:
-        request = service.Request()
-        for name, value in fields.items():
-            setattr(request, name, value)
-        return request
+    def _new_request(self, service: Any) -> Any:
+        request = storage = None
+        try:
+            storage = self.context._sample_budget.reserve_sample()
+            limit = storage.bytes
+            request = service.Request()
+            size = self.context._bindings.measure(service.Request, request)
+            if size > limit:
+                self.context._sample_budget.reserve_sample(size)  # Single-sample rejection before copying fields.
+            storage.shrink(size)
+            return request, storage, limit
+        finally:
+            request = storage = None
 
     def send_goal_async(self, goal: Any, feedback_callback: Any = None, goal_id: Any = None,
                         *, operation_timeout_sec: float | None = None) -> Any:
@@ -135,23 +143,44 @@ class ActionClient(Entity):
             if len(self._records) >= self._max_goal_records:
                 self.context._resource_denied("goal_records")
                 raise ResourceExhaustedError("ActionClient goal record capacity exhausted")
-            request = snapshot = handle = None
+            request = snapshot = handle = frozen = goal_value = None
+            envelope_storage = goal_storage = goal_copy_storage = None
             try:
                 handle = ClientGoalHandle._create(self, identifier)
                 self._records[identifier] = handle
                 if feedback_callback is not None:
                     self._feedback_callbacks[identifier] = feedback_callback
-                goal_id_message = self.action_type.Impl.SendGoalService.Request().goal_id
-                goal_id_message.uuid = list(identifier.bytes)
-                request = self._request(self.action_type.Impl.SendGoalService, goal_id=goal_id_message, goal=goal)
-                snapshot = self.context._bindings.snapshot(self.action_type.Impl.SendGoalService.Request, request)
+                # Capture mutable caller data once. The private materialized
+                # value and field-assignment scratch each have their own lease.
+                frozen = self.context._bindings.snapshot(self.action_type.Goal, goal)
+                goal_bytes = frozen.measure()
+                goal_value, goal_storage = frozen.materialize_owned()
+                frozen = None
+                request_type = self.action_type.Impl.SendGoalService.Request
+                request, envelope_storage, limit = self._new_request(self.action_type.Impl.SendGoalService)
+                default_goal_bytes = self.context._bindings.measure(self.action_type.Goal, request.goal)
+                if default_goal_bytes > envelope_storage.bytes:
+                    raise InvalidStateError("Provider Goal measurement exceeds its envelope")
+                envelope_bytes = envelope_storage.bytes - default_goal_bytes + goal_bytes
+                if envelope_bytes > limit:
+                    self.context._sample_budget.reserve_sample(envelope_bytes)
+                goal_copy_storage = self.context._sample_budget.reserve_sample(goal_bytes)
+                request.goal_id.uuid = list(identifier.bytes)
+                request.goal = goal_value
+                goal_value = goal_storage = None
+                snapshot = self.context._bindings.snapshot(request_type, request)
+                # Destroy the temporary envelope before its two byte owners
+                # retire and before the original native request is admitted.
+                request = None
+                envelope_storage = goal_copy_storage = None
                 return owner._submit_action_request(self, snapshot, _native._ActionRequestKind.GOAL,
                                                     deadline, identifier)
             except BaseException:
                 self._retire_goal(identifier)
                 raise
             finally:
-                request = snapshot = handle = None
+                request = snapshot = handle = frozen = goal_value = None
+                envelope_storage = goal_storage = goal_copy_storage = None
 
     def server_is_ready(self) -> bool:
         self._check_open()
@@ -180,16 +209,16 @@ class ActionClient(Entity):
         with owner._lock:
             owner._check_outbound_admission(self)
             self._tombstones.prune()
-            message = request = snapshot = None
+            request = snapshot = storage = None
             try:
-                message = self.action_type.Impl.GetResultService.Request().goal_id
-                message.uuid = list(goal_id.bytes)
-                request = self._request(self.action_type.Impl.GetResultService, goal_id=message)
+                request, storage, _ = self._new_request(self.action_type.Impl.GetResultService)
+                request.goal_id.uuid = list(goal_id.bytes)
                 snapshot = self.context._bindings.snapshot(self.action_type.Impl.GetResultService.Request, request)
+                request = storage = None
                 return owner._submit_action_request(self, snapshot, _native._ActionRequestKind.RESULT,
                                                     deadline, goal_id)
             finally:
-                message = request = snapshot = None
+                request = snapshot = storage = None
 
     def _cancel_goal_async(self, goal_id: uuid.UUID, operation_timeout_sec: float | None = None) -> Any:
         deadline = _native._OperationDeadline(_timeout(operation_timeout_sec))
@@ -200,16 +229,16 @@ class ActionClient(Entity):
         with owner._lock:
             owner._check_outbound_admission(self)
             self._tombstones.prune()
-            info = request = snapshot = None
+            request = snapshot = storage = None
             try:
-                info = self.action_type.Impl.CancelGoalService.Request().goal_info
-                info.goal_id.uuid = list(goal_id.bytes)
-                request = self._request(self.action_type.Impl.CancelGoalService, goal_info=info)
+                request, storage, _ = self._new_request(self.action_type.Impl.CancelGoalService)
+                request.goal_info.goal_id.uuid = list(goal_id.bytes)
                 snapshot = self.context._bindings.snapshot(self.action_type.Impl.CancelGoalService.Request, request)
+                request = storage = None
                 return owner._submit_action_request(self, snapshot, _native._ActionRequestKind.CANCEL,
                                                     deadline, goal_id)
             finally:
-                info = request = snapshot = None
+                request = snapshot = storage = None
 
     def _retire_candidate(self, operation_id: int) -> None:
         self._unreconciled.discard(operation_id)
