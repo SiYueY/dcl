@@ -213,6 +213,9 @@ void BindingRegistry::retain_provider(py::handle type) {
 std::shared_ptr<const MessageBindingHandle> BindingRegistry::message(py::handle type) {
     const auto* binding = capsule<DclpyMessageBindingV1>(type, "__dclpy_message_binding__", "dclpy.MessageBindingV1");
     check_binding(binding);
+    const auto found = messages_.find(binding);
+    if (found != messages_.end() && found->second.validated_class.is(type))
+        return found->second.handle;
     auto instance = py::reinterpret_steal<py::object>(binding->create_instance());
     if (!instance) throw py::error_already_set();
     const auto matches = PyObject_IsInstance(instance.ptr(), type.ptr());
@@ -220,10 +223,9 @@ std::shared_ptr<const MessageBindingHandle> BindingRegistry::message(py::handle 
     if (!matches || !binding->is_instance(instance.ptr()) || !binding->sample_ptr(instance.ptr()))
         throw py::import_error("Message class disagrees with its factory adapter");
     retain_provider(type);
-    const auto found = messages_.find(binding);
-    if (found != messages_.end()) return found->second;
+    if (found != messages_.end()) return found->second.handle;
     auto handle = std::make_shared<MessageBindingHandle>(MessageBindingHandle{binding, *binding->message_type(), budget_});
-    messages_.emplace(binding, handle);
+    messages_.emplace(binding, MessageEntry{handle, py::reinterpret_borrow<py::object>(type)});
     return handle;
 }
 
@@ -316,7 +318,7 @@ void BindingRegistry::clear() {
     // Handles retained outside the registry prove that the teardown barrier has
     // not finished; unloading a provider here would invalidate native hooks.
     for (const auto& entry : messages_) {
-        if (entry.second.use_count() != 1)
+        if (entry.second.handle.use_count() != 1)
             throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::Busy, "Native samples still retain interface bindings"));
     }
     messages_.clear();

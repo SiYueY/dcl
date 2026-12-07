@@ -21,7 +21,12 @@ public:
 private:
     std::shared_ptr<OwnedSampleBudget> budget_;
     void retain_provider(pybind11::handle type);
-    std::unordered_map<const DclpyMessageBindingV1*, std::shared_ptr<const MessageBindingHandle>> messages_;
+    struct MessageEntry {
+        std::shared_ptr<const MessageBindingHandle> handle;
+        // Registry-only Python ownership; never copied into native work.
+        pybind11::object validated_class;
+    };
+    std::unordered_map<const DclpyMessageBindingV1*, MessageEntry> messages_;
     std::vector<pybind11::object> providers_;
 };
 
