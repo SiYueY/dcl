@@ -1,8 +1,10 @@
 #include "owned_sample_budget.hpp"
 #include "goal_storage_budget.hpp"
+#include "response_storage.hpp"
 
 #include <cassert>
 #include <future>
+#include <thread>
 #include <vector>
 
 using dclpy::OwnedSampleBudget;
@@ -21,6 +23,34 @@ template <class Function> void rejected(Function function) {
 } // namespace
 
 int main() {
+    {
+        auto budget = std::make_shared<dclpy::OwnedSampleBudget>(128, 2048, 512, 64, 128);
+        auto storage = std::make_shared<dclpy::ResponseStorage>(nullptr, budget, 1);
+        std::atomic<int> active{0}, successes{0};
+        std::vector<std::thread> threads;
+        for (int n = 0; n < 8; ++n) threads.emplace_back([&] {
+            for (int k = 0; k < 1000; ++k) {
+                auto loan = storage->try_loan();
+                if (!loan) continue;
+                assert(active.fetch_add(1) == 0);
+                loan->validate(nullptr, budget, 1);
+                loan->check_size(128);
+                assert(active.fetch_sub(1) == 1);
+                ++successes;
+            }
+        });
+        for (auto& thread : threads) thread.join();
+        assert(successes > 0 && budget->snapshot()[0] == 128);
+        auto loan = storage->try_loan();
+        storage.reset();
+        assert(budget->snapshot()[0] == 128);
+        bool foreign = false, oversized = false;
+        try { loan->validate(nullptr, budget, 2); } catch (const dclpy::MiddlewareFailure&) { foreign = true; }
+        try { loan->check_size(129); } catch (const dclpy::MiddlewareFailure&) { oversized = true; }
+        assert(foreign && oversized && budget->snapshot()[3] == 1);
+        loan.reset();
+        assert(budget->snapshot()[0] == 0);
+    }
     {
         using dclpy::GoalStorageBudget;
         auto goals = std::make_shared<GoalStorageBudget>(100, 60);

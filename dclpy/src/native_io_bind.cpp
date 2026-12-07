@@ -7,6 +7,9 @@ namespace py = pybind11;
 
 namespace dclpy {
 void bind_native_io(py::module_ &module) {
+  py::class_<ResponseStorage::Loan, std::shared_ptr<ResponseStorage::Loan>>(module, "_ResponseLoan");
+  py::class_<ResponseStorage, std::shared_ptr<ResponseStorage>>(module, "_ResponseStorage")
+      .def("try_loan", &ResponseStorage::try_loan, py::call_guard<py::gil_scoped_release>());
   py::class_<OperationDeadline>(module, "_OperationDeadline")
       .def(py::init<std::optional<double>>(), py::arg("timeout") = py::none())
       .def("expired", &OperationDeadline::expired)
@@ -90,7 +93,8 @@ void bind_native_io(py::module_ &module) {
            py::call_guard<py::gil_scoped_release>())
       .def("cancel", &ClientRequestWork::cancel,
            py::call_guard<py::gil_scoped_release>())
-      .def_property_readonly("send_started", &ClientRequestWork::send_started);
+      .def_property_readonly("send_started", &ClientRequestWork::send_started)
+      .def_property_readonly("response_storage", &ClientRequestWork::response_storage);
   py::enum_<ActionRequestKind>(module, "_ActionRequestKind")
       .value("GOAL", ActionRequestKind::Goal)
       .value("CANCEL", ActionRequestKind::Cancel)

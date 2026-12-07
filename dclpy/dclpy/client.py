@@ -26,6 +26,7 @@ _LOGGER = logging.getLogger(__name__)
 class _EarlyResponse:
     response: Any
     candidates: frozenset[int]
+    storage: Any
 
 
 class Client(Entity):
@@ -122,8 +123,29 @@ class Client(Entity):
         self._retire_candidate(operation_id)
         return keep
 
+    def _response_loan(self) -> Any:
+        pending = False
+        with self._owner._lock:
+            for operation in self._owner._operations.values():
+                if operation.entity is self and operation.native_work is not None:
+                    pending = True
+                    loan = operation.native_work.response_storage.try_loan()
+                    if loan is not None:
+                        return loan
+        if pending:
+            raise ResourceExhaustedError("Prepaid response backing is retained by early responses")
+        # Unknown/late responses still require bounded admission before take.
+        return self._native.response_storage().try_loan()
+
     def _take_response(self, pin: Any) -> None:
-        received = self._native.receive(pin)
+        try:
+            storage = self._response_loan()
+            received = self._native.receive(pin, storage)
+        except ResourceExhaustedError as cause:
+            self._request_close(cause)
+            self._owner._cancel_entity_operations(self, cause)
+            self._early.clear()
+            return
         if received is None:
             return
         request_id, response = received
@@ -138,8 +160,9 @@ class Client(Entity):
             self._tombstone(request_id)
             self._owner._complete_request(operation_id, response)
             return
-        candidates = frozenset(operation_id for operation_id in self._unreconciled
-                               if self._owner._operations[operation_id].native_work.send_started)
+        with self._owner._lock:
+            candidates = frozenset(operation_id for operation_id in self._unreconciled
+                                   if self._owner._operations[operation_id].native_work.send_started)
         if not candidates:
             _LOGGER.debug("Dropping unknown service response with no unreconciled native send")
             return
@@ -151,7 +174,7 @@ class Client(Entity):
             self._owner._cancel_entity_operations(self, cause)
             self._early.clear()
             return
-        self._early[request_id] = _EarlyResponse(response, candidates)
+        self._early[request_id] = _EarlyResponse(response, candidates, storage)
 
     def _cancel_operation(self, operation_id: int, operation: Any) -> None:
         operation.native_work.cancel()

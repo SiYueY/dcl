@@ -1,14 +1,18 @@
 #include "module.hpp"
 #include "service.hpp"
+#include "response_storage.hpp"
 
 namespace py = pybind11;
 namespace dclpy {
 namespace {
-py::object receive_response(NativeClient& self, const std::shared_ptr<DispatchPin>& pin) {
+py::object receive_response(NativeClient& self, const std::shared_ptr<DispatchPin>& pin,
+                            const std::shared_ptr<ResponseStorage::Loan>& storage) {
     auto typed = std::dynamic_pointer_cast<TypedDispatchPin<dmw::Client>>(pin);
     if (!typed || !typed->lease.belongs_to(self.backing().get()))
         throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::TypeMismatch, "Foreign client dispatch pin"));
     if (!typed->lease) throw EntityClosed();
+    if (!storage) throw std::logic_error("Response receive requires prepaid storage");
+    storage->validate(self.type()->response->binding, self.type()->response->budget, self.entity_id());
     const auto* binding = self.type()->response->binding;
     auto* instance = binding->create_instance();
     if (!instance) throw py::error_already_set();
@@ -20,6 +24,7 @@ py::object receive_response(NativeClient& self, const std::shared_ptr<DispatchPi
     }
     dmw::RequestId request_id;
     if (!unwrap(typed->lease->read_response(sample, request_id))) return py::none();
+    storage->check_size(OwnedSample::measure_python(self.type()->response, object));
     return py::make_tuple(request_id, object);
 }
 }
@@ -34,6 +39,10 @@ void bind_services(py::module_& module) {
     client.def(py::init<std::shared_ptr<NativeNode>, std::shared_ptr<const ServiceBindingHandle>,
                          const std::string&, const dmw::Qos&>(), py::call_guard<py::gil_scoped_release>())
         .def("receive", &receive_response)
+        .def("response_storage", [](NativeClient& self) {
+            auto admission = self.backing()->operation();
+            return std::make_shared<ResponseStorage>(self.type()->response->binding, self.type()->response->budget, self.entity_id());
+        }, py::call_guard<py::gil_scoped_release>())
         .def("retire_binding", &NativeClient::retire_binding)
         .def("service_is_ready", [](NativeClient& self) {
             return unwrap(self.backing()->operation()->service_is_available());

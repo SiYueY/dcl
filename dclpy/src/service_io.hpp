@@ -4,13 +4,17 @@
 #include "native_io.hpp"
 #include <cstdio>
 #include "service.hpp"
+#include "response_storage.hpp"
 
 namespace dclpy {
 
 class ClientRequestWork {
 public:
     ClientRequestWork(NativeClient& client, const OwnedSample& sample, OperationDeadline deadline = OperationDeadline{})
-    : lease_(client.backing()->work()), sample_(sample.clone()), deadline_(std::move(deadline)) {
+    : lease_(client.backing()->work()),
+      response_(std::make_shared<ResponseStorage>(client.type()->response->binding,
+                                                   client.type()->response->budget, client.entity_id())),
+      sample_(sample.clone()), deadline_(std::move(deadline)) {
         if (sample.binding()->binding != client.type()->request->binding)
             throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::TypeMismatch, "Foreign service request descriptor"));
     }
@@ -26,6 +30,7 @@ public:
             if (ticket_) (void)dispatcher->cancel_queued(ticket_);
         }
     }
+    const std::shared_ptr<ResponseStorage>& response_storage() const noexcept { return response_; }
     bool send_started() const noexcept { return send_started_.load(std::memory_order_acquire); }
     void send(CompletionRecord& completion) {
         if (cancel_requested_.load(std::memory_order_acquire)) {
@@ -38,6 +43,7 @@ public:
     }
 private:
     WorkLease<dmw::Client> lease_;
+    std::shared_ptr<ResponseStorage> response_;
     OwnedSample sample_;
     const OperationDeadline deadline_;
     std::atomic<bool> send_started_{false}, cancel_requested_{false};
