@@ -2,6 +2,8 @@ import asyncio
 import time
 
 import pytest
+
+from _peer_setup import peer_barrier
 from std_msgs_dclpy.msg import Int8, String
 from std_srvs_dclpy.srv import Trigger
 
@@ -50,12 +52,14 @@ def test_service_response_uses_send_reservation_when_ordinary_bytes_are_full():
 
         server_node.create_service(Trigger, "/response_prepaid", callback)
         client = client_node.create_client(Trigger, "/response_prepaid")
+        establish = peer_barrier(client_node, server_node, "/resource_peer_setup")
         client_owner.add_node(client_node)
         server_owner.add_node(server_node)
         client_owner.start()
         server_owner.start()
         fillers = []
         try:
+            await establish()
             await until(client.service_is_ready)
             future = client.call_async(Trigger.Request())
             await asyncio.wait_for(entered.wait(), 5)
@@ -96,11 +100,13 @@ def test_response_over_sample_limit_fails_original_future_and_closes_only_client
         server_node.create_service(Trigger, "/response_oversized",
                                    lambda request, response: Trigger.Response(success=True, message="x" * 512))
         client = client_node.create_client(Trigger, "/response_oversized")
+        establish = peer_barrier(client_node, server_node, "/resource_peer_setup")
         client_owner.add_node(client_node)
         server_owner.add_node(server_node)
         client_owner.start()
         server_owner.start()
         try:
+            await establish()
             await until(client.service_is_ready)
             future = client.call_async(Trigger.Request())
             await until(future.done)

@@ -3,6 +3,8 @@ import time
 import uuid
 
 import pytest
+
+from _peer_setup import peer_barrier
 from example_interfaces_dclpy.action import Fibonacci
 from std_msgs_dclpy.msg import Int8, String
 
@@ -71,11 +73,13 @@ def test_action_response_uses_original_reservation_at_full_ordinary_capacity(cha
         server = ActionServer(server_node, Fibonacci, "/action_response_prepaid", execute,
                               goal_callback=goal, cancel_callback=cancel)
         client = ActionClient(client_node, Fibonacci, "/action_response_prepaid")
+        establish = peer_barrier(client_node, server_node, "/resource_peer_setup")
         client_owner.add_node(client_node)
         server_owner.add_node(server_node)
         client_owner.start()
         server_owner.start()
         try:
+            await establish()
             await until(client.server_is_ready)
             future = client.send_goal_async(Fibonacci.Goal(order=1))
             await until(future.done)
@@ -121,11 +125,13 @@ def test_oversized_action_result_fails_original_future_and_closes_only_client():
         ActionServer(server_node, Fibonacci, "/action_response_drop",
                      lambda handle: Fibonacci.Result(sequence=list(range(100))))
         client = ActionClient(client_node, Fibonacci, "/action_response_drop")
+        establish = peer_barrier(client_node, server_node, "/resource_peer_setup")
         client_owner.add_node(client_node)
         server_owner.add_node(server_node)
         client_owner.start()
         server_owner.start()
         try:
+            await establish()
             await until(client.server_is_ready)
             handle = await asyncio.wait_for(client.send_goal_async(Fibonacci.Goal(order=1)), 5)
             future = handle.get_result_async()
@@ -197,14 +203,16 @@ def test_actual_early_action_channels_hold_distinct_loans_and_kind_specific_cand
 
         ActionServer(server_node, Fibonacci, "/action_early_response", execute)
         client = ActionClient(client_node, Fibonacci, "/action_early_response")
+        establish = peer_barrier(client_node, server_node, "/resource_peer_setup")
         client_owner.add_node(client_node)
         server_owner.add_node(server_node)
         original = client_owner._drain_completions
-        client_owner._drain_completions = lambda: None
         client_owner.start()
         server_owner.start()
         try:
+            await establish()
             await until(client.server_is_ready)
+            client_owner._drain_completions = lambda: None
             goal = client.send_goal_async(Fibonacci.Goal(order=1))
             await until(lambda: any(entry.kind == "goal" for entry in client._early.values()))
             cancel = client._cancel_goal_async(uuid.UUID(int=0), None)
