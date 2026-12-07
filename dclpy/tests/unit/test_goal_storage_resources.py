@@ -134,6 +134,7 @@ def test_pending_result_delivery_uses_cache_backing_when_ordinary_payload_pool_i
             await until(lambda: goals)
             result = handle.get_result_async()
             await until(lambda: server._pending_results and server._status_inflight_ticket is None)
+            record_bytes = sum(reservation.bytes for reservation in client._records._storage.values())
             limit = policy.max_owned_payload_bytes - policy.reserved_control_payload_bytes + policy.max_control_sample_bytes
             while limit - context.resource_usage()["owned_payload_bytes"].current >= 33:
                 size = min(policy.max_sample_bytes, limit - context.resource_usage()["owned_payload_bytes"].current)
@@ -148,9 +149,10 @@ def test_pending_result_delivery_uses_cache_backing_when_ordinary_payload_pool_i
             request_size = context._bindings.measure(Fibonacci.Impl.GetResultService.Request,
                                                      Fibonacci.Impl.GetResultService.Request())
             # Completion retires the original outgoing GetResult snapshot and
-            # its send-time response backing. No new result clone is admitted.
+            # its send-time response backing and terminal Client Goal record.
+            # No new result clone is admitted.
             await until(lambda: context.resource_usage()["owned_payload_bytes"].current ==
-                        limit - request_size - policy.max_sample_bytes)
+                        limit - request_size - policy.max_sample_bytes - record_bytes)
             assert not server._pending_results and owner._fault is None
         finally:
             fillers.clear()

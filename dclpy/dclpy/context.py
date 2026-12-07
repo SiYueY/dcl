@@ -249,15 +249,17 @@ class Context:
 
     def _resource_acquired(self, kind: ResourceKind) -> None:
         with self._lock:
-            self._resource_current[kind] += 1
-            self._resource_high_watermarks[kind] = max(
-                self._resource_high_watermarks[kind], self._resource_current[kind])
+            current = self._resource_current[kind] + 1
+            high_watermark = max(self._resource_high_watermarks[kind], current)
+            self._resource_current[kind] = current
+            self._resource_high_watermarks[kind] = high_watermark
 
-    def _resource_released(self, kind: ResourceKind) -> None:
+    def _resource_released(self, kind: ResourceKind, count: int = 1) -> None:
         with self._lock:
-            if self._resource_current[kind] == 0:
+            if not 0 <= count <= self._resource_current[kind]:
                 raise InvalidStateError("Unbalanced resource retirement")
-            self._resource_current[kind] -= 1
+            current = self._resource_current[kind] - count
+            self._resource_current[kind] = current
 
     def _resource_denied(self, kind: ResourceKind, *, drop: bool = False) -> None:
         with self._lock:

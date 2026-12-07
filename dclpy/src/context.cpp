@@ -1,5 +1,6 @@
 #include "module.hpp"
 #include "early_response_storage.hpp"
+#include "dmw/action_common.hpp"
 #include <pybind11/stl.h>
 
 namespace py = pybind11;
@@ -26,9 +27,19 @@ void bind_context(py::module_& module) {
             return OperationBudget::reserve(self);
         })
         .def("snapshot", &OperationBudget::snapshot);
+    py::class_<OwnedSampleBudget::Lease>(module, "_OwnedStorageReservation")
+        .def_property_readonly("bytes", &OwnedSampleBudget::Lease::bytes);
+    // UUID plus handle/state/feedback/map/storage owner fields and the native
+    // bookkeeping lease. Logical retained storage, not Python heap/RSS bytes.
+    constexpr auto goal_record_bytes = sizeof(dmw::GoalId) + 8 * sizeof(std::size_t) +
+                                       sizeof(OwnedSampleBudget::Lease);
+    module.attr("_CLIENT_GOAL_RECORD_BYTES") = goal_record_bytes;
     py::class_<OwnedSampleBudget, std::shared_ptr<OwnedSampleBudget>>(module, "_OwnedSampleBudget")
         .def(py::init<std::size_t, std::size_t, std::size_t, std::size_t, std::size_t>())
-        .def("snapshot", &OwnedSampleBudget::snapshot);
+        .def("snapshot", &OwnedSampleBudget::snapshot)
+        .def("reserve_goal_record", [](const std::shared_ptr<OwnedSampleBudget>& self) {
+            return OwnedSampleBudget::reserve_metadata(self, goal_record_bytes);
+        }, py::call_guard<py::gil_scoped_release>());
 
     py::enum_<EntityState>(module, "_EntityState")
         .value("OPEN", EntityState::Open).value("CLOSING", EntityState::Closing)

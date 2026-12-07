@@ -12,31 +12,49 @@ class _TrackedMap(dict):
         super().__init__()
         self.context, self.kind, self.limit = context, kind, limit
         self._lock = threading.RLock()
+        self._storage = {}
 
     def __setitem__(self, key, value):
         with self._lock:
-            fresh = key not in self
-            if fresh and len(self) >= self.limit:
+            if key in self:
+                super().__setitem__(key, value)
+                return
+            if len(self) >= self.limit:
                 self.context._resource_denied(self.kind)
                 raise ResourceExhaustedError(f"{self.kind} capacity exhausted")
-            super().__setitem__(key, value)
-            if fresh:
-                self.context._resource_acquired(self.kind)
+            # Count the pre-admission reservation before allocation/publication.
+            self.context._resource_acquired(self.kind)
+            storage = None
+            try:
+                if self.kind == "goal_records":
+                    try:
+                        storage = self.context._sample_budget.reserve_goal_record()
+                    except ResourceExhaustedError:
+                        self.context._resource_denied(self.kind)
+                        raise
+                    self._storage[key] = storage
+                super().__setitem__(key, value)
+            except BaseException:
+                self._storage.pop(key, None)
+                self.context._resource_released(self.kind)
+                raise
+            finally:
+                storage = None
 
     def pop(self, key, default=None):
         with self._lock:
             if key not in self:
                 return default
-            value = super().pop(key)
             self.context._resource_released(self.kind)
+            value = super().pop(key)
+            self._storage.pop(key, None)
             return value
 
     def clear(self):
         with self._lock:
-            count = len(self)
+            self.context._resource_released(self.kind, len(self))
             super().clear()
-            for _ in range(count):
-                self.context._resource_released(self.kind)
+            self._storage.clear()
 
 
 class _Tombstones:
