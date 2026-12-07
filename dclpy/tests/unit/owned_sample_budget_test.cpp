@@ -70,6 +70,7 @@ int main() {
                 if (!loan) continue;
                 assert(active.fetch_add(1) == 0);
                 loan->validate(nullptr, budget, 1);
+                loan->validate_scratch(budget, 1);
                 loan->check_size(128);
                 assert(active.fetch_sub(1) == 1);
                 ++successes;
@@ -80,10 +81,15 @@ int main() {
         auto loan = storage->try_loan();
         storage.reset();
         assert(budget->snapshot()[0] == 128);
-        bool foreign = false, oversized = false;
+        bool foreign = false, oversized = false, foreign_scratch = false, foreign_budget = false;
+        auto other_budget = std::make_shared<OwnedSampleBudget>(128, 2048, 512, 64, 128);
+        try { loan->validate_scratch(budget, 2); }
+        catch (const dclpy::MiddlewareFailure&) { foreign_scratch = true; }
+        try { loan->validate_scratch(other_budget, 1); }
+        catch (const dclpy::MiddlewareFailure&) { foreign_budget = true; }
         try { loan->validate(nullptr, budget, 2); } catch (const dclpy::MiddlewareFailure&) { foreign = true; }
         try { loan->check_size(129); } catch (const dclpy::MiddlewareFailure&) { oversized = true; }
-        assert(foreign && oversized && budget->snapshot()[3] == 1);
+        assert(foreign && foreign_scratch && foreign_budget && oversized && budget->snapshot()[3] == 1);
         loan.reset();
         assert(budget->snapshot()[0] == 0);
     }

@@ -2,6 +2,7 @@
 #include "binding_registry.hpp"
 #include "module.hpp"
 #include "response_storage.hpp"
+#include "topic_receive.hpp"
 
 namespace py = pybind11;
 namespace dclpy {
@@ -99,26 +100,6 @@ py::object receive(const std::shared_ptr<const MessageBindingHandle> &type,
     return py::none();
   if (storage) storage->check_size(OwnedSample::measure_python(type, object));
   return py::make_tuple(request_id, object);
-}
-
-template <typename Reader>
-py::object
-receive_topic(const std::shared_ptr<const MessageBindingHandle> &type,
-              Reader &&reader) {
-  auto *instance = type->binding->create_instance();
-  if (!instance)
-    throw py::error_already_set();
-  auto object = py::reinterpret_steal<py::object>(instance);
-  auto *sample = type->binding->sample_ptr(object.ptr());
-  if (!sample) {
-    if (PyErr_Occurred())
-      throw py::error_already_set();
-    throw py::type_error("Action provider created an invalid receive instance");
-  }
-  dmw::MessageInfo info;
-  if (!unwrap(reader(sample, info)))
-    return py::none();
-  return object;
 }
 
 template <typename T>
@@ -283,26 +264,26 @@ void bind_actions(py::module_ &module) {
            })
       .def("receive_feedback",
            [](NativeActionClient &self,
-              const std::shared_ptr<DispatchPin> &pin) {
+              const std::shared_ptr<DispatchPin> &pin, py::object scratch, bool discard) {
              auto &lease = checked_pin(pin, self.backing(),
                                        "Foreign ActionClient dispatch pin");
              return receive_topic(
                  self.type()->feedback_message,
                  [&lease](void *sample, dmw::MessageInfo &info) {
                    return lease.read_feedback(sample, info);
-                 });
-           })
+                 }, std::move(scratch), self.entity_id(), discard);
+           }, py::arg("pin"), py::arg("scratch") = py::none(), py::arg("discard") = false)
       .def("receive_status",
            [](NativeActionClient &self,
-              const std::shared_ptr<DispatchPin> &pin) {
+              const std::shared_ptr<DispatchPin> &pin, py::object scratch, bool discard) {
              auto &lease = checked_pin(pin, self.backing(),
                                        "Foreign ActionClient dispatch pin");
              return receive_topic(
                  self.type()->status_message,
                  [&lease](void *sample, dmw::MessageInfo &info) {
                    return lease.read_status(sample, info);
-                 });
-           })
+                 }, std::move(scratch), self.entity_id(), discard);
+           }, py::arg("pin"), py::arg("scratch") = py::none(), py::arg("discard") = false)
       .def(
           "server_is_ready",
           [](NativeActionClient &self) {

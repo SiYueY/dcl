@@ -43,7 +43,7 @@ class AsyncIOExecutor(SingleThreadedExecutor):
         if self.loop.is_closed():
             raise InvalidStateError("Executor cannot bind a closed event loop")
         self._limits = dict(zip(("general", "service", "execute"), values, strict=True))
-        self._tasks: dict[asyncio.Task, tuple[Any, Any, tuple[str, Any], Any]] = {}
+        self._tasks: dict[asyncio.Task, tuple[Any, Any, tuple[str, Any], Any, Any]] = {}
         self._task_counts: dict[tuple[str, Any], int] = {}
         self._cancel_requested: set[asyncio.Task] = set()
         self._pending_batch = None
@@ -180,7 +180,7 @@ class AsyncIOExecutor(SingleThreadedExecutor):
     def _control(self) -> None:
         # Entity close must drain its managed tasks even while the owner runs.
         # Executor shutdown keeps its explicit cancel_tasks policy.
-        for task, (entity, _, _, _) in tuple(self._tasks.items()):
+        for task, (entity, _, _, _, _) in tuple(self._tasks.items()):
             if (entity._closing and task not in self._cancel_requested and
                     (self.state is not ExecutorState.STOPPING or self._cancel_tasks)):
                 self._cancel_requested.add(task)
@@ -188,7 +188,7 @@ class AsyncIOExecutor(SingleThreadedExecutor):
         super()._control()
 
     def _start_task(self, entity: Any, lease: Any, key: tuple[str, Any],
-                    awaitable: Any, completed: Any = None) -> asyncio.Task:
+                    awaitable: Any, completed: Any = None, storage: Any = None) -> asyncio.Task:
         gate = None
         coroutine = None
         task = None
@@ -204,7 +204,7 @@ class AsyncIOExecutor(SingleThreadedExecutor):
 
             coroutine = invoke()
             task = self.loop.create_task(coroutine)
-            self._tasks[task] = (entity, lease, key, awaitable)
+            self._tasks[task] = (entity, lease, key, awaitable, storage)
             task.add_done_callback(self._task_done if completed is None else completed)
             if not gate.done():
                 gate.set_result(None)
@@ -220,9 +220,11 @@ class AsyncIOExecutor(SingleThreadedExecutor):
             if inspect.iscoroutine(awaitable):
                 awaitable.close()
             raise
+        finally:
+            storage = None
 
     def _create_callback_task(self, entity: Any, message: Any, lease: Any,
-                              kind: str = "general") -> None:
+                              kind: str = "general", storage: Any = None) -> None:
         async def invoke() -> None:
             if self.state is not ExecutorState.RUNNING or not self.context.ok() or entity._closing:
                 return
@@ -233,9 +235,12 @@ class AsyncIOExecutor(SingleThreadedExecutor):
             if inspect.isawaitable(result):
                 await result
 
-        self._start_task(entity, lease, self._task_key(entity, kind), invoke())
+        try:
+            self._start_task(entity, lease, self._task_key(entity, kind), invoke(), storage=storage)
+        finally:
+            storage = None
 
-    def _schedule_action_feedback(self, entity: Any, awaitable: Any) -> None:
+    def _schedule_action_feedback(self, entity: Any, awaitable: Any, storage: Any = None) -> None:
         if not self._has_task_capacity(entity):
             if inspect.iscoroutine(awaitable):
                 awaitable.close()
@@ -246,7 +251,7 @@ class AsyncIOExecutor(SingleThreadedExecutor):
         try:
             lease = entity._native.work_lease()
             key = self._acquire_task_slot(entity, "general")
-            self._start_task(entity, lease, key, awaitable)
+            self._start_task(entity, lease, key, awaitable, storage=storage)
         except BaseException:
             if inspect.iscoroutine(awaitable):
                 awaitable.close()
@@ -255,6 +260,8 @@ class AsyncIOExecutor(SingleThreadedExecutor):
             if key is not None:
                 self._release_task_slot(key)
             raise
+        finally:
+            storage = None
 
     def _prepare_action_execute(self, server: Any, handle: Any, lease: Any) -> Any:
         """Publish a gated Task before the native accept transaction can run."""
@@ -324,7 +331,7 @@ class AsyncIOExecutor(SingleThreadedExecutor):
         entry = self._tasks.get(task)
         if entry is None:
             return
-        _, lease, key, source = entry
+        _, lease, key, source, storage = entry
         self._cancel_requested.discard(task)
         try:
             if inspect.iscoroutine(source):
@@ -336,6 +343,7 @@ class AsyncIOExecutor(SingleThreadedExecutor):
             lease.release()
             self._release_task_slot(key)
             self._tasks.pop(task)
+            entry = storage = None
             self._control()
             self._restore_registrations()
         except BaseException as error:
@@ -372,7 +380,7 @@ class AsyncIOExecutor(SingleThreadedExecutor):
                 if not self._has_task_capacity(entity, kind):
                     self._pause_registration(record)
                     continue
-                lease = key = None
+                lease = key = message = storage = None
                 accepted = False
                 try:
                     if kind == "service":
@@ -397,10 +405,12 @@ class AsyncIOExecutor(SingleThreadedExecutor):
                     message = (lease.receive(entity._native, ready.pin)
                                if kind == "service" else entity._take(ready.pin))
                     if message is not None:
-                        self._create_callback_task(entity, message, lease, kind)
+                        if entity._dispatch_kind == "subscription":
+                            message, storage = message
+                        self._create_callback_task(entity, message, lease, kind, storage)
                         accepted = True
                 finally:
-                    message = None
+                    message = storage = None
                     if not accepted:
                         if key is not None:
                             self._release_task_slot(key)

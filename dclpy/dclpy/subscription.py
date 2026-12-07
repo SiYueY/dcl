@@ -7,6 +7,8 @@ from typing import Any
 from . import _dclpy as _native
 from ._entity import Entity
 from .event import Event, EventType
+from .exceptions import (ContextShutdownError, EntityClosedError, InterruptedError,
+                         ResourceExhaustedError)
 from .qos import Qos, QoSProfile, _profile
 
 
@@ -45,12 +47,22 @@ class Subscription(Entity):
         node._add_entity(self)
 
     def _take(self, pin: Any) -> Any | None:
-        received = self._native.receive(pin)
+        try:
+            received = self._native.receive(pin)
+        except (ContextShutdownError, EntityClosedError, InterruptedError):
+            if self._closing or not self.context.ok():
+                return None
+            raise
+        except ResourceExhaustedError:
+            owner = self._owner
+            if owner is None:
+                raise
+            owner._suspend_payload(self)
+            return None
         if received is None:
             return None
-        if self._with_message_info:
-            return received
-        return received[0]
+        message, info, storage = received
+        return ((message, info) if self._with_message_info else message), storage
 
     def actual_qos(self) -> Qos:
         self._check_open()

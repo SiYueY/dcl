@@ -55,18 +55,6 @@ public:
     std::shared_ptr<DispatchPin> pin_dispatch() override {
         return std::make_shared<TypedDispatchPin<dmw::Subscriber>>(backing_->dispatch());
     }
-    std::optional<dmw::MessageInfo> take(const std::shared_ptr<DispatchPin>& pin, OwnedSample& destination) {
-        auto typed = std::dynamic_pointer_cast<TypedDispatchPin<dmw::Subscriber>>(pin);
-        if (!typed || !typed->lease.belongs_to(backing_.get()))
-            throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::TypeMismatch, "Dispatch pin belongs to another entity"));
-        auto& lease = typed->lease;
-        if (!lease) throw EntityClosed();
-        if (destination.binding()->binding != type_->binding)
-            throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::TypeMismatch, "Subscriber sample has the wrong descriptor"));
-        dmw::MessageInfo info;
-        if (!unwrap(lease->read(destination.get(), info))) return std::nullopt;
-        return info;
-    }
     void retire_binding() {
         if (backing_->state() != EntityState::Closed)
             throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::Busy, "Subscription is not physically closed"));

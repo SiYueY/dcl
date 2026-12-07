@@ -30,6 +30,11 @@ public:
             if (owner_->entity_ != entity || owner_->binding_ != binding || owner_->budget_ != budget)
                 throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::TypeMismatch, "Foreign response storage"));
         }
+        void validate_scratch(const std::shared_ptr<OwnedSampleBudget>& budget,
+                              std::uint64_t entity) const {
+            if (owner_->entity_ != entity || owner_->budget_ != budget)
+                throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::TypeMismatch, "Foreign receive scratch"));
+        }
         void check_size(std::size_t bytes) const {
             if (bytes > owner_->bytes_.bytes()) {
                 owner_->budget_->record_drop();

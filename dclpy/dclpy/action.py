@@ -366,36 +366,68 @@ class ActionClient(Entity):
         return status in (_native.GoalState.SUCCEEDED, _native.GoalState.CANCELED,
                           _native.GoalState.ABORTED)
 
+    def _receive_topic(self, reader: Any, pin: Any, discard_on_fallback: bool = False) -> Any:
+        try:
+            return reader(pin)
+        except (ContextShutdownError, EntityClosedError, InterruptedError):
+            if self._closing or not self.context.ok():
+                return None
+            raise
+        except ResourceExhaustedError as cause:
+            # A synchronous Status application (or explicit Feedback discard)
+            # may borrow an original response byte slot. No user coroutine may
+            # retain that loan and block the RPC whose response it guarantees.
+            owner = self._owner
+            with owner._lock:
+                for operation in owner._operations.values():
+                    if operation.entity is self and operation.native_work is not None:
+                        scratch = operation.native_work.response_storage.try_loan()
+                        if scratch is not None:
+                            return reader(pin, scratch, discard_on_fallback)
+            self._request_close(cause)
+            owner._cancel_entity_operations(self, cause)
+            self._early.clear()
+            return None
+
     def _take_ready(self, pin: Any, executor: Any, mask: int) -> None:
         # Take one item from each aggregate sub-channel. Coroutine feedback
         # keeps a WorkLease until its owner-loop task has completed.
         self._take_response(pin, mask)
         if self._closing:
             return
-        feedback = self._native.receive_feedback(pin) if mask & _native._ACTION_FEEDBACK else None
-        if feedback is not None:
-            identifier = self._goal_id(feedback.goal_id)
-            callback = None if identifier is None else self._feedback_callbacks.get(identifier)
-            if callback is not None:
-                result = callback(feedback)
-                if inspect.isawaitable(result):
-                    executor._schedule_action_feedback(self, result)
-        status = self._native.receive_status(pin) if mask & _native._ACTION_STATUS else None
-        if status is None:
-            return
-        for entry in status.status_list:
-            identifier = self._goal_id(entry.goal_info.goal_id)
-            handle = None if identifier is None else self._records.get(identifier)
-            if handle is None:
-                continue
-            try:
-                state = _native.GoalState(entry.status)
-            except (TypeError, ValueError):
-                continue
-            if not (self._terminal(handle.status) and not self._terminal(state)):
-                handle._status = state
-            if handle.accepted and self._terminal(handle.status):
-                self._retire_goal(identifier)
+        received = feedback = status = storage = result = None
+        try:
+            received = self._receive_topic(self._native.receive_feedback, pin, True) if mask & _native._ACTION_FEEDBACK else None
+            if received is not None:
+                feedback, _, storage = received
+                identifier = self._goal_id(feedback.goal_id)
+                callback = None if identifier is None else self._feedback_callbacks.get(identifier)
+                if callback is not None:
+                    result = callback(feedback)
+                    if inspect.isawaitable(result):
+                        executor._schedule_action_feedback(self, result, storage)
+            received = feedback = storage = result = None
+            if self._closing:
+                return
+            received = self._receive_topic(self._native.receive_status, pin) if mask & _native._ACTION_STATUS else None
+            if received is None:
+                return
+            status, _, storage = received
+            for entry in status.status_list:
+                identifier = self._goal_id(entry.goal_info.goal_id)
+                handle = None if identifier is None else self._records.get(identifier)
+                if handle is None:
+                    continue
+                try:
+                    state = _native.GoalState(entry.status)
+                except (TypeError, ValueError):
+                    continue
+                if not (self._terminal(handle.status) and not self._terminal(state)):
+                    handle._status = state
+                if handle.accepted and self._terminal(handle.status):
+                    self._retire_goal(identifier)
+        finally:
+            received = feedback = status = storage = result = None
 
     def _cancel_operation(self, operation_id: int, operation: Any) -> None:
         operation.native_work.cancel()
@@ -944,6 +976,7 @@ class ActionServer(Entity):
         transition = self._native.update_goal_state_with_work(
             pin, self._native_goal_id(handle._identifier), _native._GoalEvent.EXECUTE)
         handle._status = transition.current
+        self._publish_status()
 
     def _run_execute(self, handle: ServerGoalHandle) -> None:
         self._assert_owner_thread()

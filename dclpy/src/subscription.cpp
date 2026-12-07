@@ -1,6 +1,7 @@
 #include "event.hpp"
 #include "module.hpp"
 #include "topic.hpp"
+#include "topic_receive.hpp"
 #include <pybind11/stl.h>
 
 namespace py = pybind11;
@@ -25,24 +26,14 @@ void bind_subscription(py::module_& module) {
         }, py::call_guard<py::gil_scoped_release>())
         .def("dispatch_lease", [](NativeSubscription& self) { return self.pin_dispatch(); },
              py::call_guard<py::gil_scoped_release>())
-        .def("take", &NativeSubscription::take)
         .def("receive", [](NativeSubscription& self, const std::shared_ptr<DispatchPin>& pin) -> py::object {
             auto typed = std::dynamic_pointer_cast<TypedDispatchPin<dmw::Subscriber>>(pin);
             if (!typed || !typed->lease.belongs_to(self.backing().get()))
                 throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::TypeMismatch, "Foreign subscription dispatch pin"));
             if (!typed->lease) throw EntityClosed();
-            const auto* binding = self.type()->binding;
-            auto* instance = binding->create_instance();
-            if (!instance) throw py::error_already_set();
-            auto object = py::reinterpret_steal<py::object>(instance);
-            auto* sample = binding->sample_ptr(object.ptr());
-            if (!sample) {
-                if (PyErr_Occurred()) throw py::error_already_set();
-                throw py::type_error("Provider created an invalid receive instance");
-            }
-            dmw::MessageInfo info;
-            if (!unwrap(typed->lease->read(sample, info))) return py::none();
-            return py::make_tuple(object, info);
+            return receive_topic(self.type(), [&typed](void* sample, dmw::MessageInfo& info) {
+                return typed->lease->read(sample, info);
+            });
         })
         .def("retire_binding", &NativeSubscription::retire_binding)
         .def("actual_qos", [](NativeSubscription& self) {

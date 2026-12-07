@@ -44,6 +44,7 @@ class _EntityRecord:
     entity: Any
     generation: int
     registration: int | None = None
+    payload_paused: bool = False
 
 
 @dataclass
@@ -208,12 +209,23 @@ class SingleThreadedExecutor:
             self._registrations.pop(record.registration, None)
             record.registration = None
 
+    def _suspend_payload(self, entity: Any) -> None:
+        with self._lock:
+            record = self._records.get(entity)
+            if record is None:
+                return
+            self._ensure_route()
+            record.payload_paused = True
+            self._suspend_registration(entity)
+
     def _restore_registration(self, entity: Any) -> None:
         with self._lock:
             if self._state is not ExecutorState.RUNNING or not self.context.ok() or entity._closing:
                 return
             record = self._records.get(entity)
             if record is None or record.registration is not None:
+                return
+            if record.payload_paused and not self.context._sample_budget.receive_available():
                 return
             if entity._dispatch_kind == "service":
                 self._ensure_route()
@@ -229,6 +241,7 @@ class SingleThreadedExecutor:
                     raise
             token = self._wait_set.add(entity._native, record.generation)
             record.registration = token
+            record.payload_paused = False
             self._registrations[token] = record
             if entity._dispatch_kind == "action_server":
                 entity._apply_interest(self, token)
@@ -518,7 +531,7 @@ class SingleThreadedExecutor:
             self._notifications.append((callback, future))
         self._wake_control()
 
-    def _schedule_action_feedback(self, entity: Any, awaitable: Any) -> None:
+    def _schedule_action_feedback(self, entity: Any, awaitable: Any, storage: Any = None) -> None:
         if inspect.iscoroutine(awaitable):
             awaitable.close()
         raise InvalidStateError("Coroutine feedback callbacks require AsyncIOExecutor")
@@ -583,10 +596,11 @@ class SingleThreadedExecutor:
             server._refresh_interest()
             server._flush_status()
         with self._lock:
-            services = tuple(record.entity for record in self._records.values()
-                             if record.registration is None and record.entity._dispatch_kind == "service")
-        for service in services:
-            self._restore_registration(service)
+            paused = tuple(record.entity for record in self._records.values()
+                           if record.registration is None and
+                           (record.entity._dispatch_kind == "service" or record.payload_paused))
+        for entity in paused:
+            self._restore_registration(entity)
         for record in closing:
             with self._lock:
                 if record.registration is not None:
@@ -679,14 +693,20 @@ class SingleThreadedExecutor:
                             work.release()
                             work = None
                         continue
-                    message = record.entity._take(ready.pin)
-                    if message is None or not self.context.ok() or record.entity._closing:
-                        continue
-                    result = record.entity.callback(message)
-                    if inspect.isawaitable(result):
-                        if inspect.iscoroutine(result):
-                            result.close()
-                        raise InvalidStateError("Coroutine callbacks require AsyncIOExecutor")
+                    message = storage = result = None
+                    try:
+                        message = record.entity._take(ready.pin)
+                        if message is None or not self.context.ok() or record.entity._closing:
+                            continue
+                        if record.entity._dispatch_kind == "subscription":
+                            message, storage = message
+                        result = record.entity.callback(message)
+                        if inspect.isawaitable(result):
+                            if inspect.iscoroutine(result):
+                                result.close()
+                            raise InvalidStateError("Coroutine callbacks require AsyncIOExecutor")
+                    finally:
+                        message = storage = result = None
             finally:
                 batch.release()
             self._control()

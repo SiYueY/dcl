@@ -77,11 +77,11 @@ def test_action_client_routes_feedback_and_prevents_terminal_status_downgrade():
         receive_goal_response = staticmethod(lambda pin: None)
         receive_cancel_response = staticmethod(lambda pin: None)
         receive_result_response = staticmethod(lambda pin: None)
-        receive_feedback = staticmethod(lambda pin: SimpleNamespace(
-            goal_id=SimpleNamespace(uuid=list(identifier.bytes))))
-        receive_status = staticmethod(lambda pin: SimpleNamespace(status_list=[
+        receive_feedback = staticmethod(lambda pin: (SimpleNamespace(
+            goal_id=SimpleNamespace(uuid=list(identifier.bytes))), None, None))
+        receive_status = staticmethod(lambda pin: (SimpleNamespace(status_list=[
             SimpleNamespace(goal_info=SimpleNamespace(goal_id=SimpleNamespace(uuid=list(identifier.bytes))),
-                            status=int(native.GoalState.EXECUTING))]))
+                            status=int(native.GoalState.EXECUTING))]), None, None))
 
     client = ActionClient.__new__(ActionClient)
     client._native = Native()

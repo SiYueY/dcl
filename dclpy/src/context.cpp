@@ -41,6 +41,9 @@ void bind_context(py::module_& module) {
     py::class_<OwnedSampleBudget, std::shared_ptr<OwnedSampleBudget>>(module, "_OwnedSampleBudget")
         .def(py::init<std::size_t, std::size_t, std::size_t, std::size_t, std::size_t>())
         .def("snapshot", &OwnedSampleBudget::snapshot)
+        .def("receive_available", [](const OwnedSampleBudget& self) {
+            return self.available(self.max_sample());
+        })
         .def("reserve_goal_record", [](const std::shared_ptr<OwnedSampleBudget>& self) {
             return OwnedSampleBudget::reserve_metadata(self, goal_record_bytes);
         }, py::call_guard<py::gil_scoped_release>())

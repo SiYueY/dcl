@@ -51,7 +51,8 @@ def test_real_topic_receive_private_instance_and_dispatch_close_barrier():
             publisher.publish(String(data="snapshot"))
             batch = wait_set.wait(0.1)
             for entry in batch.entries:
-                message = subscriber._take(entry.pin)
+                received = subscriber._take(entry.pin)
+                message = None if received is None else received[0]
             if message is None:
                 batch.release()
                 batch = None
