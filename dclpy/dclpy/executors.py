@@ -625,7 +625,7 @@ class SingleThreadedExecutor:
                         record.entity._take_response(ready.pin)
                         continue
                     if record.entity._dispatch_kind == "action_client":
-                        record.entity._take_ready(ready.pin, self)
+                        record.entity._take_ready(ready.pin, self, ready.detail_mask)
                         continue
                     if record.entity._dispatch_kind == "action_server":
                         record.entity._take_ready(ready.pin, self, ready.detail_mask)

@@ -214,7 +214,8 @@ void bind_native_io(py::module_ &module) {
            py::call_guard<py::gil_scoped_release>())
       .def("cancel", &ActionRequestWork::cancel,
            py::call_guard<py::gil_scoped_release>())
-      .def_property_readonly("send_started", &ActionRequestWork::send_started);
+      .def_property_readonly("send_started", &ActionRequestWork::send_started)
+      .def_property_readonly("response_storage", &ActionRequestWork::response_storage);
   py::class_<CompletionPort, std::shared_ptr<CompletionPort>>(module,
                                                               "_CompletionPort")
       .def_property_readonly("executor_id", &CompletionPort::id);

@@ -1,6 +1,7 @@
 #include "action.hpp"
 #include "binding_registry.hpp"
 #include "module.hpp"
+#include "response_storage.hpp"
 
 namespace py = pybind11;
 namespace dclpy {
@@ -80,7 +81,9 @@ void NativeActionServer::retire_binding() {
 namespace {
 template <typename Reader>
 py::object receive(const std::shared_ptr<const MessageBindingHandle> &type,
-                   Reader &&reader) {
+                   Reader &&reader, const std::shared_ptr<ResponseStorage::Loan>& storage = {},
+                   std::uint64_t entity = 0) {
+  if (storage) storage->validate(type->binding, type->budget, entity);
   auto *instance = type->binding->create_instance();
   if (!instance)
     throw py::error_already_set();
@@ -94,6 +97,7 @@ py::object receive(const std::shared_ptr<const MessageBindingHandle> &type,
   dmw::RequestId request_id;
   if (!unwrap(reader(sample, request_id)))
     return py::none();
+  if (storage) storage->check_size(OwnedSample::measure_python(type, object));
   return py::make_tuple(request_id, object);
 }
 
@@ -153,6 +157,11 @@ NativeActionServer::cleanup_work(const std::shared_ptr<WorkPin> &pin) {
 }
 
 void bind_actions(py::module_ &module) {
+  module.attr("_ACTION_GOAL_RESPONSE") = dmw::kActionGoalResponseBit;
+  module.attr("_ACTION_CANCEL_RESPONSE") = dmw::kActionCancelResponseBit;
+  module.attr("_ACTION_RESULT_RESPONSE") = dmw::kActionResultResponseBit;
+  module.attr("_ACTION_FEEDBACK") = dmw::kActionFeedbackBit;
+  module.attr("_ACTION_STATUS") = dmw::kActionStatusBit;
   module.attr("_ACTION_GOAL_REQUEST") = dmw::kActionGoalRequestBit;
   module.attr("_ACTION_CANCEL_REQUEST") = dmw::kActionCancelRequestBit;
   module.attr("_ACTION_RESULT_REQUEST") = dmw::kActionResultRequestBit;
@@ -224,38 +233,53 @@ void bind_actions(py::module_ &module) {
       .def("work_lease", &NativeActionClient::pin_work,
            py::call_guard<py::gil_scoped_release>())
       .def("retire_binding", &NativeActionClient::retire_binding)
+      .def("response_storage", [](NativeActionClient& self, const std::string& kind) {
+        auto admission = self.backing()->operation();
+        const auto& type = kind == "goal" ? self.type()->send_goal->response :
+                           kind == "cancel" ? self.type()->cancel_goal->response :
+                                              self.type()->get_result->response;
+        if (kind != "goal" && kind != "cancel" && kind != "result")
+          throw std::invalid_argument("Invalid Action response channel");
+        return std::make_shared<ResponseStorage>(type->binding, type->budget, self.entity_id());
+      }, py::call_guard<py::gil_scoped_release>())
       .def("receive_goal_response",
            [](NativeActionClient &self,
-              const std::shared_ptr<DispatchPin> &pin) {
+              const std::shared_ptr<DispatchPin> &pin,
+              const std::shared_ptr<ResponseStorage::Loan>& storage) {
+             if (!storage) throw std::logic_error("Response receive requires prepaid storage");
              auto &lease = checked_pin(pin, self.backing(),
                                        "Foreign ActionClient dispatch pin");
              return receive(self.type()->send_goal->response,
                             [&lease](void *sample, dmw::RequestId &request_id) {
                               return lease.read_goal_response(sample,
                                                               request_id);
-                            });
+                            }, storage, self.entity_id());
            })
       .def("receive_cancel_response",
            [](NativeActionClient &self,
-              const std::shared_ptr<DispatchPin> &pin) {
+              const std::shared_ptr<DispatchPin> &pin,
+              const std::shared_ptr<ResponseStorage::Loan>& storage) {
+             if (!storage) throw std::logic_error("Response receive requires prepaid storage");
              auto &lease = checked_pin(pin, self.backing(),
                                        "Foreign ActionClient dispatch pin");
              return receive(self.type()->cancel_goal->response,
                             [&lease](void *sample, dmw::RequestId &request_id) {
                               return lease.read_cancel_response(sample,
                                                                 request_id);
-                            });
+                            }, storage, self.entity_id());
            })
       .def("receive_result_response",
            [](NativeActionClient &self,
-              const std::shared_ptr<DispatchPin> &pin) {
+              const std::shared_ptr<DispatchPin> &pin,
+              const std::shared_ptr<ResponseStorage::Loan>& storage) {
+             if (!storage) throw std::logic_error("Response receive requires prepaid storage");
              auto &lease = checked_pin(pin, self.backing(),
                                        "Foreign ActionClient dispatch pin");
              return receive(self.type()->get_result->response,
                             [&lease](void *sample, dmw::RequestId &request_id) {
                               return lease.read_result_response(sample,
                                                                 request_id);
-                            });
+                            }, storage, self.entity_id());
            })
       .def("receive_feedback",
            [](NativeActionClient &self,

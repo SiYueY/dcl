@@ -1,4 +1,5 @@
 from collections import OrderedDict
+import threading
 import uuid
 from types import SimpleNamespace
 import time
@@ -86,7 +87,9 @@ def test_action_client_routes_feedback_and_prevents_terminal_status_downgrade():
     handle = ClientGoalHandle._create(client, identifier, True, native.GoalState.SUCCEEDED)
     client._records = {identifier: handle}
     client._feedback_callbacks = {identifier: delivered.append}
-    client._take_ready(None, SimpleNamespace(_schedule_action_feedback=lambda entity, value: None))
+    client._closing = False
+    client._take_ready(None, SimpleNamespace(_schedule_action_feedback=lambda entity, value: None),
+                       native._ACTION_FEEDBACK | native._ACTION_STATUS)
 
     assert len(delivered) == 1
     assert handle.status == native.GoalState.SUCCEEDED
@@ -120,7 +123,7 @@ def test_action_client_reconciles_a_goal_response_that_precedes_send_completion(
         def __init__(self):
             self.goal = True
 
-        def receive_goal_response(self, pin):
+        def receive_goal_response(self, pin, storage):
             if self.goal:
                 self.goal = False
                 return request_id, response
@@ -143,11 +146,13 @@ def test_action_client_reconciles_a_goal_response_that_precedes_send_completion(
     client._feedback_callbacks = {}
     client._closing = False
     client._owner = SimpleNamespace(
-        _operations={9: SimpleNamespace(native_work=SimpleNamespace(send_started=True))},
+        _lock=threading.RLock(),
+        _operations={9: SimpleNamespace(entity=client, future=future, native_work=SimpleNamespace(
+            send_started=True, response_storage=SimpleNamespace(try_loan=lambda: object())))},
         _complete_operation=lambda operation_id, value: result.append((operation_id, value)),
         _fail_operation=lambda operation_id, error: pytest.fail(str(error)))
 
-    client._take_response(None)
+    client._take_response(None, native._ACTION_GOAL_RESPONSE)
     assert request_id in client._early
 
     completion = SimpleNamespace(

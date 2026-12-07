@@ -46,6 +46,7 @@ class _EarlyActionResponse:
     response: Any
     kind: str
     candidates: frozenset[int]
+    storage: Any
 
 
 class ClientGoalHandle(Generic[_R]):
@@ -225,6 +226,7 @@ class ActionClient(Entity):
             self._retire_candidate(operation_id)
             return False
         request_id = completion.request_id
+        operation.request_id = request_id
         kind = { _native._JobKind.GOAL_REQUEST: "goal", _native._JobKind.CANCEL_REQUEST: "cancel",
                  _native._JobKind.RESULT_REQUEST: "result" }[completion.kind]
         early = self._early.pop(request_id, None)
@@ -278,11 +280,35 @@ class ActionClient(Entity):
                 self._retire_goal(goal_id)
         self._owner._complete_operation(operation_id, response)
 
-    def _take_response(self, pin: Any) -> None:
-        for receiver, kind in ((self._native.receive_goal_response, "goal"),
-                               (self._native.receive_cancel_response, "cancel"),
-                               (self._native.receive_result_response, "result")):
-            received = receiver(pin)
+    def _response_loan(self, kind: str) -> Any:
+        pending = False
+        with self._owner._lock:
+            for operation in self._owner._operations.values():
+                if (operation.entity is self and operation.native_work is not None and
+                        operation.future._action_operation == kind):
+                    pending = True
+                    loan = operation.native_work.response_storage.try_loan()
+                    if loan is not None:
+                        return loan
+        if pending:
+            raise ResourceExhaustedError("Prepaid Action response backing is retained by early responses")
+        return self._native.response_storage(kind).try_loan()
+
+    def _take_response(self, pin: Any, mask: int) -> None:
+        for receiver, kind, bit in (
+                (self._native.receive_goal_response, "goal", _native._ACTION_GOAL_RESPONSE),
+                (self._native.receive_cancel_response, "cancel", _native._ACTION_CANCEL_RESPONSE),
+                (self._native.receive_result_response, "result", _native._ACTION_RESULT_RESPONSE)):
+            if not mask & bit:
+                continue
+            try:
+                storage = self._response_loan(kind)
+                received = receiver(pin, storage)
+            except ResourceExhaustedError as cause:
+                self._request_close(cause)
+                self._owner._cancel_entity_operations(self, cause)
+                self._early.clear()
+                return
             if received is None:
                 continue
             request_id, response = received
@@ -300,9 +326,11 @@ class ActionClient(Entity):
                 self._tombstone(request_id)
                 self._complete_response(pending[0], pending[1], kind, response)
                 continue
-            candidates = frozenset(
-                operation_id for operation_id in self._unreconciled
-                if self._owner._operations[operation_id].native_work.send_started)
+            with self._owner._lock:
+                candidates = frozenset(
+                    operation_id for operation_id in self._unreconciled
+                    if self._owner._operations[operation_id].native_work.send_started and
+                    self._owner._operations[operation_id].future._action_operation == kind)
             if not candidates:
                 _LOGGER.debug("Dropping unknown Action response with no unreconciled native send")
                 continue
@@ -313,8 +341,8 @@ class ActionClient(Entity):
                 self._request_close(cause)
                 self._owner._cancel_entity_operations(self, cause)
                 self._early.clear()
-                continue
-            self._early[request_id] = _EarlyActionResponse(response, kind, candidates)
+                return
+            self._early[request_id] = _EarlyActionResponse(response, kind, candidates, storage)
 
     @staticmethod
     def _goal_id(message: Any) -> uuid.UUID | None:
@@ -329,11 +357,13 @@ class ActionClient(Entity):
         return status in (_native.GoalState.SUCCEEDED, _native.GoalState.CANCELED,
                           _native.GoalState.ABORTED)
 
-    def _take_ready(self, pin: Any, executor: Any) -> None:
+    def _take_ready(self, pin: Any, executor: Any, mask: int) -> None:
         # Take one item from each aggregate sub-channel. Coroutine feedback
         # keeps a WorkLease until its owner-loop task has completed.
-        self._take_response(pin)
-        feedback = self._native.receive_feedback(pin)
+        self._take_response(pin, mask)
+        if self._closing:
+            return
+        feedback = self._native.receive_feedback(pin) if mask & _native._ACTION_FEEDBACK else None
         if feedback is not None:
             identifier = self._goal_id(feedback.goal_id)
             callback = None if identifier is None else self._feedback_callbacks.get(identifier)
@@ -341,7 +371,7 @@ class ActionClient(Entity):
                 result = callback(feedback)
                 if inspect.isawaitable(result):
                     executor._schedule_action_feedback(self, result)
-        status = self._native.receive_status(pin)
+        status = self._native.receive_status(pin) if mask & _native._ACTION_STATUS else None
         if status is None:
             return
         for entry in status.status_list:

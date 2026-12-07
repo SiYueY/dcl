@@ -147,9 +147,10 @@ def test_pending_result_delivery_uses_cache_backing_when_ordinary_payload_pool_i
             assert response.status == int(GoalState.SUCCEEDED) and response.result.sequence == [67]
             request_size = context._bindings.measure(Fibonacci.Impl.GetResultService.Request,
                                                      Fibonacci.Impl.GetResultService.Request())
-            # Completion retires the original outgoing GetResult snapshot;
-            # the already-full pool must not acquire another result clone.
-            await until(lambda: context.resource_usage()["owned_payload_bytes"].current == limit - request_size)
+            # Completion retires the original outgoing GetResult snapshot and
+            # its send-time response backing. No new result clone is admitted.
+            await until(lambda: context.resource_usage()["owned_payload_bytes"].current ==
+                        limit - request_size - policy.max_sample_bytes)
             assert not server._pending_results and owner._fault is None
         finally:
             fillers.clear()

@@ -6,6 +6,7 @@
 
 #include "action.hpp"
 #include "native_io.hpp"
+#include "response_storage.hpp"
 
 namespace dclpy {
 
@@ -15,7 +16,8 @@ class ActionRequestWork {
 public:
   ActionRequestWork(NativeActionClient &client, const OwnedSample &sample,
                     ActionRequestKind kind, OperationDeadline deadline = OperationDeadline{})
-      : lease_(client.backing()->work()), sample_(sample.clone()), kind_(kind), deadline_(std::move(deadline)) {
+      : lease_(client.backing()->work()), response_(make_response(client, kind)),
+        sample_(sample.clone()), kind_(kind), deadline_(std::move(deadline)) {
     const auto &expected = kind == ActionRequestKind::Goal
                                ? client.type()->send_goal->request
                            : kind == ActionRequestKind::Cancel
@@ -37,6 +39,7 @@ public:
     if (const auto dispatcher = dispatcher_.lock(); dispatcher && ticket_)
       (void)dispatcher->cancel_queued(ticket_);
   }
+  const std::shared_ptr<ResponseStorage>& response_storage() const noexcept { return response_; }
   bool send_started() const noexcept {
     return send_started_.load(std::memory_order_acquire);
   }
@@ -63,7 +66,14 @@ public:
   }
 
 private:
+  static std::shared_ptr<ResponseStorage> make_response(NativeActionClient& client, ActionRequestKind kind) {
+    const auto& type = kind == ActionRequestKind::Goal ? client.type()->send_goal->response :
+                       kind == ActionRequestKind::Cancel ? client.type()->cancel_goal->response :
+                                                          client.type()->get_result->response;
+    return std::make_shared<ResponseStorage>(type->binding, type->budget, client.entity_id());
+  }
   WorkLease<dmw::ActionClient> lease_;
+  std::shared_ptr<ResponseStorage> response_;
   OwnedSample sample_;
   ActionRequestKind kind_;
   const OperationDeadline deadline_;

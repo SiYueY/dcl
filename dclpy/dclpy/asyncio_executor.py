@@ -357,7 +357,7 @@ class AsyncIOExecutor(SingleThreadedExecutor):
                     entity._take_response(ready.pin)
                     continue
                 if entity._dispatch_kind == "action_client":
-                    entity._take_ready(ready.pin, self)
+                    entity._take_ready(ready.pin, self, ready.detail_mask)
                     continue
                 if entity._dispatch_kind == "action_server":
                     entity._take_ready(ready.pin, self, ready.detail_mask)
