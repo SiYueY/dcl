@@ -39,7 +39,7 @@ def test_candidate_storage_checked_size_and_ordinary_reserve_rollback():
         with pytest.raises(ResourceExhaustedError):
             native._EarlyResponseStorage(budget, capacity)
         assert budget.snapshot()[0] == 0
-    first = native._EarlyResponseStorage(budget, 2)
+    first = native._EarlyResponseStorage(budget, 1)
     assert first.bytes <= 128
     with pytest.raises(ResourceExhaustedError):
         native._EarlyResponseStorage(budget, 1)

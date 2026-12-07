@@ -12,7 +12,8 @@ namespace dclpy {
 
 // An early response owns this fixed-capacity native candidate array. Reserve
 // bytes before allocation; removing an ID never allocates/copies a Python set.
-// The logical entry header includes RequestId and response/kind/storage owners;
+// The logical entry header includes RequestId and the response, kind,
+// candidate and backing owner fields of the larger Action entry;
 // it is a logical owned-storage model, not a CPython RSS accounting promise.
 class EarlyResponseStorage {
 public:
@@ -23,7 +24,7 @@ public:
     EarlyResponseStorage& operator=(const EarlyResponseStorage&) = delete;
 
     static std::size_t storage_bytes(std::size_t capacity) {
-        constexpr auto header = sizeof(EarlyResponseStorage) + sizeof(dmw::RequestId) + 3 * sizeof(std::size_t);
+        constexpr auto header = sizeof(EarlyResponseStorage) + sizeof(dmw::RequestId) + 4 * sizeof(std::size_t);
         if (!capacity || capacity > (std::numeric_limits<std::size_t>::max() - header) / sizeof(std::size_t))
             throw MiddlewareFailure(dmw::Error(dmw::ErrorCode::ResourceExhausted,
                                                "Early response candidate storage size is invalid"));
