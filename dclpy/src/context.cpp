@@ -17,9 +17,19 @@ void bind_context(py::module_& module) {
             return py::make_iterator(self.begin(), self.end());
         }, py::keep_alive<0, 1>())
         .def_property_readonly("bytes", &EarlyResponseStorage::bytes);
+    py::class_<GoalStorageBudget::Lease>(module, "_GoalStorageReservation")
+        .def_property_readonly("bytes", &GoalStorageBudget::Lease::bytes)
+        .def("shrink", &GoalStorageBudget::Lease::shrink);
     py::class_<GoalStorageBudget, std::shared_ptr<GoalStorageBudget>>(module, "_GoalStorageBudget")
         .def(py::init<std::size_t, std::size_t>())
-        .def("snapshot", &GoalStorageBudget::snapshot);
+        .def("snapshot", &GoalStorageBudget::snapshot)
+        .def("reserve_scratch", [](const std::shared_ptr<GoalStorageBudget>& self,
+                                   std::uint64_t server_id, std::size_t bytes) {
+            auto wrapper = py::cast(GoalStorageBudget::Lease{});
+            wrapper.cast<GoalStorageBudget::Lease&>() =
+                GoalStorageBudget::reserve(self, server_id, bytes);
+            return wrapper;
+        });
     py::class_<OperationBudget::Lease, std::shared_ptr<OperationBudget::Lease>>(module, "_OperationReservation");
     py::class_<OperationBudget, std::shared_ptr<OperationBudget>>(module, "_OperationBudget")
         .def(py::init<std::size_t, std::size_t, std::size_t, std::size_t>())
@@ -52,6 +62,15 @@ void bind_context(py::module_& module) {
                 OwnedSampleBudget::reserve(self, bytes.value_or(self->max_sample()));
             return wrapper;
         }, py::arg("bytes") = py::none())
+        .def("reserve_control_sample", [](const std::shared_ptr<OwnedSampleBudget>& self,
+                                          const std::optional<std::size_t>& bytes,
+                                          bool cancel) {
+            const auto kind = cancel ? PayloadClass::CancelControl : PayloadClass::GoalControl;
+            auto wrapper = py::cast(OwnedSampleBudget::Lease{});
+            wrapper.cast<OwnedSampleBudget::Lease&>() =
+                OwnedSampleBudget::reserve(self, bytes.value_or(self->max_control_sample()), kind);
+            return wrapper;
+        }, py::arg("bytes") = py::none(), py::arg("cancel") = false)
         .def("reserve_goal_record", [](const std::shared_ptr<OwnedSampleBudget>& self) {
             return OwnedSampleBudget::reserve_metadata(self, goal_record_bytes);
         }, py::call_guard<py::gil_scoped_release>())

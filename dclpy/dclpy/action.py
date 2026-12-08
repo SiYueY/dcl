@@ -582,6 +582,12 @@ class ActionServer(Entity):
         self._status_inflight_revision = 0
         self._status_retry_capacity = False
         self._status_work_pin = None
+        measure = node.context._bindings.measure
+        res_resp_type = action_type.Impl.GetResultService.Response
+        default_res_resp = res_resp_type()
+        self._default_result_response_bytes = measure(res_resp_type, default_res_resp)
+        self._default_result_bytes = measure(action_type.Result, default_res_resp.result)
+        default_res_resp = None
         node._add_entity(self)
 
     @staticmethod
@@ -751,11 +757,27 @@ class ActionServer(Entity):
                 self._finish_lane(executor)
             raise
 
+    def _new_goal_response(self) -> tuple[Any, Any]:
+        response = storage = None
+        try:
+            storage = self.context._sample_budget.reserve_control_sample()
+            limit = storage.bytes
+            resp_type = self.action_type.Impl.SendGoalService.Response
+            response = resp_type()
+            size = self.context._bindings.measure(resp_type, response)
+            if size > limit:
+                self.context._sample_budget.reserve_control_sample(size)
+            storage.shrink(size)
+            return response, storage
+        finally:
+            response = storage = None
+
     def _take_goal(self, work: Any, request: Any) -> None:
         identifier = self._uuid_from_goal(request.goal_id)
-        response = self.action_type.Impl.SendGoalService.Response()
+        response = response_storage = fallback = fallback_storage = None
         handle = None
         resolve = None
+        accepted = False
         # Keep a protocol owner for discard even if preparation raises.
         self._protocol[work.ticket] = ("discard", None)
         try:
@@ -765,10 +787,13 @@ class ActionServer(Entity):
                 handle._execution_storage = _native._ActionGoalStorage(
                     self._native, handle.request, self._native_goal_id(identifier),
                     self.context._resource_policy.total_io_tickets)
+                fallback_storage = self.context._goal_storage_budget.reserve_scratch(
+                    self._native.entity_id, self._default_result_response_bytes)
                 fallback = self.action_type.Impl.GetResultService.Response()
                 fallback.status = int(_native.GoalState.ABORTED)
                 fallback.result = self.action_type.Result()
                 handle._fallback_payload = _native._ActionResultPayload(self._native, fallback)
+                fallback = fallback_storage = None
                 handle._cleanup_pin = work.cleanup_pin()
                 prepare = getattr(self._owner, "_prepare_action_execute", None)
                 if prepare is not None:
@@ -788,10 +813,12 @@ class ActionServer(Entity):
                             handle._fallback_payload = None
                             handle._execution_storage = None
                 try:
-                    response.accepted = self._goal_callback(request.goal) is GoalResponse.ACCEPT
+                    accepted = self._goal_callback(request.goal) is GoalResponse.ACCEPT
                 except BaseException as error:
                     _LOGGER.error("Action goal callback failed", exc_info=(type(error), error, error.__traceback__))
-                    response.accepted = False
+                    accepted = False
+            response, response_storage = self._new_goal_response()
+            response.accepted = accepted
             if not response.accepted:
                 if resolve is not None:
                     resolve(False)
@@ -811,6 +838,7 @@ class ActionServer(Entity):
             self._protocol[work.ticket] = ("accept", (handle, resolve))
             work.accept(self._native, response, info, False)
         except ResourceExhaustedError:
+            fallback = fallback_storage = None
             if resolve is not None:
                 resolve(False)
             if handle is not None and self._goals.get(identifier) is handle:
@@ -820,10 +848,17 @@ class ActionServer(Entity):
             if resolve is None and handle is not None:
                 handle._execution_storage = None
                 handle._fallback_payload = None
-            response.accepted = False
-            work.respond(self._native, response)
-            self._protocol[work.ticket] = ("reject", None)
+            if response is None:
+                try:
+                    response, response_storage = self._new_goal_response()
+                except BaseException:
+                    response = response_storage = None
+            if response is not None:
+                response.accepted = False
+                work.respond(self._native, response)
+                self._protocol[work.ticket] = ("reject", None)
         except BaseException as error:
+            fallback = fallback_storage = None
             if resolve is not None:
                 resolve(False)
             elif handle is not None and getattr(handle, "_cleanup_pin", None) is not None:
@@ -839,6 +874,8 @@ class ActionServer(Entity):
             _LOGGER.error("Action preparation failed", exc_info=(type(error), error, error.__traceback__))
             # The original work owns RequestId and ticket; its release sends
             # discard, whose completion retires this lane.
+        finally:
+            response = response_storage = fallback = fallback_storage = None
 
     def _execution_allowed(self) -> bool:
         from .executors import ExecutorState
@@ -911,11 +948,22 @@ class ActionServer(Entity):
         if accepted:
             self._publish_status()
 
-    def _unknown_result_response(self) -> Any:
-        response = self.action_type.Impl.GetResultService.Response()
-        response.status = int(_native.GoalState.UNKNOWN)
-        response.result = self.action_type.Result()
-        return response
+    def _respond_unknown_result(self, work: Any) -> None:
+        response = storage = None
+        try:
+            storage = self.context._sample_budget.reserve_sample()
+            limit = storage.bytes
+            resp_type = self.action_type.Impl.GetResultService.Response
+            response = resp_type()
+            response.status = int(_native.GoalState.UNKNOWN)
+            response.result = self.action_type.Result()
+            size = self.context._bindings.measure(resp_type, response)
+            if size > limit:
+                self.context._sample_budget.reserve_sample(size)
+            storage.shrink(size)
+            work.respond(self._native, response)
+        finally:
+            response = storage = None
 
     def _take_result(self, work: Any, request: Any, executor: Any) -> bool:
         # Install the completion owner before association, response enqueue or
@@ -924,7 +972,7 @@ class ActionServer(Entity):
         self._protocol[work.ticket] = ("result", None)
         identifier = self._uuid_from_goal(request.goal_id)
         if identifier is None:
-            work.respond(self._native, self._unknown_result_response())
+            self._respond_unknown_result(work)
             self._protocol[work.ticket] = ("result", None)
             return False
         disposition = self._native.associate_result_request(
@@ -936,7 +984,7 @@ class ActionServer(Entity):
             return True
         payload = self._results.get(identifier)
         if disposition == _native._ResultRequestDisposition.UNKNOWN_GOAL or payload is None:
-            work.respond(self._native, self._unknown_result_response())
+            self._respond_unknown_result(work)
         else:
             work.respond_payload(payload)
         self._protocol[work.ticket] = ("result", None)
@@ -1094,11 +1142,29 @@ class ActionServer(Entity):
         self._publish_status()
 
     def _result_payload(self, event: Any, result: Any) -> Any:
-        response = self.action_type.Impl.GetResultService.Response()
-        response.status = {_native._GoalEvent.SUCCEED: 4, _native._GoalEvent.ABORT: 6,
-                           _native._GoalEvent.CANCELED: 5}[event]
-        response.result = self.action_type.Result() if result is None else result
-        return _native._ActionResultPayload(self._native, response)
+        response = scratch = payload = None
+        try:
+            max_sample = self.context._resource_policy.max_sample_bytes
+            if result is not None:
+                res_bytes = self.context._bindings.measure(self.action_type.Result, result)
+                if res_bytes > max_sample:
+                    raise ResourceExhaustedError("Action result exceeds max_sample_bytes")
+                needed = self._default_result_response_bytes - self._default_result_bytes + res_bytes
+            else:
+                needed = self._default_result_response_bytes
+            if needed > max_sample:
+                raise ResourceExhaustedError("Action result envelope exceeds max_sample_bytes")
+            scratch = self.context._goal_storage_budget.reserve_scratch(
+                self._native.entity_id, needed)
+            response = self.action_type.Impl.GetResultService.Response()
+            response.status = {_native._GoalEvent.SUCCEED: 4, _native._GoalEvent.ABORT: 6,
+                               _native._GoalEvent.CANCELED: 5}[event]
+            response.result = self.action_type.Result() if result is None else result
+            payload = _native._ActionResultPayload(self._native, response)
+            response = scratch = None
+            return payload
+        finally:
+            response = scratch = payload = None
 
     def _publish(self, message: Any, *, feedback: bool, cleanup_pin: Any = None) -> int:
         self._assert_owner_thread()
@@ -1120,10 +1186,34 @@ class ActionServer(Entity):
             raise InvalidStateError("Goal is not active on this ActionServer")
         if not isinstance(feedback, self.action_type.Feedback):
             raise TypeError("feedback has the wrong generated Action type")
-        message = self.action_type.Impl.FeedbackMessage()
-        message.goal_id.uuid = list(handle._identifier.bytes)
-        message.feedback = feedback
-        self._publish(message, feedback=True)
+        frozen = fb_value = fb_storage = message = envelope_storage = fb_copy_storage = None
+        try:
+            frozen = self.context._bindings.snapshot(self.action_type.Feedback, feedback)
+            fb_bytes = frozen.measure()
+            fb_value, fb_storage = frozen.materialize_owned()
+            frozen = None
+            fb_msg_type = self.action_type.Impl.FeedbackMessage
+            envelope_storage = self.context._sample_budget.reserve_sample()
+            limit = envelope_storage.bytes
+            message = fb_msg_type()
+            env_size = self.context._bindings.measure(fb_msg_type, message)
+            if env_size > limit:
+                self.context._sample_budget.reserve_sample(env_size)
+            envelope_storage.shrink(env_size)
+            default_fb_bytes = self.context._bindings.measure(self.action_type.Feedback, message.feedback)
+            if default_fb_bytes > envelope_storage.bytes:
+                raise InvalidStateError("Provider Feedback measurement exceeds its envelope")
+            envelope_bytes = envelope_storage.bytes - default_fb_bytes + fb_bytes
+            if envelope_bytes > limit:
+                self.context._sample_budget.reserve_sample(envelope_bytes)
+            fb_copy_storage = self.context._sample_budget.reserve_sample(fb_bytes)
+            message.goal_id.uuid = list(handle._identifier.bytes)
+            message.feedback = fb_value
+            fb_value = fb_storage = None
+            self._publish(message, feedback=True)
+            message = envelope_storage = fb_copy_storage = None
+        finally:
+            frozen = fb_value = fb_storage = message = envelope_storage = fb_copy_storage = None
 
     def _publish_status(self) -> None:
         self._assert_owner_thread()
@@ -1152,11 +1242,15 @@ class ActionServer(Entity):
         if self._status_inflight_ticket is not None:
             return
         import importlib
+        message = statuses = storage = None
         try:
             if self._status_work_pin is None:
                 self._status_work_pin = self._native.work_lease()
+            storage = self.context._sample_budget.reserve_sample()
+            limit = storage.bytes
             goal_status_type = importlib.import_module("action_msgs_dclpy.msg").GoalStatus
-            message = self.action_type.Impl.GoalStatusMessage()
+            status_msg_type = self.action_type.Impl.GoalStatusMessage
+            message = status_msg_type()
             statuses = []
             for item in self._native.status_snapshot_with_work(self._status_work_pin):
                 status = goal_status_type()
@@ -1166,13 +1260,23 @@ class ActionServer(Entity):
                 status.status = int(item.state)
                 statuses.append(status)
             message.status_list = statuses
+            statuses = None
+            size = self.context._bindings.measure(status_msg_type, message)
+            if size > limit:
+                self.context._sample_budget.reserve_sample(size)
+            storage.shrink(size)
             ticket = self._publish(message, feedback=False, cleanup_pin=self._status_work_pin)
+            message = storage = None
         except ResourceExhaustedError:
+            message = statuses = storage = None
             self._status_retry_capacity = True
             return
         except (ContextShutdownError, EntityClosedError):
+            message = statuses = storage = None
             self._abandon_pending_status()
             return
+        finally:
+            message = statuses = storage = None
         self._status_inflight_revision = self._status_revision
         self._status_inflight_ticket = ticket
         self._abandon_pending_status()
