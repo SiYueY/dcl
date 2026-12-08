@@ -22,11 +22,15 @@ public:
         if (!measured) {
             return Result<Future<Resp>>::failure(std::move(measured.error()));
         }
-        // Snapshot immutable request copy before admission/send.
+        // Prepay Context/per-entity/response admission BEFORE snapshotting request.
+        auto reservation = api_private::client_admit_call(*this, measured.value());
+        if (!reservation) {
+            return Result<Future<Resp>>::failure(std::move(reservation.error()));
+        }
         auto req_copy = std::make_shared<const Req>(request);
         auto [future, base] = api_private::FutureAccess::create<Resp>();
         auto sent = api_private::client_send_async_raw(
-            *this, req_copy.get(), measured.value(), operation_timeout, base,
+            *this, req_copy.get(), std::move(reservation.value()), operation_timeout, base,
             [](const std::shared_ptr<api_private::FutureStateBase>& st,
                Result<std::shared_ptr<const void>> raw) {
                 if (!raw) {

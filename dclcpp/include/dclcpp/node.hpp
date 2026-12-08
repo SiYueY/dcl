@@ -89,10 +89,13 @@ public:
         auto backing = api_private::node_create_client_backing(
             *this, st.value(), service_name, qos,
             [](dmw::Client& dmw_cli, dmw::RequestId& rid,
-               std::shared_ptr<const void>& out) -> Result<bool> {
+               std::shared_ptr<const void>& out, std::size_t& measured_bytes) -> Result<bool> {
                 auto scratch = std::make_shared<Resp>();
                 auto r = dmw_cli.read_response(scratch.get(), rid);
                 if (!r || !r.value()) return r;
+                auto m = MessageTypeSupport<Resp>::measure(*scratch);
+                if (!m) return Result<bool>::failure(std::move(m.error()));
+                measured_bytes = m.value();
                 out = std::move(scratch);
                 return Result<bool>::success(true);
             });
@@ -549,11 +552,15 @@ private:
         }
         auto backing = api_private::node_create_subscription_backing(
             *this, mt.value(), topic, qos,
-            [cb = std::move(callback)](dmw::Subscriber& dmw_sub) {
+            [cb = std::move(callback)](dmw::Subscriber& dmw_sub, api_private::AdmissionLeaseHandle lease) {
                 auto scratch = std::make_shared<M>();
                 dmw::MessageInfo info{};
                 auto r = dmw_sub.read(scratch.get(), info);
-                if (r && r.value() && cb) {
+                if (!r || !r.value()) return;
+                auto measured = MessageTypeSupport<M>::measure(*scratch);
+                if (!measured) return;
+                lease.shrink_bytes(measured.value());
+                if (cb) {
                     cb(std::move(scratch), info);
                 }
             });
@@ -578,11 +585,15 @@ private:
         std::weak_ptr<Service<S>> weak_srv = srv_facade;
         auto backing = api_private::node_create_service_backing(
             *this, st.value(), name, qos, options,
-            [cb = std::move(callback), weak_srv](dmw::Server& dmw_srv) {
+            [cb = std::move(callback), weak_srv](
+                dmw::Server& dmw_srv, api_private::AdmissionLeaseHandle lease) {
                 auto req = std::make_shared<Req>();
                 dmw::RequestId rid{};
                 auto r = dmw_srv.read_request(req.get(), rid);
                 if (!r || !r.value()) return;
+                if (auto req_bytes = MessageTypeSupport<Req>::measure(*req)) {
+                    lease.shrink_bytes(req_bytes.value());
+                }
                 Result<Resp> resp = Result<Resp>::failure(
                     Error(ErrorCode::ProtocolFault, "Service callback failed"));
                 try {
@@ -603,13 +614,18 @@ private:
                     const auto code = wrote.error().code();
                     if (code == ErrorCode::DDSError || code == ErrorCode::Timeout ||
                         code == ErrorCode::ResourceExhausted) {
-                        // Bounded retry (attempt 2 after 10ms, attempt 3 after 20ms) per §4.2
+                        // Bounded retry (attempt 2 after 10ms, attempt 3 after 20ms) per §4.2,
+                        // acquiring ServiceNativeGuard safely on each attempt (no raw dmw_srv ref).
                         if (auto srv_ptr = weak_srv.lock()) {
+                            auto shared_lease =
+                                std::make_shared<api_private::AdmissionLeaseHandle>(std::move(lease));
                             auto retry_fn = std::make_shared<std::function<void(int)>>();
-                            *retry_fn = [weak_srv, rid, stored, &dmw_srv, retry_fn](int attempt) {
+                            *retry_fn = [weak_srv, rid, stored, shared_lease, retry_fn](int attempt) {
                                 auto sp = weak_srv.lock();
-                                if (!sp || sp->is_closed()) return;
-                                auto w = dmw_srv.write_response(rid, stored.get());
+                                if (!sp) return;
+                                auto guard = api_private::service_acquire_native(*sp);
+                                if (!guard) return;
+                                auto w = guard.value()->write_response(rid, stored.get());
                                 if (w || w.error().code() == ErrorCode::NotFound) return;
                                 if (attempt < 3) {
                                     const auto delay = (attempt == 1) ? std::chrono::milliseconds(10)
@@ -618,7 +634,7 @@ private:
                                         *sp, std::chrono::steady_clock::now() + delay,
                                         [retry_fn, attempt]() { (*retry_fn)(attempt + 1); });
                                 } else {
-                                    (void)dmw_srv.discard_request(rid);
+                                    (void)guard.value()->discard_request(rid);
                                 }
                             };
                             api_private::server_schedule_retry(

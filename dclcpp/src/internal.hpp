@@ -103,6 +103,18 @@ struct AdmissionLedger {
             }
             return *this;
         }
+        void shrink_bytes(std::size_t new_bytes) noexcept {
+            if (!ledger || new_bytes >= bytes) return;
+            const std::size_t delta = bytes - new_bytes;
+            std::lock_guard<std::mutex> lock(ledger->mutex);
+            ledger->pending_payload_bytes -= delta;
+            if (kind == WorkClass::Ordinary) {
+                ledger->ordinary_bytes -= delta;
+            } else if (kind == WorkClass::Cancel) {
+                ledger->cancel_bytes -= delta;
+            }
+            bytes = new_bytes;
+        }
         void release() noexcept {
             if (!ledger) return;
             std::lock_guard<std::mutex> lock(ledger->mutex);
@@ -138,6 +150,32 @@ struct AdmissionLedger {
         return failure(denied);
     }
 
+    Result<Lease> reserve_pair(
+        std::size_t ops, std::size_t first_sample_bytes, std::size_t second_sample_bytes,
+        bool is_control = false) {
+        const auto kind = is_control ? WorkClass::Control : WorkClass::Ordinary;
+        Denial denied;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            const auto single = kind == WorkClass::Ordinary ? options.max_sample_bytes
+                                                            : options.max_control_sample_bytes;
+            if (first_sample_bytes > single || second_sample_bytes > single) {
+                denied = Denial::Sample;
+            } else if (first_sample_bytes >
+                       std::numeric_limits<std::size_t>::max() - second_sample_bytes) {
+                denied = Denial::Bytes;
+            } else {
+                const std::size_t total_bytes = first_sample_bytes + second_sample_bytes;
+                denied = check_aggregate(ops, total_bytes, kind);
+                if (denied == Denial::None) {
+                    commit(ops, total_bytes, kind);
+                    return Result<Lease>::success(Lease(this, ops, total_bytes, kind));
+                }
+            }
+        }
+        return failure(denied);
+    }
+
     Result<Lease> reserve_cancel_server_slot() {
         Denial denied;
         {
@@ -163,6 +201,10 @@ private:
         const auto single = kind == WorkClass::Ordinary ? options.max_sample_bytes
                                                        : options.max_control_sample_bytes;
         if (bytes > single) return Denial::Sample;
+        return check_aggregate(ops, bytes, kind);
+    }
+
+    Denial check_aggregate(std::size_t ops, std::size_t bytes, WorkClass kind) const noexcept {
         if (ops > options.max_pending_operations - pending_ops) return Denial::Operations;
         if (bytes > options.max_pending_payload_bytes - pending_payload_bytes) return Denial::Bytes;
         if (kind == WorkClass::Ordinary) {

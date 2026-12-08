@@ -281,5 +281,19 @@ if(BUILD_TESTING)
         set_tests_properties(dclcpp.action_lifetime PROPERTIES
             ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
             LABELS "integration;lifetime;action" TIMEOUT 60)
+
+        add_executable(dclcpp_service_topic_resource_test tests/service_topic_resource_test.cpp)
+        target_link_libraries(dclcpp_service_topic_resource_test PRIVATE
+            dclcpp::dclcpp
+            dclcpp::std_msgs_dcl
+            dclcpp::example_interfaces_dcl
+        )
+        set_target_properties(dclcpp_service_topic_resource_test PROPERTIES
+            CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+        target_compile_options(dclcpp_service_topic_resource_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        add_test(NAME dclcpp.service_topic_resource COMMAND dclcpp_service_topic_resource_test)
+        set_tests_properties(dclcpp.service_topic_resource PROPERTIES
+            ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
+            LABELS "integration;resource;lifetime" TIMEOUT 60)
     endif()
 endif()

@@ -91,7 +91,29 @@ DCLCPP_PUBLIC Result<bool> publisher_wait_for_all_acked(const Entity& entity, Wa
 DCLCPP_PUBLIC Result<void> publisher_assert_liveliness(const Entity& entity);
 
 // Subscription raw bridge
-using RawSubDispatchFn = std::function<void(dmw::Subscriber&)>;
+class DCLCPP_PUBLIC AdmissionLeaseHandle {
+public:
+    AdmissionLeaseHandle() noexcept = default;
+    ~AdmissionLeaseHandle() noexcept;
+    AdmissionLeaseHandle(const AdmissionLeaseHandle&) = delete;
+    AdmissionLeaseHandle& operator=(const AdmissionLeaseHandle&) = delete;
+    AdmissionLeaseHandle(AdmissionLeaseHandle&& other) noexcept;
+    AdmissionLeaseHandle& operator=(AdmissionLeaseHandle&& other) noexcept;
+
+    explicit operator bool() const noexcept { return active_; }
+    void shrink_bytes(std::size_t new_bytes) noexcept;
+    void release() noexcept;
+
+private:
+    std::shared_ptr<void> context_backing_;
+    std::size_t ops_{0};
+    std::size_t bytes_{0};
+    int kind_{0};
+    bool active_{false};
+    friend struct AdmissionLeaseAccess;
+};
+
+using RawSubDispatchFn = std::function<void(dmw::Subscriber&, AdmissionLeaseHandle)>;
 DCLCPP_PUBLIC Result<std::shared_ptr<void>> node_create_subscription_backing(
     Node& node, const dmw::MessageType& type, std::string_view topic, const Qos& qos,
     RawSubDispatchFn dispatch_fn);
@@ -103,8 +125,8 @@ DCLCPP_PUBLIC Result<std::shared_ptr<Event>> subscription_create_event(
     const Entity& entity, dmw::EventType type, std::function<void(const dmw::EventInfo&)> cb);
 
 // Client / Service raw bridge
-using RawResponseReaderFn =
-    std::function<Result<bool>(dmw::Client&, dmw::RequestId&, std::shared_ptr<const void>&)>;
+using RawResponseReaderFn = std::function<Result<bool>(
+    dmw::Client&, dmw::RequestId&, std::shared_ptr<const void>&, std::size_t&)>;
 using RawResponseCommitFn = std::function<void(
     const std::shared_ptr<FutureStateBase>&, Result<std::shared_ptr<const void>>)>;
 DCLCPP_PUBLIC Result<std::shared_ptr<void>> node_create_client_backing(
@@ -112,18 +134,42 @@ DCLCPP_PUBLIC Result<std::shared_ptr<void>> node_create_client_backing(
     RawResponseReaderFn reader_fn);
 DCLCPP_PUBLIC Result<bool> client_service_is_ready(const Entity& entity);
 DCLCPP_PUBLIC Result<bool> client_wait_for_service(const Entity& entity, WaitTimeout timeout);
+DCLCPP_PUBLIC Result<AdmissionLeaseHandle> client_admit_call(
+    const Entity& entity, std::size_t measured_request_bytes);
 DCLCPP_PUBLIC Result<void> client_send_async_raw(
     const Entity& entity,
     const void* request_ptr,
-    std::size_t measured_bytes,
+    AdmissionLeaseHandle reservation,
     WaitTimeout operation_timeout,
     std::shared_ptr<FutureStateBase> future_state,
     RawResponseCommitFn commit_fn);
 
-using RawServerDispatchFn = std::function<void(dmw::Server&)>;
+class DCLCPP_PUBLIC ServiceNativeGuard {
+public:
+    ServiceNativeGuard() noexcept = default;
+    ~ServiceNativeGuard() noexcept;
+    ServiceNativeGuard(const ServiceNativeGuard&) = delete;
+    ServiceNativeGuard& operator=(const ServiceNativeGuard&) = delete;
+    ServiceNativeGuard(ServiceNativeGuard&& other) noexcept;
+    ServiceNativeGuard& operator=(ServiceNativeGuard&& other) noexcept;
+
+    explicit operator bool() const noexcept { return raw_ != nullptr; }
+    dmw::Server* get() const noexcept { return raw_; }
+    dmw::Server* operator->() const noexcept { return raw_; }
+    dmw::Server& operator*() const noexcept { return *raw_; }
+    void release() noexcept;
+
+private:
+    std::shared_ptr<void> payload_;
+    dmw::Server* raw_{nullptr};
+    friend struct ServiceNativeGuardAccess;
+};
+
+using RawServerDispatchFn = std::function<void(dmw::Server&, AdmissionLeaseHandle)>;
 DCLCPP_PUBLIC Result<std::shared_ptr<void>> node_create_service_backing(
     Node& node, const dmw::ServiceType& type, std::string_view service_name, const Qos& qos,
     const dmw::ServerOptions& options, RawServerDispatchFn dispatch_fn);
+DCLCPP_PUBLIC Result<ServiceNativeGuard> service_acquire_native(const Entity& entity);
 DCLCPP_PUBLIC void server_schedule_retry(
     const Entity& entity, std::chrono::steady_clock::time_point due, std::function<void()> work);
 

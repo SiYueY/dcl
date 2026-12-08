@@ -2,6 +2,7 @@
 
 #include <dlfcn.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -73,27 +74,42 @@ struct GuardConditionPayload {
 
 struct PublisherPayload {
     std::shared_ptr<NodeBacking> node;
+    std::weak_ptr<EntityBacking> entity_backing;
     std::unique_ptr<dmw::Publisher> dmw_pub;
     std::string topic_name;
     std::optional<dmw::MessageType> msg_type;
+
+    mutable std::mutex native_mutex;
+    bool closing{false};
+    bool close_deferred{false};
+    std::size_t active_native_ops{0};
 };
 
 struct SubscriptionPayload {
     std::shared_ptr<NodeBacking> node;
+    std::weak_ptr<EntityBacking> entity_backing;
     std::unique_ptr<dmw::Subscriber> dmw_sub;
     std::string topic_name;
     std::optional<dmw::MessageType> msg_type;
     std::uint64_t binding_id{0};
+
+    mutable std::mutex native_mutex;
+    bool closing{false};
+    bool close_deferred{false};
+    std::size_t active_native_ops{0};
 };
 
-
-
 struct ClientPayload {
+    static constexpr std::size_t kMaxEarlyResponses = 4096;
+    static constexpr std::size_t kMaxTombstones = 4096;
+    static constexpr auto kTombstoneTtl = std::chrono::seconds(60);
+
     struct PendingCall {
         std::uint64_t op_id{0};
         std::shared_ptr<api_private::FutureStateBase> future;
         api_private::RawResponseCommitFn commit_fn;
         AdmissionLedger::Lease lease;
+        api_private::ExecutorOpRegistration op_reg;
         bool has_request_id{false};
         dmw::RequestId request_id{};
     };
@@ -101,25 +117,104 @@ struct ClientPayload {
     struct EarlyResponse {
         dmw::RequestId request_id{};
         std::shared_ptr<const void> response;
+        std::uint64_t max_candidate_epoch{0};
+        AdmissionLedger::Lease lease;
+    };
+
+    struct TombstoneEntry {
+        dmw::RequestId request_id{};
+        std::chrono::steady_clock::time_point expires_at{};
+        AdmissionLedger::Lease lease;
     };
 
     std::shared_ptr<NodeBacking> node;
+    std::weak_ptr<EntityBacking> entity_backing;
     std::unique_ptr<dmw::Client> dmw_client;
     api_private::RawResponseReaderFn reader_fn;
     std::uint64_t binding_id{0};
 
+    mutable std::mutex native_mutex;
+    bool closing{false};
+    bool close_deferred{false};
+    std::size_t active_native_ops{0};
+
     std::mutex mutex;
+    bool closed_state{false};
+    std::optional<Error> close_error;
     std::uint64_t next_op_id{1};
-    std::size_t inflight_sends{0};
+    std::uint64_t next_send_epoch{1};
+    std::set<std::uint64_t> active_send_epochs;
     std::map<std::uint64_t, PendingCall> pending_by_op;
     std::unordered_map<dmw::RequestId, std::uint64_t, dmw::RequestIdHash> op_by_request_id;
     std::vector<EarlyResponse> early_responses;
+    std::deque<TombstoneEntry> tombstones;
+    std::unordered_map<dmw::RequestId, std::chrono::steady_clock::time_point, dmw::RequestIdHash>
+        tombstone_index;
+
+    void prune_tombstones_locked(std::chrono::steady_clock::time_point now) {
+        while (!tombstones.empty() && tombstones.front().expires_at <= now) {
+            const auto rid = tombstones.front().request_id;
+            auto it = tombstone_index.find(rid);
+            if (it != tombstone_index.end() && it->second <= now) {
+                tombstone_index.erase(it);
+            }
+            tombstones.pop_front();
+        }
+    }
+
+    bool is_tombstoned_locked(
+        const dmw::RequestId& rid, std::chrono::steady_clock::time_point now) {
+        prune_tombstones_locked(now);
+        auto it = tombstone_index.find(rid);
+        return it != tombstone_index.end() && it->second > now;
+    }
+
+    void record_tombstone_locked(const dmw::RequestId& rid) {
+        const auto now = std::chrono::steady_clock::now();
+        prune_tombstones_locked(now);
+        const auto expires_at = now + kTombstoneTtl;
+        if (tombstone_index.find(rid) != tombstone_index.end()) {
+            tombstone_index[rid] = expires_at;
+            return;
+        }
+        while (tombstones.size() >= kMaxTombstones) {
+            tombstone_index.erase(tombstones.front().request_id);
+            tombstones.pop_front();
+        }
+        AdmissionLedger::Lease meta_lease;
+        if (node && node->context) {
+            auto r = node->context->ledger.reserve(0, sizeof(TombstoneEntry), false);
+            if (r) meta_lease = std::move(r.value());
+        }
+        tombstone_index[rid] = expires_at;
+        tombstones.push_back(TombstoneEntry{rid, expires_at, std::move(meta_lease)});
+    }
+
+    void prune_early_responses_locked() {
+        if (active_send_epochs.empty()) {
+            early_responses.clear();
+            return;
+        }
+        const std::uint64_t min_active = *active_send_epochs.begin();
+        early_responses.erase(
+            std::remove_if(early_responses.begin(), early_responses.end(),
+                           [min_active](const EarlyResponse& er) {
+                               return er.max_candidate_epoch < min_active;
+                           }),
+            early_responses.end());
+    }
 };
 
 struct ServicePayload {
     std::shared_ptr<NodeBacking> node;
+    std::weak_ptr<EntityBacking> entity_backing;
     std::unique_ptr<dmw::Server> dmw_server;
     std::uint64_t binding_id{0};
+
+    mutable std::mutex native_mutex;
+    bool closing{false};
+    bool close_deferred{false};
+    std::size_t active_native_ops{0};
 };
 
 struct ActionClientPayload {
@@ -723,10 +818,11 @@ Result<std::shared_ptr<Entity>> make_param_client_entity(
     auto backing = api_private::node_create_client_backing(
         node, st, service_name, Qos::ros2_parameters(),
         [](dmw::Client& dmw_cli, dmw::RequestId& rid,
-           std::shared_ptr<const void>& out) -> Result<bool> {
+           std::shared_ptr<const void>& out, std::size_t& measured_bytes) -> Result<bool> {
             auto scratch = std::make_shared<Resp>();
             auto r = dmw_cli.read_response(scratch.get(), rid);
             if (!r || !r.value()) return r;
+            measured_bytes = sizeof(Resp);
             out = std::move(scratch);
             return Result<bool>::success(true);
         });
@@ -743,7 +839,9 @@ Result<std::shared_ptr<Entity>> make_param_service_entity(
     Node& node, const dmw::ServiceType& st, const std::string& service_name, Handler&& handler) {
     auto backing = api_private::node_create_service_backing(
         node, st, service_name, Qos::ros2_parameters(), dmw::ServerOptions{},
-        [fn = std::forward<Handler>(handler)](dmw::Server& srv) {
+        [fn = std::forward<Handler>(handler)](
+            dmw::Server& srv, api_private::AdmissionLeaseHandle lease) {
+            (void)lease;
             for (int i = 0; i < 16; ++i) {
                 Req req{};
                 dmw::RequestId rid{};
@@ -774,9 +872,11 @@ Result<Future<Resp>> send_param_rpc(
         if (!m) return Result<Future<Resp>>::failure(std::move(m.error()));
         bytes = m.value();
     }
+    auto reservation = api_private::client_admit_call(client_entity, bytes);
+    if (!reservation) return Result<Future<Resp>>::failure(std::move(reservation.error()));
     auto [fut, base] = api_private::FutureAccess::create<Resp>();
     auto sent = api_private::client_send_async_raw(
-        client_entity, &req, bytes, timeout, base,
+        client_entity, &req, std::move(reservation.value()), timeout, base,
         [](const std::shared_ptr<api_private::FutureStateBase>& fs,
            Result<std::shared_ptr<const void>> raw) {
             if (!raw) {
@@ -1334,478 +1434,227 @@ static Result<std::shared_ptr<Event>> wrap_dmw_event(
         Publisher<EventFactoryTag>::create_event(std::move(eb)));
 }
 
-Result<std::shared_ptr<void>> node_create_publisher_backing(
-    Node& node, const dmw::MessageType& type, std::string_view topic, const Qos& qos) {
-    auto nb = NodeAccess::backing(node);
-    if (!nb || node.is_closed() || !nb->dmw_node) {
-        return Result<std::shared_ptr<void>>::failure(
-            Error(ErrorCode::ParentDestroyed, "Node is closed"));
-    }
-    auto pub = nb->dmw_node->create_publisher(type, topic, qos);
-    if (!pub) return Result<std::shared_ptr<void>>::failure(std::move(pub.error()));
-
-    auto p = std::make_shared<PublisherPayload>();
-    p->node = nb;
-    p->topic_name = std::string(pub.value()->topic_name());
-    p->msg_type = type;
-    p->dmw_pub = std::move(pub.value());
-
-    auto eb = std::make_shared<EntityBacking>();
-    eb->context = nb->context;
-    eb->payload = p;
-    nb->context->register_entity(eb);
-    nb->register_child(eb);
-    eb->on_close = [p]() { p->dmw_pub.reset(); };
-    return Result<std::shared_ptr<void>>::success(std::move(eb));
-}
-
-Result<void> publisher_publish_raw(
-    const Entity& entity, const void* msg, std::size_t measured_bytes) {
-    auto p = payload_of<PublisherPayload>(entity);
-    if (!p || !p->dmw_pub || !p->node || !p->node->context) {
-        return Result<void>::failure(Error(ErrorCode::ParentDestroyed, "Publisher is closed"));
-    }
-    auto lease = p->node->context->ledger.reserve(1, measured_bytes, false);
-    if (!lease) return Result<void>::failure(std::move(lease.error()));
-    return p->dmw_pub->write(msg);
-}
-
-std::string_view publisher_topic_name(const Entity& entity) noexcept {
-    auto eb = EntityAccess::get(entity);
-    if (!eb || !eb->payload) return {};
-    return std::static_pointer_cast<PublisherPayload>(eb->payload)->topic_name;
-}
-
-dmw::MessageType publisher_message_type(const Entity& entity) {
-    auto eb = EntityAccess::get(entity);
-    return *std::static_pointer_cast<PublisherPayload>(eb->payload)->msg_type;
-}
-
-Result<Qos> publisher_actual_qos(const Entity& entity) {
-    auto p = payload_of<PublisherPayload>(entity);
-    if (!p || !p->dmw_pub) {
-        return Result<Qos>::failure(Error(ErrorCode::ParentDestroyed, "Publisher is closed"));
-    }
-    return p->dmw_pub->actual_qos();
-}
-
-Result<std::size_t> publisher_matched_subscriber_count(const Entity& entity) {
-    auto p = payload_of<PublisherPayload>(entity);
-    if (!p || !p->dmw_pub) {
-        return Result<std::size_t>::failure(
-            Error(ErrorCode::ParentDestroyed, "Publisher is closed"));
-    }
-    return p->dmw_pub->matched_subscriber_count();
-}
-
-Result<std::shared_ptr<Event>> publisher_create_event(
-    const Entity& entity, dmw::EventType type, std::function<void(const dmw::EventInfo&)> cb) {
-    auto p = payload_of<PublisherPayload>(entity);
-    if (!p || !p->dmw_pub) {
-        return Result<std::shared_ptr<Event>>::failure(
-            Error(ErrorCode::ParentDestroyed, "Publisher is closed"));
-    }
-    auto ev = p->dmw_pub->create_event(type);
-    if (!ev) return Result<std::shared_ptr<Event>>::failure(std::move(ev.error()));
-    return wrap_dmw_event(p->node, std::move(ev.value()), std::move(cb));
-}
-
-Result<bool> publisher_wait_for_all_acked(const Entity& entity, WaitTimeout timeout) {
-    auto p = payload_of<PublisherPayload>(entity);
-    if (!p || !p->dmw_pub) {
-        return Result<bool>::failure(Error(ErrorCode::ParentDestroyed, "Publisher is closed"));
-    }
-    return p->dmw_pub->wait_for_all_acked(timeout);
-}
-
-Result<void> publisher_assert_liveliness(const Entity& entity) {
-    auto p = payload_of<PublisherPayload>(entity);
-    if (!p || !p->dmw_pub) {
-        return Result<void>::failure(Error(ErrorCode::ParentDestroyed, "Publisher is closed"));
-    }
-    return p->dmw_pub->assert_liveliness();
-}
-
-Result<std::shared_ptr<void>> node_create_subscription_backing(
-    Node& node, const dmw::MessageType& type, std::string_view topic, const Qos& qos,
-    RawSubDispatchFn dispatch_fn) {
-    auto nb = NodeAccess::backing(node);
-    if (!nb || node.is_closed() || !nb->dmw_node) {
-        return Result<std::shared_ptr<void>>::failure(
-            Error(ErrorCode::ParentDestroyed, "Node is closed"));
-    }
-    auto sub = nb->dmw_node->create_subscriber(type, topic, qos);
-    if (!sub) return Result<std::shared_ptr<void>>::failure(std::move(sub.error()));
-
-    auto p = std::make_shared<SubscriptionPayload>();
-    p->node = nb;
-    p->topic_name = std::string(sub.value()->topic_name());
-    p->msg_type = type;
-    p->dmw_sub = std::move(sub.value());
-    p->binding_id = g_next_binding_id.fetch_add(1, std::memory_order_relaxed);
-
-    auto eb = std::make_shared<EntityBacking>();
-    eb->context = nb->context;
-    eb->payload = p;
-    nb->context->register_entity(eb);
-    nb->register_child(eb);
-
-    auto wb = std::make_shared<WaitableBinding>();
-    wb->binding_id = p->binding_id;
-    wb->node_id = nb->node_id;
-    wb->attach_fn = [p](dmw::WaitSet& ws) { return ws.add(*p->dmw_sub); };
-    wb->dispatch_fn = [p, fn = std::move(dispatch_fn)]() {
-        if (p->dmw_sub && fn) fn(*p->dmw_sub);
-    };
-    nb->register_waitable(wb);
-
-    eb->on_close = [p]() {
-        if (p->node) p->node->unregister_waitable(p->binding_id);
-        p->dmw_sub.reset();
-    };
-    return Result<std::shared_ptr<void>>::success(std::move(eb));
-}
-
-std::string_view subscription_topic_name(const Entity& entity) noexcept {
-    auto eb = EntityAccess::get(entity);
-    if (!eb || !eb->payload) return {};
-    return std::static_pointer_cast<SubscriptionPayload>(eb->payload)->topic_name;
-}
-
-dmw::MessageType subscription_message_type(const Entity& entity) {
-    auto eb = EntityAccess::get(entity);
-    return *std::static_pointer_cast<SubscriptionPayload>(eb->payload)->msg_type;
-}
-
-Result<Qos> subscription_actual_qos(const Entity& entity) {
-    auto p = payload_of<SubscriptionPayload>(entity);
-    if (!p || !p->dmw_sub) {
-        return Result<Qos>::failure(Error(ErrorCode::ParentDestroyed, "Subscription is closed"));
-    }
-    return p->dmw_sub->actual_qos();
-}
-
-Result<std::size_t> subscription_matched_publisher_count(const Entity& entity) {
-    auto p = payload_of<SubscriptionPayload>(entity);
-    if (!p || !p->dmw_sub) {
-        return Result<std::size_t>::failure(
-            Error(ErrorCode::ParentDestroyed, "Subscription is closed"));
-    }
-    return p->dmw_sub->matched_publisher_count();
-}
-
-Result<std::shared_ptr<Event>> subscription_create_event(
-    const Entity& entity, dmw::EventType type, std::function<void(const dmw::EventInfo&)> cb) {
-    auto p = payload_of<SubscriptionPayload>(entity);
-    if (!p || !p->dmw_sub) {
-        return Result<std::shared_ptr<Event>>::failure(
-            Error(ErrorCode::ParentDestroyed, "Subscription is closed"));
-    }
-    auto ev = p->dmw_sub->create_event(type);
-    if (!ev) return Result<std::shared_ptr<Event>>::failure(std::move(ev.error()));
-    return wrap_dmw_event(p->node, std::move(ev.value()), std::move(cb));
-}
-
-// ---------------- Client / Service raw bridge ----------------
-
-Result<std::shared_ptr<void>> node_create_client_backing(
-    Node& node, const dmw::ServiceType& type, std::string_view service_name, const Qos& qos,
-    RawResponseReaderFn reader_fn) {
-    auto nb = NodeAccess::backing(node);
-    if (!nb || node.is_closed() || !nb->dmw_node) {
-        return Result<std::shared_ptr<void>>::failure(
-            Error(ErrorCode::ParentDestroyed, "Node is closed"));
-    }
-    auto cli = nb->dmw_node->create_client(type, service_name, qos);
-    if (!cli) return Result<std::shared_ptr<void>>::failure(std::move(cli.error()));
-
-    auto p = std::make_shared<ClientPayload>();
-    p->node = nb;
-    p->dmw_client = std::move(cli.value());
-    p->reader_fn = std::move(reader_fn);
-    p->binding_id = g_next_binding_id.fetch_add(1, std::memory_order_relaxed);
-
-    auto eb = std::make_shared<EntityBacking>();
-    eb->context = nb->context;
-    eb->payload = p;
-    nb->context->register_entity(eb);
-    nb->register_child(eb);
-
-    auto wb = std::make_shared<WaitableBinding>();
-    wb->binding_id = p->binding_id;
-    wb->node_id = nb->node_id;
-    wb->attach_fn = [p](dmw::WaitSet& ws) { return ws.add(*p->dmw_client); };
-    wb->dispatch_fn = [p]() {
-        if (!p->dmw_client || !p->reader_fn) return;
-        for (int i = 0; i < 32; ++i) {
-            dmw::RequestId rid{};
-            std::shared_ptr<const void> resp;
-            auto taken = p->reader_fn(*p->dmw_client, rid, resp);
-            if (!taken || !taken.value()) break;
-
-            std::shared_ptr<FutureStateBase> fut;
-            RawResponseCommitFn commit_fn;
-            {
-                std::lock_guard<std::mutex> lock(p->mutex);
-                auto it = p->op_by_request_id.find(rid);
-                if (it != p->op_by_request_id.end()) {
-                    const std::uint64_t op_id = it->second;
-                    p->op_by_request_id.erase(it);
-                    auto pit = p->pending_by_op.find(op_id);
-                    if (pit != p->pending_by_op.end()) {
-                        fut = std::move(pit->second.future);
-                        commit_fn = std::move(pit->second.commit_fn);
-                        p->pending_by_op.erase(pit);
-                    }
-                } else if (p->inflight_sends > 0 && p->early_responses.size() < 64) {
-                    p->early_responses.push_back(ClientPayload::EarlyResponse{rid, std::move(resp)});
-                }
-            }
-            if (fut && commit_fn) {
-                commit_fn(fut, Result<std::shared_ptr<const void>>::success(std::move(resp)));
-            }
+struct AdmissionLeaseAccess {
+    static AdmissionLeaseHandle from_lease(
+        std::shared_ptr<ContextBacking> ctx, AdmissionLedger::Lease lease) noexcept {
+        AdmissionLeaseHandle h;
+        if (ctx && lease.ledger != nullptr) {
+            h.context_backing_ = std::move(ctx);
+            h.ops_ = std::exchange(lease.ops, 0);
+            h.bytes_ = std::exchange(lease.bytes, 0);
+            h.kind_ = static_cast<int>(lease.kind);
+            h.active_ = true;
+            lease.ledger = nullptr;
+            lease.cancel_server = false;
         }
-    };
-    nb->register_waitable(wb);
+        return h;
+    }
 
-    eb->on_close = [p]() {
-        if (p->node) p->node->unregister_waitable(p->binding_id);
-        std::vector<std::pair<std::shared_ptr<FutureStateBase>, RawResponseCommitFn>> to_fail;
+    static AdmissionLedger::Lease take_lease(AdmissionLeaseHandle& h) noexcept {
+        if (!h.active_ || !h.context_backing_) return AdmissionLedger::Lease{};
+        std::shared_ptr<void> owned = std::move(h.context_backing_);
+        auto ctx = std::static_pointer_cast<ContextBacking>(owned);
+        const auto ops = std::exchange(h.ops_, 0);
+        const auto bytes = std::exchange(h.bytes_, 0);
+        const auto kind = static_cast<AdmissionLedger::WorkClass>(std::exchange(h.kind_, 0));
+        h.active_ = false;
+        return AdmissionLedger::Lease(&ctx->ledger, ops, bytes, kind, false);
+    }
+};
+
+struct ServiceNativeGuardAccess {
+    static ServiceNativeGuard make(
+        std::shared_ptr<ServicePayload> payload, dmw::Server* raw) noexcept {
+        ServiceNativeGuard g;
+        g.payload_ = std::move(payload);
+        g.raw_ = raw;
+        return g;
+    }
+};
+
+namespace {
+
+template <typename Payload, typename NativePtrMember>
+class ScopedPayloadNativeGuard {
+public:
+    ScopedPayloadNativeGuard() noexcept = default;
+    ScopedPayloadNativeGuard(
+        std::shared_ptr<Payload> payload, NativePtrMember member) noexcept
+    : payload_(std::move(payload)), member_(member) {}
+    ~ScopedPayloadNativeGuard() noexcept { release(); }
+    ScopedPayloadNativeGuard(const ScopedPayloadNativeGuard&) = delete;
+    ScopedPayloadNativeGuard& operator=(const ScopedPayloadNativeGuard&) = delete;
+    ScopedPayloadNativeGuard(ScopedPayloadNativeGuard&& other) noexcept
+    : payload_(std::move(other.payload_)), member_(other.member_) {}
+    ScopedPayloadNativeGuard& operator=(ScopedPayloadNativeGuard&& other) noexcept {
+        if (this != &other) {
+            release();
+            payload_ = std::move(other.payload_);
+            member_ = other.member_;
+        }
+        return *this;
+    }
+
+    explicit operator bool() const noexcept { return payload_ != nullptr; }
+    auto* get() const noexcept { return payload_ ? (payload_.get()->*member_).get() : nullptr; }
+    auto* operator->() const noexcept { return get(); }
+    auto& operator*() const noexcept { return *get(); }
+
+    bool is_closing() const noexcept {
+        if (!payload_) return true;
+        std::lock_guard<std::mutex> lock(payload_->native_mutex);
+        return payload_->closing || !(payload_.get()->*member_);
+    }
+
+    void release() noexcept {
+        if (!payload_) return;
+        auto p = std::move(payload_);
+        std::decay_t<decltype(p.get()->*member_)> to_destroy;
+        std::shared_ptr<EntityBacking> eb;
         {
-            std::lock_guard<std::mutex> lock(p->mutex);
-            for (auto& [_, call] : p->pending_by_op) {
-                to_fail.emplace_back(std::move(call.future), std::move(call.commit_fn));
-            }
-            p->pending_by_op.clear();
-            p->op_by_request_id.clear();
-            p->early_responses.clear();
-        }
-        for (auto& [fut, fn] : to_fail) {
-            if (fut && fn) {
-                fn(fut, Result<std::shared_ptr<const void>>::failure(
-                            Error(ErrorCode::ParentDestroyed, "Client closed")));
+            std::lock_guard<std::mutex> lock(p->native_mutex);
+            --p->active_native_ops;
+            if (p->active_native_ops == 0 && p->close_deferred) {
+                to_destroy = std::move(p.get()->*member_);
+                eb = p->entity_backing.lock();
             }
         }
-        p->dmw_client.reset();
-    };
-    return Result<std::shared_ptr<void>>::success(std::move(eb));
+        to_destroy.reset();
+        if (eb) eb->finish_close(std::nullopt);
+    }
+
+private:
+    std::shared_ptr<Payload> payload_;
+    NativePtrMember member_{};
+};
+
+template <typename Payload, typename NativePtrMember>
+Result<ScopedPayloadNativeGuard<Payload, NativePtrMember>> acquire_payload_native(
+    const std::shared_ptr<Payload>& p, NativePtrMember member, const char* closed_msg) {
+    if (!p || !p->node || !p->node->context) {
+        return Result<ScopedPayloadNativeGuard<Payload, NativePtrMember>>::failure(
+            Error(ErrorCode::ParentDestroyed, closed_msg));
+    }
+    if (p->node->context->is_shutdown()) {
+        return Result<ScopedPayloadNativeGuard<Payload, NativePtrMember>>::failure(
+            Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    }
+    std::lock_guard<std::mutex> lock(p->native_mutex);
+    if (p->closing || !(p.get()->*member)) {
+        return Result<ScopedPayloadNativeGuard<Payload, NativePtrMember>>::failure(
+            Error(ErrorCode::ParentDestroyed, closed_msg));
+    }
+    ++p->active_native_ops;
+    return Result<ScopedPayloadNativeGuard<Payload, NativePtrMember>>::success(
+        ScopedPayloadNativeGuard<Payload, NativePtrMember>(p, member));
 }
 
-Result<bool> client_service_is_ready(const Entity& entity) {
-    auto p = payload_of<ClientPayload>(entity);
-    if (!p || !p->dmw_client) {
-        return Result<bool>::failure(Error(ErrorCode::ParentDestroyed, "Client is closed"));
+Result<ServiceNativeGuard> acquire_service_guard(const std::shared_ptr<ServicePayload>& p) {
+    if (!p || !p->node || !p->node->context) {
+        return Result<ServiceNativeGuard>::failure(
+            Error(ErrorCode::ParentDestroyed, "Service is closed"));
     }
-    return p->dmw_client->service_is_available();
+    if (p->node->context->is_shutdown()) {
+        return Result<ServiceNativeGuard>::failure(
+            Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    }
+    std::lock_guard<std::mutex> lock(p->native_mutex);
+    if (p->closing || !p->dmw_server) {
+        return Result<ServiceNativeGuard>::failure(
+            Error(ErrorCode::ParentDestroyed, "Service is closed"));
+    }
+    ++p->active_native_ops;
+    return Result<ServiceNativeGuard>::success(
+        ServiceNativeGuardAccess::make(p, p->dmw_server.get()));
 }
 
-Result<bool> client_wait_for_service(const Entity& entity, WaitTimeout timeout) {
-    auto p = payload_of<ClientPayload>(entity);
-    if (!p || !p->dmw_client) {
-        return Result<bool>::failure(Error(ErrorCode::ParentDestroyed, "Client is closed"));
-    }
-    return p->dmw_client->wait_for_service(timeout);
+}  // namespace
+
+AdmissionLeaseHandle::~AdmissionLeaseHandle() noexcept {
+    release();
 }
 
-Result<void> client_send_async_raw(
-    const Entity& entity,
-    const void* request_ptr,
-    std::size_t measured_bytes,
-    WaitTimeout operation_timeout,
-    std::shared_ptr<FutureStateBase> future_state,
-    RawResponseCommitFn commit_fn) {
-    auto p = payload_of<ClientPayload>(entity);
-    if (!p || !p->dmw_client || !p->node || !p->node->context) {
-        return Result<void>::failure(Error(ErrorCode::ParentDestroyed, "Client is closed"));
-    }
-    auto exec = attached_executor_of(p->node);
-    if (!exec) {
-        return Result<void>::failure(Error(
-            ErrorCode::InvalidState,
-            "Node must be attached to an active Executor before Client::call_async"));
-    }
-    auto lease = p->node->context->ledger.reserve(1, measured_bytes, false);
-    if (!lease) return Result<void>::failure(std::move(lease.error()));
+AdmissionLeaseHandle::AdmissionLeaseHandle(AdmissionLeaseHandle&& other) noexcept
+: context_backing_(std::move(other.context_backing_)),
+  ops_(std::exchange(other.ops_, 0)),
+  bytes_(std::exchange(other.bytes_, 0)),
+  kind_(std::exchange(other.kind_, 0)),
+  active_(std::exchange(other.active_, false)) {}
 
-    std::uint64_t op_id = 0;
+AdmissionLeaseHandle& AdmissionLeaseHandle::operator=(AdmissionLeaseHandle&& other) noexcept {
+    if (this != &other) {
+        release();
+        context_backing_ = std::move(other.context_backing_);
+        ops_ = std::exchange(other.ops_, 0);
+        bytes_ = std::exchange(other.bytes_, 0);
+        kind_ = std::exchange(other.kind_, 0);
+        active_ = std::exchange(other.active_, false);
+    }
+    return *this;
+}
+
+void AdmissionLeaseHandle::shrink_bytes(std::size_t new_bytes) noexcept {
+    if (!active_ || !context_backing_ || new_bytes >= bytes_) return;
+    auto ctx = std::static_pointer_cast<ContextBacking>(context_backing_);
+    const std::size_t delta = bytes_ - new_bytes;
+    const auto kind = static_cast<AdmissionLedger::WorkClass>(kind_);
     {
-        std::lock_guard<std::mutex> lock(p->mutex);
-        if (p->pending_by_op.size() >= p->node->context->options.max_pending_operations_per_entity) {
-            return Result<void>::failure(
-                Error(ErrorCode::ResourceExhausted, "Client per-entity pending limit reached"));
+        std::lock_guard<std::mutex> lock(ctx->ledger.mutex);
+        ctx->ledger.pending_payload_bytes -= delta;
+        if (kind == AdmissionLedger::WorkClass::Ordinary) {
+            ctx->ledger.ordinary_bytes -= delta;
+        } else if (kind == AdmissionLedger::WorkClass::Cancel) {
+            ctx->ledger.cancel_bytes -= delta;
         }
-        op_id = p->next_op_id++;
-        ++p->inflight_sends;
-        p->pending_by_op.emplace(
-            op_id, ClientPayload::PendingCall{op_id, future_state, commit_fn,
-                                              std::move(lease.value()), false, {}});
     }
+    bytes_ = new_bytes;
+}
 
-    future_state->set_owner(
-        p->node->context, exec,
-        [weak_exec = std::weak_ptr<ExecutorBacking>(exec)]() {
-            if (auto e = weak_exec.lock()) (void)e->wake();
-        },
-        [weak_exec = std::weak_ptr<ExecutorBacking>(exec)](std::function<void()> cb) {
-            auto e = weak_exec.lock();
-            if (!e) {
-                return Result<void>::failure(
-                    Error(ErrorCode::InvalidState, "Executor no longer exists"));
-            }
-            return e->post_control_checked(std::move(cb));
-        },
-        [weak_p = std::weak_ptr<ClientPayload>(p), op_id]() {
-            if (auto cp = weak_p.lock()) {
-                std::lock_guard<std::mutex> lock(cp->mutex);
-                auto it = cp->pending_by_op.find(op_id);
-                if (it != cp->pending_by_op.end()) {
-                    if (it->second.has_request_id) {
-                        cp->op_by_request_id.erase(it->second.request_id);
-                    }
-                    cp->pending_by_op.erase(it);
-                }
-            }
-        });
-    exec->register_stop_hook([weak_p = std::weak_ptr<ClientPayload>(p), op_id]() {
-        if (auto cp = weak_p.lock()) {
-            std::shared_ptr<FutureStateBase> fs;
-            RawResponseCommitFn cf;
-            {
-                std::lock_guard<std::mutex> lock(cp->mutex);
-                auto it = cp->pending_by_op.find(op_id);
-                if (it == cp->pending_by_op.end()) return;
-                fs = std::move(it->second.future);
-                cf = std::move(it->second.commit_fn);
-                if (it->second.has_request_id) {
-                    cp->op_by_request_id.erase(it->second.request_id);
-                }
-                cp->pending_by_op.erase(it);
-            }
-            if (fs && cf) {
-                cf(fs, Result<std::shared_ptr<const void>>::failure(
-                    Error(ErrorCode::Interrupted, "Executor stopped before response arrived")));
-            }
-        }
-    });
+void AdmissionLeaseHandle::release() noexcept {
+    if (!active_ || !context_backing_) {
+        context_backing_.reset();
+        active_ = false;
+        ops_ = bytes_ = 0;
+        return;
+    }
+    auto lease = AdmissionLeaseAccess::take_lease(*this);
+    lease.release();
+}
 
-    auto sent = p->dmw_client->write_request(request_ptr);
+ServiceNativeGuard::~ServiceNativeGuard() noexcept {
+    release();
+}
 
-    std::shared_ptr<const void> early_match;
-    bool already_removed = false;
+ServiceNativeGuard::ServiceNativeGuard(ServiceNativeGuard&& other) noexcept
+: payload_(std::move(other.payload_)), raw_(std::exchange(other.raw_, nullptr)) {}
+
+ServiceNativeGuard& ServiceNativeGuard::operator=(ServiceNativeGuard&& other) noexcept {
+    if (this != &other) {
+        release();
+        payload_ = std::move(other.payload_);
+        raw_ = std::exchange(other.raw_, nullptr);
+    }
+    return *this;
+}
+
+void ServiceNativeGuard::release() noexcept {
+    if (!payload_) return;
+    std::shared_ptr<void> owned = std::move(payload_);
+    auto p = std::static_pointer_cast<ServicePayload>(owned);
+    raw_ = nullptr;
+    std::unique_ptr<dmw::Server> to_destroy;
+    std::shared_ptr<EntityBacking> eb;
     {
-        std::lock_guard<std::mutex> lock(p->mutex);
-        --p->inflight_sends;
-        auto it = p->pending_by_op.find(op_id);
-        if (!sent) {
-            if (it != p->pending_by_op.end()) p->pending_by_op.erase(it);
-            if (p->inflight_sends == 0) p->early_responses.clear();
-            return Result<void>::failure(std::move(sent.error()));
+        std::lock_guard<std::mutex> lock(p->native_mutex);
+        --p->active_native_ops;
+        if (p->active_native_ops == 0 && p->close_deferred) {
+            to_destroy = std::move(p->dmw_server);
+            eb = p->entity_backing.lock();
         }
-        if (it == p->pending_by_op.end()) {
-            already_removed = true;
-        } else {
-            const dmw::RequestId rid = sent.value();
-            // Check if response arrived early while send_request was in flight!
-            for (auto eit = p->early_responses.begin(); eit != p->early_responses.end(); ++eit) {
-                if (eit->request_id == rid) {
-                    early_match = std::move(eit->response);
-                    p->early_responses.erase(eit);
-                    p->pending_by_op.erase(it);
-                    break;
-                }
-            }
-            if (!early_match) {
-                it->second.has_request_id = true;
-                it->second.request_id = rid;
-                p->op_by_request_id[rid] = op_id;
-            }
-        }
-        if (p->inflight_sends == 0) p->early_responses.clear();
     }
-
-    if (early_match && !already_removed) {
-        commit_fn(future_state, Result<std::shared_ptr<const void>>::success(std::move(early_match)));
-        return Result<void>::success();
-    }
-
-    if (operation_timeout.kind() != WaitTimeout::Kind::Infinite) {
-        const auto due = (operation_timeout.kind() == WaitTimeout::Kind::Poll)
-                             ? std::chrono::steady_clock::now()
-                             : (std::chrono::steady_clock::now() + operation_timeout.duration());
-        exec->schedule_deadline(due, [weak_p = std::weak_ptr<ClientPayload>(p), op_id]() {
-            auto cp = weak_p.lock();
-            if (!cp) return;
-            std::shared_ptr<FutureStateBase> fut;
-            RawResponseCommitFn fn;
-            {
-                std::lock_guard<std::mutex> lock(cp->mutex);
-                auto it = cp->pending_by_op.find(op_id);
-                if (it != cp->pending_by_op.end()) {
-                    if (it->second.has_request_id) {
-                        cp->op_by_request_id.erase(it->second.request_id);
-                    }
-                    fut = std::move(it->second.future);
-                    fn = std::move(it->second.commit_fn);
-                    cp->pending_by_op.erase(it);
-                }
-            }
-            if (fut && fn) {
-                fn(fut, Result<std::shared_ptr<const void>>::failure(
-                            Error(ErrorCode::Timeout, "Service call_async operation timed out")));
-            }
-        });
-    }
-    return Result<void>::success();
+    to_destroy.reset();
+    if (eb) eb->finish_close(std::nullopt);
 }
-
-Result<std::shared_ptr<void>> node_create_service_backing(
-    Node& node, const dmw::ServiceType& type, std::string_view service_name, const Qos& qos,
-    const dmw::ServerOptions& options, RawServerDispatchFn dispatch_fn) {
-    auto nb = NodeAccess::backing(node);
-    if (!nb || node.is_closed() || !nb->dmw_node) {
-        return Result<std::shared_ptr<void>>::failure(
-            Error(ErrorCode::ParentDestroyed, "Node is closed"));
-    }
-    auto srv = nb->dmw_node->create_server(type, service_name, qos, options);
-    if (!srv) return Result<std::shared_ptr<void>>::failure(std::move(srv.error()));
-
-    auto p = std::make_shared<ServicePayload>();
-    p->node = nb;
-    p->dmw_server = std::move(srv.value());
-    p->binding_id = g_next_binding_id.fetch_add(1, std::memory_order_relaxed);
-
-    auto eb = std::make_shared<EntityBacking>();
-    eb->context = nb->context;
-    eb->payload = p;
-    nb->context->register_entity(eb);
-    nb->register_child(eb);
-
-    auto wb = std::make_shared<WaitableBinding>();
-    wb->binding_id = p->binding_id;
-    wb->node_id = nb->node_id;
-    wb->attach_fn = [p](dmw::WaitSet& ws) { return ws.add(*p->dmw_server); };
-    wb->dispatch_fn = [p, fn = std::move(dispatch_fn)]() {
-        if (p->dmw_server && fn) fn(*p->dmw_server);
-    };
-    nb->register_waitable(wb);
-
-    eb->on_close = [p]() {
-        if (p->node) p->node->unregister_waitable(p->binding_id);
-        p->dmw_server.reset();
-    };
-    return Result<std::shared_ptr<void>>::success(std::move(eb));
-}
-
-void server_schedule_retry(
-    const Entity& entity, std::chrono::steady_clock::time_point due, std::function<void()> work) {
-    auto p = payload_of<ServicePayload>(entity);
-    if (!p || !p->node) return;
-    if (auto exec = attached_executor_of(p->node)) {
-        exec->schedule_deadline(due, std::move(work));
-    }
-}
-
-// ---------------- Action Client / Server raw bridge ----------------
 
 struct ActionNativeGuardAccess {
     static ActionClientNativeGuard make_client_guard(
@@ -1832,6 +1681,720 @@ struct ActionNativeGuardAccess {
         return reg;
     }
 };
+
+Result<std::shared_ptr<void>> node_create_publisher_backing(
+    Node& node, const dmw::MessageType& type, std::string_view topic, const Qos& qos) {
+    auto nb = NodeAccess::backing(node);
+    if (!nb || node.is_closed() || !nb->dmw_node) {
+        return Result<std::shared_ptr<void>>::failure(
+            Error(ErrorCode::ParentDestroyed, "Node is closed"));
+    }
+    auto pub = nb->dmw_node->create_publisher(type, topic, qos);
+    if (!pub) return Result<std::shared_ptr<void>>::failure(std::move(pub.error()));
+
+    auto p = std::make_shared<PublisherPayload>();
+    p->node = nb;
+    p->topic_name = std::string(pub.value()->topic_name());
+    p->msg_type = type;
+    p->dmw_pub = std::move(pub.value());
+
+    auto eb = std::make_shared<EntityBacking>();
+    eb->context = nb->context;
+    eb->payload = p;
+    p->entity_backing = eb;
+    nb->context->register_entity(eb);
+    nb->register_child(eb);
+    eb->on_close_async = [p]() -> bool {
+        std::unique_ptr<dmw::Publisher> to_destroy;
+        bool completed_sync = true;
+        {
+            std::lock_guard<std::mutex> lock(p->native_mutex);
+            p->closing = true;
+            if (p->active_native_ops == 0) {
+                to_destroy = std::move(p->dmw_pub);
+                completed_sync = true;
+            } else {
+                p->close_deferred = true;
+                completed_sync = false;
+            }
+        }
+        to_destroy.reset();
+        return completed_sync;
+    };
+    return Result<std::shared_ptr<void>>::success(std::move(eb));
+}
+
+Result<void> publisher_publish_raw(
+    const Entity& entity, const void* msg, std::size_t measured_bytes) {
+    auto eb = EntityAccess::get(entity);
+    auto p = eb ? std::static_pointer_cast<PublisherPayload>(eb->payload) : nullptr;
+    auto guard = acquire_payload_native(p, &PublisherPayload::dmw_pub, "Publisher is closed");
+    if (!guard) return Result<void>::failure(std::move(guard.error()));
+    auto lease = p->node->context->ledger.reserve(1, measured_bytes, false);
+    if (!lease) return Result<void>::failure(std::move(lease.error()));
+    return guard.value()->write(msg);
+}
+
+std::string_view publisher_topic_name(const Entity& entity) noexcept {
+    auto eb = EntityAccess::get(entity);
+    if (!eb || !eb->payload) return {};
+    return std::static_pointer_cast<PublisherPayload>(eb->payload)->topic_name;
+}
+
+dmw::MessageType publisher_message_type(const Entity& entity) {
+    auto eb = EntityAccess::get(entity);
+    return *std::static_pointer_cast<PublisherPayload>(eb->payload)->msg_type;
+}
+
+Result<Qos> publisher_actual_qos(const Entity& entity) {
+    auto eb = EntityAccess::get(entity);
+    auto p = eb ? std::static_pointer_cast<PublisherPayload>(eb->payload) : nullptr;
+    auto guard = acquire_payload_native(p, &PublisherPayload::dmw_pub, "Publisher is closed");
+    if (!guard) return Result<Qos>::failure(std::move(guard.error()));
+    return guard.value()->actual_qos();
+}
+
+Result<std::size_t> publisher_matched_subscriber_count(const Entity& entity) {
+    auto eb = EntityAccess::get(entity);
+    auto p = eb ? std::static_pointer_cast<PublisherPayload>(eb->payload) : nullptr;
+    auto guard = acquire_payload_native(p, &PublisherPayload::dmw_pub, "Publisher is closed");
+    if (!guard) return Result<std::size_t>::failure(std::move(guard.error()));
+    return guard.value()->matched_subscriber_count();
+}
+
+Result<std::shared_ptr<Event>> publisher_create_event(
+    const Entity& entity, dmw::EventType type, std::function<void(const dmw::EventInfo&)> cb) {
+    auto eb = EntityAccess::get(entity);
+    auto p = eb ? std::static_pointer_cast<PublisherPayload>(eb->payload) : nullptr;
+    auto guard = acquire_payload_native(p, &PublisherPayload::dmw_pub, "Publisher is closed");
+    if (!guard) return Result<std::shared_ptr<Event>>::failure(std::move(guard.error()));
+    auto ev = guard.value()->create_event(type);
+    if (!ev) return Result<std::shared_ptr<Event>>::failure(std::move(ev.error()));
+    return wrap_dmw_event(p->node, std::move(ev.value()), std::move(cb));
+}
+
+Result<bool> publisher_wait_for_all_acked(const Entity& entity, WaitTimeout timeout) {
+    auto eb = EntityAccess::get(entity);
+    auto p = eb ? std::static_pointer_cast<PublisherPayload>(eb->payload) : nullptr;
+    auto guard = acquire_payload_native(p, &PublisherPayload::dmw_pub, "Publisher is closed");
+    if (!guard) return Result<bool>::failure(std::move(guard.error()));
+    return guard.value()->wait_for_all_acked(timeout);
+}
+
+Result<void> publisher_assert_liveliness(const Entity& entity) {
+    auto eb = EntityAccess::get(entity);
+    auto p = eb ? std::static_pointer_cast<PublisherPayload>(eb->payload) : nullptr;
+    auto guard = acquire_payload_native(p, &PublisherPayload::dmw_pub, "Publisher is closed");
+    if (!guard) return Result<void>::failure(std::move(guard.error()));
+    return guard.value()->assert_liveliness();
+}
+
+Result<std::shared_ptr<void>> node_create_subscription_backing(
+    Node& node, const dmw::MessageType& type, std::string_view topic, const Qos& qos,
+    RawSubDispatchFn dispatch_fn) {
+    auto nb = NodeAccess::backing(node);
+    if (!nb || node.is_closed() || !nb->dmw_node) {
+        return Result<std::shared_ptr<void>>::failure(
+            Error(ErrorCode::ParentDestroyed, "Node is closed"));
+    }
+    auto sub = nb->dmw_node->create_subscriber(type, topic, qos);
+    if (!sub) return Result<std::shared_ptr<void>>::failure(std::move(sub.error()));
+
+    auto p = std::make_shared<SubscriptionPayload>();
+    p->node = nb;
+    p->topic_name = std::string(sub.value()->topic_name());
+    p->msg_type = type;
+    p->dmw_sub = std::move(sub.value());
+    p->binding_id = g_next_binding_id.fetch_add(1, std::memory_order_relaxed);
+
+    auto eb = std::make_shared<EntityBacking>();
+    eb->context = nb->context;
+    eb->payload = p;
+    p->entity_backing = eb;
+    nb->context->register_entity(eb);
+    nb->register_child(eb);
+
+    auto wb = std::make_shared<WaitableBinding>();
+    wb->binding_id = p->binding_id;
+    wb->node_id = nb->node_id;
+    wb->attach_fn = [p](dmw::WaitSet& ws) -> Result<dmw::WaitableRegistration> {
+        auto guard = acquire_payload_native(p, &SubscriptionPayload::dmw_sub, "Subscription is closed");
+        if (!guard) return Result<dmw::WaitableRegistration>::failure(std::move(guard.error()));
+        return ws.add(*guard.value());
+    };
+    wb->dispatch_fn = [p, fn = std::move(dispatch_fn)]() {
+        auto guard = acquire_payload_native(p, &SubscriptionPayload::dmw_sub, "Subscription is closed");
+        if (!guard || !fn || !p->node || !p->node->context) return;
+        // Reserve max_sample_bytes receive backing before destructive take; backpressure if full.
+        auto lease = p->node->context->ledger.reserve(
+            0, p->node->context->options.max_sample_bytes, false);
+        if (!lease) return;
+        fn(*guard.value(),
+           AdmissionLeaseAccess::from_lease(p->node->context, std::move(lease.value())));
+    };
+    nb->register_waitable(wb);
+
+    eb->on_close_async = [p]() -> bool {
+        {
+            std::lock_guard<std::mutex> lock(p->native_mutex);
+            p->closing = true;
+        }
+        if (p->node) p->node->unregister_waitable(p->binding_id);
+        std::unique_ptr<dmw::Subscriber> to_destroy;
+        bool completed_sync = true;
+        {
+            std::lock_guard<std::mutex> lock(p->native_mutex);
+            if (p->active_native_ops == 0) {
+                to_destroy = std::move(p->dmw_sub);
+                completed_sync = true;
+            } else {
+                p->close_deferred = true;
+                completed_sync = false;
+            }
+        }
+        to_destroy.reset();
+        return completed_sync;
+    };
+    return Result<std::shared_ptr<void>>::success(std::move(eb));
+}
+
+std::string_view subscription_topic_name(const Entity& entity) noexcept {
+    auto eb = EntityAccess::get(entity);
+    if (!eb || !eb->payload) return {};
+    return std::static_pointer_cast<SubscriptionPayload>(eb->payload)->topic_name;
+}
+
+dmw::MessageType subscription_message_type(const Entity& entity) {
+    auto eb = EntityAccess::get(entity);
+    return *std::static_pointer_cast<SubscriptionPayload>(eb->payload)->msg_type;
+}
+
+Result<Qos> subscription_actual_qos(const Entity& entity) {
+    auto eb = EntityAccess::get(entity);
+    auto p = eb ? std::static_pointer_cast<SubscriptionPayload>(eb->payload) : nullptr;
+    auto guard = acquire_payload_native(p, &SubscriptionPayload::dmw_sub, "Subscription is closed");
+    if (!guard) return Result<Qos>::failure(std::move(guard.error()));
+    return guard.value()->actual_qos();
+}
+
+Result<std::size_t> subscription_matched_publisher_count(const Entity& entity) {
+    auto eb = EntityAccess::get(entity);
+    auto p = eb ? std::static_pointer_cast<SubscriptionPayload>(eb->payload) : nullptr;
+    auto guard = acquire_payload_native(p, &SubscriptionPayload::dmw_sub, "Subscription is closed");
+    if (!guard) return Result<std::size_t>::failure(std::move(guard.error()));
+    return guard.value()->matched_publisher_count();
+}
+
+Result<std::shared_ptr<Event>> subscription_create_event(
+    const Entity& entity, dmw::EventType type, std::function<void(const dmw::EventInfo&)> cb) {
+    auto eb = EntityAccess::get(entity);
+    auto p = eb ? std::static_pointer_cast<SubscriptionPayload>(eb->payload) : nullptr;
+    auto guard = acquire_payload_native(p, &SubscriptionPayload::dmw_sub, "Subscription is closed");
+    if (!guard) return Result<std::shared_ptr<Event>>::failure(std::move(guard.error()));
+    auto ev = guard.value()->create_event(type);
+    if (!ev) return Result<std::shared_ptr<Event>>::failure(std::move(ev.error()));
+    return wrap_dmw_event(p->node, std::move(ev.value()), std::move(cb));
+}
+
+// ---------------- Client / Service raw bridge ----------------
+
+Result<std::shared_ptr<void>> node_create_client_backing(
+    Node& node, const dmw::ServiceType& type, std::string_view service_name, const Qos& qos,
+    RawResponseReaderFn reader_fn) {
+    auto nb = NodeAccess::backing(node);
+    if (!nb || node.is_closed() || !nb->dmw_node) {
+        return Result<std::shared_ptr<void>>::failure(
+            Error(ErrorCode::ParentDestroyed, "Node is closed"));
+    }
+    auto cli = nb->dmw_node->create_client(type, service_name, qos);
+    if (!cli) return Result<std::shared_ptr<void>>::failure(std::move(cli.error()));
+
+    auto p = std::make_shared<ClientPayload>();
+    p->node = nb;
+    p->dmw_client = std::move(cli.value());
+    p->reader_fn = std::move(reader_fn);
+    p->binding_id = g_next_binding_id.fetch_add(1, std::memory_order_relaxed);
+
+    auto eb = std::make_shared<EntityBacking>();
+    eb->context = nb->context;
+    eb->payload = p;
+    p->entity_backing = eb;
+    nb->context->register_entity(eb);
+    nb->register_child(eb);
+
+    auto wb = std::make_shared<WaitableBinding>();
+    wb->binding_id = p->binding_id;
+    wb->node_id = nb->node_id;
+    wb->attach_fn = [p](dmw::WaitSet& ws) -> Result<dmw::WaitableRegistration> {
+        auto guard = acquire_payload_native(p, &ClientPayload::dmw_client, "Client is closed");
+        if (!guard) return Result<dmw::WaitableRegistration>::failure(std::move(guard.error()));
+        return ws.add(*guard.value());
+    };
+    wb->dispatch_fn = [p]() {
+        auto guard = acquire_payload_native(p, &ClientPayload::dmw_client, "Client is closed");
+        if (!guard || !p->reader_fn) return;
+        for (int i = 0; i < 32 && !guard.value().is_closing(); ++i) {
+            dmw::RequestId rid{};
+            std::shared_ptr<const void> resp;
+            std::size_t measured_bytes = 0;
+            auto taken = p->reader_fn(*guard.value(), rid, resp, measured_bytes);
+            if (!taken || !taken.value()) break;
+
+            std::optional<ClientPayload::PendingCall> matched_call;
+            bool stage_early = false;
+            std::uint64_t snapshot_epoch = 0;
+            {
+                std::lock_guard<std::mutex> lock(p->mutex);
+                if (p->closed_state) break;
+                const auto now = std::chrono::steady_clock::now();
+                auto it = p->op_by_request_id.find(rid);
+                if (it != p->op_by_request_id.end()) {
+                    const std::uint64_t op_id = it->second;
+                    p->op_by_request_id.erase(it);
+                    auto pit = p->pending_by_op.find(op_id);
+                    if (pit != p->pending_by_op.end()) {
+                        matched_call.emplace(std::move(pit->second));
+                        p->pending_by_op.erase(pit);
+                    }
+                    p->record_tombstone_locked(rid);
+                } else if (!p->is_tombstoned_locked(rid, now) &&
+                           !p->active_send_epochs.empty() &&
+                           p->early_responses.size() < ClientPayload::kMaxEarlyResponses) {
+                    stage_early = true;
+                    snapshot_epoch = p->next_send_epoch - 1;
+                }
+            }
+            if (matched_call) {
+                matched_call->op_reg.unregister();
+                matched_call->lease.release();
+                if (matched_call->future && matched_call->commit_fn) {
+                    matched_call->commit_fn(
+                        matched_call->future,
+                        Result<std::shared_ptr<const void>>::success(std::move(resp)));
+                }
+            } else if (stage_early && p->node && p->node->context) {
+                auto er_lease = p->node->context->ledger.reserve(0, measured_bytes, false);
+                if (er_lease) {
+                    std::lock_guard<std::mutex> lock(p->mutex);
+                    if (!p->closed_state && !p->active_send_epochs.empty() &&
+                        p->early_responses.size() < ClientPayload::kMaxEarlyResponses &&
+                        *p->active_send_epochs.begin() <= snapshot_epoch) {
+                        p->early_responses.push_back(ClientPayload::EarlyResponse{
+                            rid, std::move(resp), snapshot_epoch, std::move(er_lease.value())});
+                    }
+                }
+            }
+        }
+    };
+    nb->register_waitable(wb);
+
+    eb->on_close_async = [p]() -> bool {
+        bool pinned_for_interrupt = false;
+        dmw::Client* raw_for_interrupt = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(p->native_mutex);
+            p->closing = true;
+            if (p->dmw_client) {
+                ++p->active_native_ops;
+                pinned_for_interrupt = true;
+                raw_for_interrupt = p->dmw_client.get();
+            }
+        }
+        if (pinned_for_interrupt && raw_for_interrupt) {
+            (void)raw_for_interrupt->interrupt_waits();
+        }
+        if (p->node) p->node->unregister_waitable(p->binding_id);
+
+        const bool ctx_down = p->node && p->node->context && p->node->context->is_shutdown();
+        const Error close_err = ctx_down
+            ? Error(ErrorCode::ContextShutdown, "Context shut down before Client response arrived")
+            : Error(ErrorCode::ParentDestroyed, "Client closed");
+
+        std::map<std::uint64_t, ClientPayload::PendingCall> to_fail;
+        {
+            std::lock_guard<std::mutex> lock(p->mutex);
+            p->closed_state = true;
+            if (!p->close_error) p->close_error = close_err;
+            to_fail.swap(p->pending_by_op);
+            p->op_by_request_id.clear();
+            p->early_responses.clear();
+            p->tombstones.clear();
+            p->tombstone_index.clear();
+        }
+        for (auto& [_, call] : to_fail) {
+            call.op_reg.unregister();
+            call.lease.release();
+            if (call.future && call.commit_fn) {
+                call.commit_fn(
+                    call.future, Result<std::shared_ptr<const void>>::failure(close_err));
+            }
+        }
+        std::unique_ptr<dmw::Client> to_destroy;
+        bool completed_sync = true;
+        {
+            std::lock_guard<std::mutex> lock(p->native_mutex);
+            if (pinned_for_interrupt) {
+                --p->active_native_ops;
+            }
+            if (p->active_native_ops == 0) {
+                to_destroy = std::move(p->dmw_client);
+                completed_sync = true;
+            } else {
+                p->close_deferred = true;
+                completed_sync = false;
+            }
+        }
+        to_destroy.reset();
+        return completed_sync;
+    };
+    return Result<std::shared_ptr<void>>::success(std::move(eb));
+}
+
+Result<bool> client_service_is_ready(const Entity& entity) {
+    auto eb = EntityAccess::get(entity);
+    auto p = eb ? std::static_pointer_cast<ClientPayload>(eb->payload) : nullptr;
+    auto guard = acquire_payload_native(p, &ClientPayload::dmw_client, "Client is closed");
+    if (!guard) return Result<bool>::failure(std::move(guard.error()));
+    return guard.value()->service_is_available();
+}
+
+Result<bool> client_wait_for_service(const Entity& entity, WaitTimeout timeout) {
+    auto eb = EntityAccess::get(entity);
+    auto p = eb ? std::static_pointer_cast<ClientPayload>(eb->payload) : nullptr;
+    auto guard = acquire_payload_native(p, &ClientPayload::dmw_client, "Client is closed");
+    if (!guard) return Result<bool>::failure(std::move(guard.error()));
+    auto token = guard.value()->prepare_availability_wait();
+    if (!token) return Result<bool>::failure(std::move(token.error()));
+    if (guard.value().is_closing()) {
+        return Result<bool>::failure(Error(ErrorCode::ParentDestroyed, "Client is closed"));
+    }
+    auto res = guard.value()->wait_for_service(timeout, token.value());
+    if (!res && res.error().code() == ErrorCode::Interrupted && guard.value().is_closing()) {
+        return Result<bool>::failure(
+            Error(ErrorCode::ParentDestroyed, "Client closed during wait_for_service"));
+    }
+    return res;
+}
+
+Result<AdmissionLeaseHandle> client_admit_call(
+    const Entity& entity, std::size_t measured_request_bytes) {
+    auto eb = EntityAccess::get(entity);
+    auto p = eb ? std::static_pointer_cast<ClientPayload>(eb->payload) : nullptr;
+    if (!p || !p->node || !p->node->context) {
+        return Result<AdmissionLeaseHandle>::failure(
+            Error(ErrorCode::ParentDestroyed, "Client is closed"));
+    }
+    if (p->node->context->is_shutdown()) {
+        return Result<AdmissionLeaseHandle>::failure(
+            Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    }
+    {
+        std::lock_guard<std::mutex> lock(p->native_mutex);
+        if (p->closing || !p->dmw_client) {
+            return Result<AdmissionLeaseHandle>::failure(
+                Error(ErrorCode::ParentDestroyed, "Client is closed"));
+        }
+    }
+    auto exec = attached_executor_of(p->node);
+    if (!exec) {
+        return Result<AdmissionLeaseHandle>::failure(Error(
+            ErrorCode::InvalidState,
+            "Node must be attached to an active Executor before Client::call_async"));
+    }
+    if (!exec->is_accepting_work()) {
+        if (p->node->context->is_shutdown()) {
+            return Result<AdmissionLeaseHandle>::failure(
+                Error(ErrorCode::ContextShutdown, "Context is shut down"));
+        }
+        return Result<AdmissionLeaseHandle>::failure(
+            Error(ErrorCode::InvalidState, "Executor is stopping or stopped"));
+    }
+    {
+        std::lock_guard<std::mutex> lock(p->mutex);
+        if (p->closed_state) {
+            return Result<AdmissionLeaseHandle>::failure(
+                p->close_error.value_or(Error(ErrorCode::ParentDestroyed, "Client is closed")));
+        }
+        if (p->pending_by_op.size() >= p->node->context->options.max_pending_operations_per_entity) {
+            return Result<AdmissionLeaseHandle>::failure(
+                Error(ErrorCode::ResourceExhausted, "Client per-entity pending limit reached"));
+        }
+    }
+    // Prepay 1 op + request snapshot bytes + prepaid response backing (max_sample_bytes).
+    // Request snapshot bytes are returned immediately after synchronous write_request completes.
+    auto lease = p->node->context->ledger.reserve_pair(
+        1, measured_request_bytes, p->node->context->options.max_sample_bytes, false);
+    if (!lease) return Result<AdmissionLeaseHandle>::failure(std::move(lease.error()));
+    return Result<AdmissionLeaseHandle>::success(
+        AdmissionLeaseAccess::from_lease(p->node->context, std::move(lease.value())));
+}
+
+Result<void> client_send_async_raw(
+    const Entity& entity,
+    const void* request_ptr,
+    AdmissionLeaseHandle reservation,
+    WaitTimeout operation_timeout,
+    std::shared_ptr<FutureStateBase> future_state,
+    RawResponseCommitFn commit_fn) {
+    auto eb = EntityAccess::get(entity);
+    auto p = eb ? std::static_pointer_cast<ClientPayload>(eb->payload) : nullptr;
+    auto guard = acquire_payload_native(p, &ClientPayload::dmw_client, "Client is closed");
+    if (!guard) return Result<void>::failure(std::move(guard.error()));
+
+    auto exec = attached_executor_of(p->node);
+    if (!exec) {
+        return Result<void>::failure(Error(
+            ErrorCode::InvalidState,
+            "Node must be attached to an active Executor before Client::call_async"));
+    }
+
+    std::uint64_t op_id = 0;
+    {
+        std::lock_guard<std::mutex> lock(p->mutex);
+        if (p->closed_state) {
+            return Result<void>::failure(
+                p->close_error.value_or(Error(ErrorCode::ParentDestroyed, "Client is closed")));
+        }
+        if (p->pending_by_op.size() >= p->node->context->options.max_pending_operations_per_entity) {
+            return Result<void>::failure(
+                Error(ErrorCode::ResourceExhausted, "Client per-entity pending limit reached"));
+        }
+        op_id = p->next_op_id++;
+    }
+
+    auto take_call = [weak_p = std::weak_ptr<ClientPayload>(p), op_id](
+                         bool record_tombstone) -> std::optional<ClientPayload::PendingCall> {
+        auto cp = weak_p.lock();
+        if (!cp) return std::nullopt;
+        std::lock_guard<std::mutex> lock(cp->mutex);
+        auto it = cp->pending_by_op.find(op_id);
+        if (it == cp->pending_by_op.end()) return std::nullopt;
+        ClientPayload::PendingCall call = std::move(it->second);
+        if (call.has_request_id) {
+            cp->op_by_request_id.erase(call.request_id);
+            if (record_tombstone) cp->record_tombstone_locked(call.request_id);
+        }
+        cp->pending_by_op.erase(it);
+        return call;
+    };
+
+    auto hook_id = exec->try_register_stop_hook([take_call](Error stop_err) {
+        if (auto call = take_call(true)) {
+            call->op_reg.unregister();
+            call->lease.release();
+            if (call->future && call->commit_fn) {
+                call->commit_fn(
+                    call->future,
+                    Result<std::shared_ptr<const void>>::failure(std::move(stop_err)));
+            }
+        }
+    });
+    if (!hook_id) {
+        return Result<void>::failure(std::move(hook_id.error()));
+    }
+    auto op_reg = ActionNativeGuardAccess::make_op_reg(exec, hook_id.value());
+
+    future_state->set_owner(
+        p->node->context, exec,
+        [weak_exec = std::weak_ptr<ExecutorBacking>(exec)]() {
+            if (auto e = weak_exec.lock()) (void)e->wake();
+        },
+        [weak_exec = std::weak_ptr<ExecutorBacking>(exec)](std::function<void()> cb) {
+            auto e = weak_exec.lock();
+            if (!e) {
+                return Result<void>::failure(
+                    Error(ErrorCode::InvalidState, "Executor no longer exists"));
+            }
+            return e->post_control_checked(std::move(cb));
+        },
+        [take_call]() {
+            if (auto call = take_call(true)) {
+                call->op_reg.unregister();
+                call->lease.release();
+            }
+        });
+
+    if (operation_timeout.kind() != WaitTimeout::Kind::Infinite) {
+        op_reg.schedule_deadline(operation_timeout, [take_call]() {
+            if (auto call = take_call(true)) {
+                call->op_reg.unregister();
+                call->lease.release();
+                if (call->future && call->commit_fn) {
+                    call->commit_fn(
+                        call->future,
+                        Result<std::shared_ptr<const void>>::failure(
+                            Error(ErrorCode::Timeout, "Service call_async operation timed out")));
+                }
+            }
+        });
+    }
+
+    auto lease = AdmissionLeaseAccess::take_lease(reservation);
+    std::uint64_t send_epoch = 0;
+    {
+        std::lock_guard<std::mutex> lock(p->mutex);
+        if (p->closed_state) {
+            return Result<void>::failure(
+                p->close_error.value_or(Error(ErrorCode::ParentDestroyed, "Client is closed")));
+        }
+        send_epoch = p->next_send_epoch++;
+        p->active_send_epochs.insert(send_epoch);
+        p->pending_by_op.emplace(
+            op_id, ClientPayload::PendingCall{op_id, future_state, commit_fn, std::move(lease),
+                                              std::move(op_reg), false, {}});
+    }
+
+    auto sent = guard.value()->write_request(request_ptr);
+
+    std::optional<ClientPayload::PendingCall> failed_call;
+    std::optional<ClientPayload::PendingCall> matched_call;
+    std::shared_ptr<const void> early_match;
+    const std::size_t response_backing = p->node->context->options.max_sample_bytes;
+    {
+        std::lock_guard<std::mutex> lock(p->mutex);
+        p->active_send_epochs.erase(send_epoch);
+        auto it = p->pending_by_op.find(op_id);
+        if (!sent) {
+            if (it != p->pending_by_op.end()) {
+                failed_call.emplace(std::move(it->second));
+                p->pending_by_op.erase(it);
+            }
+            p->prune_early_responses_locked();
+        } else if (it != p->pending_by_op.end()) {
+            // Release caller request snapshot bytes immediately; keep prepaid response backing.
+            it->second.lease.shrink_bytes(response_backing);
+            const dmw::RequestId rid = sent.value();
+            for (auto eit = p->early_responses.begin(); eit != p->early_responses.end(); ++eit) {
+                if (eit->request_id == rid && send_epoch <= eit->max_candidate_epoch) {
+                    early_match = std::move(eit->response);
+                    p->early_responses.erase(eit);
+                    matched_call.emplace(std::move(it->second));
+                    p->pending_by_op.erase(it);
+                    p->record_tombstone_locked(rid);
+                    break;
+                }
+            }
+            if (!matched_call) {
+                it->second.has_request_id = true;
+                it->second.request_id = rid;
+                p->op_by_request_id[rid] = op_id;
+            }
+            p->prune_early_responses_locked();
+        } else {
+            p->prune_early_responses_locked();
+        }
+    }
+
+    guard.value().release();
+
+    if (!sent) {
+        if (failed_call) {
+            failed_call->op_reg.unregister();
+            failed_call->lease.release();
+        }
+        return Result<void>::failure(std::move(sent.error()));
+    }
+    if (matched_call) {
+        matched_call->op_reg.unregister();
+        matched_call->lease.release();
+        if (matched_call->future && matched_call->commit_fn) {
+            matched_call->commit_fn(
+                matched_call->future,
+                Result<std::shared_ptr<const void>>::success(std::move(early_match)));
+        }
+    }
+    (void)exec->wake();
+    return Result<void>::success();
+}
+
+Result<std::shared_ptr<void>> node_create_service_backing(
+    Node& node, const dmw::ServiceType& type, std::string_view service_name, const Qos& qos,
+    const dmw::ServerOptions& options, RawServerDispatchFn dispatch_fn) {
+    auto nb = NodeAccess::backing(node);
+    if (!nb || node.is_closed() || !nb->dmw_node) {
+        return Result<std::shared_ptr<void>>::failure(
+            Error(ErrorCode::ParentDestroyed, "Node is closed"));
+    }
+    auto srv = nb->dmw_node->create_server(type, service_name, qos, options);
+    if (!srv) return Result<std::shared_ptr<void>>::failure(std::move(srv.error()));
+
+    auto p = std::make_shared<ServicePayload>();
+    p->node = nb;
+    p->dmw_server = std::move(srv.value());
+    p->binding_id = g_next_binding_id.fetch_add(1, std::memory_order_relaxed);
+
+    auto eb = std::make_shared<EntityBacking>();
+    eb->context = nb->context;
+    eb->payload = p;
+    p->entity_backing = eb;
+    nb->context->register_entity(eb);
+    nb->register_child(eb);
+
+    auto wb = std::make_shared<WaitableBinding>();
+    wb->binding_id = p->binding_id;
+    wb->node_id = nb->node_id;
+    wb->attach_fn = [p](dmw::WaitSet& ws) -> Result<dmw::WaitableRegistration> {
+        auto guard = acquire_service_guard(p);
+        if (!guard) return Result<dmw::WaitableRegistration>::failure(std::move(guard.error()));
+        return ws.add(*guard.value());
+    };
+    wb->dispatch_fn = [p, fn = std::move(dispatch_fn)]() {
+        auto guard = acquire_service_guard(p);
+        if (!guard || !fn || !p->node || !p->node->context) return;
+        // Reserve 1 op + max_sample_bytes before destructive take; backpressure if full.
+        auto lease = p->node->context->ledger.reserve(
+            1, p->node->context->options.max_sample_bytes, false);
+        if (!lease) return;
+        fn(*guard.value(),
+           AdmissionLeaseAccess::from_lease(p->node->context, std::move(lease.value())));
+    };
+    nb->register_waitable(wb);
+
+    eb->on_close_async = [p]() -> bool {
+        {
+            std::lock_guard<std::mutex> lock(p->native_mutex);
+            p->closing = true;
+        }
+        if (p->node) p->node->unregister_waitable(p->binding_id);
+        std::unique_ptr<dmw::Server> to_destroy;
+        bool completed_sync = true;
+        {
+            std::lock_guard<std::mutex> lock(p->native_mutex);
+            if (p->active_native_ops == 0) {
+                to_destroy = std::move(p->dmw_server);
+                completed_sync = true;
+            } else {
+                p->close_deferred = true;
+                completed_sync = false;
+            }
+        }
+        to_destroy.reset();
+        return completed_sync;
+    };
+    return Result<std::shared_ptr<void>>::success(std::move(eb));
+}
+
+Result<ServiceNativeGuard> service_acquire_native(const Entity& entity) {
+    auto eb = EntityAccess::get(entity);
+    if (!eb) {
+        return Result<ServiceNativeGuard>::failure(
+            Error(ErrorCode::ParentDestroyed, "Service is closed"));
+    }
+    auto p = std::static_pointer_cast<ServicePayload>(eb->payload);
+    return acquire_service_guard(p);
+}
+
+void server_schedule_retry(
+    const Entity& entity, std::chrono::steady_clock::time_point due, std::function<void()> work) {
+    auto eb = EntityAccess::get(entity);
+    auto p = eb ? std::static_pointer_cast<ServicePayload>(eb->payload) : nullptr;
+    if (!p || !p->node) return;
+    if (auto exec = attached_executor_of(p->node)) {
+        exec->schedule_deadline(due, std::move(work));
+    }
+}
+
+// ---------------- Action Client / Server raw bridge ----------------
 
 namespace {
 
