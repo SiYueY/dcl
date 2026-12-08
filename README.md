@@ -11,8 +11,8 @@ DDS Client Libraries — 基于 Fast DDS 的轻量级 C++17 / Python 通信库�
 | 模块 | 目录 | 职责 |
 | --- | --- | --- |
 | **DMW** | `dmw/` | C++17 通信运行时（`dmw::dmw`, `libdmw.so.1.0.0`）、协议状态机、真实 native registration、Graph identity 和 owned CDR 资源边界 |
-| **DCLCPP** | `dclcpp/` | 零 Fast DDS / Fast CDR / `rclcpp` 泄露的 C++17 客户端库（`dclcpp::dclcpp`, `libdclcpp.so.1.0.0`）+ 7 个官方 ROSIDL C++ Provider（`dclcpp::*_dcl`），提供类型安全 Topic/Service/Action/Remote Parameter/Executor/Future 与扩展门面 |
-| **DCLPY** | `dclpy/` | CPython 客户端库（`dclpy 1.0.0` + 18 个 `.pyi` 文件 + 7 个标准 ROSIDL Provider 包），157 个目标导出、Executor、远程参数与 Provider CDR；完整签名与安装资格由 R06/R07 验证 |
+| **DCLCPP** | `dclcpp/` | 零 Fast DDS / Fast CDR / `rclcpp` 泄露的 C++17 客户端库（`dclcpp::dclcpp`, `libdclcpp.so.1.0.0`，25 个公开头文件 + 2 个 `private/` 桥接头文件 = 27 个安装头文件）+ 7 个官方 ROSIDL C++ Provider（`dclcpp::*_dcl`），提供类型安全 Topic/Service/Action/Remote Parameter/Executor/Future 与扩展门面 |
+| **DCLPY** | `dclpy/` | CPython 客户端库（`dclpy 1.0.0` + 18 个 `.pyi` 文件 + 7 个标准 ROSIDL Provider 包），严格对齐冻结的 157 个公开导出、Executor、远程参数与 Provider CDR |
 | **DCL Tool** | `dcltool/` | 严格仅依赖 `dclpy` 公开 API 的官方 `dcl` CLI（`node` / `topic` / `service` / `action` / `param` / `interface` / `doctor` / `record` / `replay`） |
 
 ## 权威设计与交付文档
