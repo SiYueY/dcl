@@ -2,9 +2,9 @@
 #define DMW_IMPL__LOCK_RANK_HPP_
 
 #include <array>
-#include <cassert>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 
 namespace dmw::impl {
@@ -34,8 +34,11 @@ enum class LockRank : unsigned char {
 class LockRankTracker {
 public:
     static void acquire(LockRank rank) noexcept {
-#ifndef NDEBUG
-        assert(depth_ < held_.size());
+#ifdef DMW_ENABLE_LOCK_RANK_CHECKS
+        if (depth_ >= held_.size()) {
+            std::fprintf(stderr, "DMW lock-rank stack overflow: depth=%zu\n", depth_);
+            std::abort();
+        }
         if (depth_ != 0) {
             // Same-rank locking is forbidden by default.  The only permitted
             // exceptions must use a dedicated ordered multi-lock primitive.
@@ -43,7 +46,7 @@ public:
                 std::fprintf(
                     stderr, "DMW lock-rank inversion: held=%u requested=%u depth=%zu\n",
                     static_cast<unsigned>(held_[depth_ - 1]), static_cast<unsigned>(rank), depth_);
-                assert(false && "DMW lock-rank inversion");
+                std::abort();
             }
         }
         held_[depth_++] = rank;
@@ -53,9 +56,13 @@ public:
     }
 
     static void release(LockRank rank) noexcept {
-#ifndef NDEBUG
-        assert(depth_ != 0);
-        assert(held_[depth_ - 1] == rank);
+#ifdef DMW_ENABLE_LOCK_RANK_CHECKS
+        if (depth_ == 0 || held_[depth_ - 1] != rank) {
+            std::fprintf(
+                stderr, "DMW lock-rank release mismatch: requested=%u depth=%zu\n",
+                static_cast<unsigned>(rank), depth_);
+            std::abort();
+        }
         --depth_;
 #else
         (void)rank;
@@ -63,7 +70,7 @@ public:
     }
 
 private:
-#ifndef NDEBUG
+#ifdef DMW_ENABLE_LOCK_RANK_CHECKS
     inline static thread_local std::array<LockRank, 32> held_{};
     inline static thread_local std::size_t depth_{0};
 #endif

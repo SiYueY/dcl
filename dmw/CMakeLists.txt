@@ -13,6 +13,12 @@ option(DMW_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanit
 option(DMW_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 option(DMW_TSAN_LEGACY_CLOCK_FALLBACK "Use interceptable libstdc++ timed waits in legacy TSan tests" OFF)
 
+# Keep lock-rank tracking ODR-consistent across libdmw and internal tests
+# (which compile with -UNDEBUG even under RelWithDebInfo/Release).
+if(BUILD_TESTING OR CMAKE_BUILD_TYPE STREQUAL "Debug")
+    add_compile_definitions(DMW_ENABLE_LOCK_RANK_CHECKS)
+endif()
+
 if(DMW_ENABLE_SANITIZERS AND DMW_ENABLE_TSAN)
     message(FATAL_ERROR "DMW_ENABLE_SANITIZERS and DMW_ENABLE_TSAN are mutually exclusive")
 endif()
