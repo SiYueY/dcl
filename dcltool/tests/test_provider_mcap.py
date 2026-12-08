@@ -432,3 +432,32 @@ def test_queue_byte_saturation_counts_drops_and_writer_failure_retains_partial(
         result = json.loads(out)
         assert result["partial"] and not result["complete"] and result["failed"] > 0
         assert not output.exists() and Path(result["partial_file"]).is_file()
+
+
+def test_replay_qos_defaults_and_explicit_overrides(tmp_path, capsys):
+    path = tmp_path / "qos-replay.mcap"
+    make_provider_file(path)
+    base = [
+        "--domain-id",
+        "191",
+        "--mode",
+        "dds",
+        "--discover-timeout",
+        "0.05",
+        "--output",
+        "json",
+    ]
+    code, out, err = run_cli(
+        base + ["replay", str(path), "--transient-local", "--best-effort", "--depth", "12"],
+        capsys,
+    )
+    assert code == 0, err
+    doc = json.loads(out)
+    assert doc["published"] == 1 and doc["complete"]
+    eq = doc["effective_qos"]["/identity"]
+    assert eq["durability"] == "TRANSIENT_LOCAL"
+    assert eq["reliability"] == "BEST_EFFORT"
+    assert eq["depth"] == 12
+
+    code_bad, _, err_bad = run_cli(base + ["replay", str(path), "--depth", "0"], capsys)
+    assert code_bad == 2 and "depth" in err_bad.lower()

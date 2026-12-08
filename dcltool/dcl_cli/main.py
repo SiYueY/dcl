@@ -234,6 +234,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--duration", type=float, default=None, help="Maximum playback duration in seconds")
     p_rep.add_argument("--topic", action="append", default=None, help="Filter topic(s) to replay")
     p_rep.add_argument("--max-input-file-bytes", type=int, default=68719476736)
+    p_rep.add_argument("--transient-local", action="store_true", help="Override replay publisher durability to TRANSIENT_LOCAL")
+    p_rep.add_argument("--best-effort", action="store_true", help="Override replay publisher reliability to BEST_EFFORT")
+    p_rep.add_argument("--depth", type=int, default=None, help="Override replay publisher KEEP_LAST history depth")
     p_rep.set_defaults(handler=mcap_commands.cmd_replay, op="replay", target_attr=None)
 
     return parser

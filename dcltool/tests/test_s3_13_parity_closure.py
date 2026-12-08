@@ -115,25 +115,16 @@ def test_cross_language_dclcpp_dclpy_cli_live_parity(tmp_path, capsys):
     consumer_src = tmp_path / "consumer"
     consumer_src.mkdir()
     (consumer_src / "CMakeLists.txt").write_text(
-        f"""cmake_minimum_required(VERSION 3.16)
+        """cmake_minimum_required(VERSION 3.16)
 project(s313_parity_consumer LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-find_package(dmw REQUIRED)
 find_package(dclcpp REQUIRED)
-find_package(std_msgs REQUIRED)
-find_package(example_interfaces REQUIRED)
-find_package(rosidl_typesupport_fastrtps_cpp REQUIRED)
-find_package(rosidl_typesupport_cpp REQUIRED)
-find_package(fastcdr REQUIRED)
 add_executable(parity_peer main.cpp)
-target_include_directories(parity_peer PRIVATE "{REPO_ROOT / 'dclcpp' / 'tests'}")
 target_link_libraries(parity_peer PRIVATE
   dclcpp::dclcpp
-  dmw::fastdds_binding
-  std_msgs::std_msgs__rosidl_typesupport_fastrtps_cpp
-  example_interfaces::example_interfaces__rosidl_typesupport_fastrtps_cpp
-  fastcdr
+  dclcpp::std_msgs_dcl
+  dclcpp::example_interfaces_dcl
 )
 """,
         encoding="utf-8",
@@ -144,8 +135,9 @@ target_link_libraries(parity_peer PRIVATE
 #include <iostream>
 #include <string>
 #include <thread>
-#include "dclcpp/dclcpp.hpp"
-#include "rosidl_test_provider.hpp"
+#include <dclcpp/dclcpp.hpp>
+#include <std_msgs_dcl/msg/string.hpp>
+#include <example_interfaces_dcl/srv/add_two_ints.hpp>
 
 int main(int argc, char** argv) {
     const uint32_t dom = argc > 1 ? static_cast<uint32_t>(std::stoul(argv[1])) : 230U;
@@ -179,23 +171,25 @@ int main(int argc, char** argv) {
         cli->call_async(req, dclcpp::WaitTimeout::finite(std::chrono::seconds(5)).value()));
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (std::chrono::steady_clock::now() < deadline && (!fut.ready() || received.empty())) {
-        std_msgs::msg::String out_msg{};
-        out_msg.data = "hello_from_dclcpp";
-        (void)pub->publish(out_msg);
+    bool published_matched = false;
+    while (std::chrono::steady_clock::now() < deadline &&
+           (!fut.ready() || received.empty() || !published_matched)) {
+        auto mc = pub->matched_subscriber_count();
+        if (mc && mc.value() > 0) {
+            std_msgs::msg::String out_msg{};
+            out_msg.data = "hello_from_dclcpp";
+            dclcpp::value_or_throw(pub->publish(out_msg));
+            published_matched = true;
+        }
         (void)exec->spin_once(dclcpp::WaitTimeout::finite(std::chrono::milliseconds(20)).value());
     }
     if (!fut.ready()) { std::cerr << "svc timeout\\n"; return 10; }
     auto resp = fut.get();
     if (!resp || resp.value()->sum != 123) { std::cerr << "bad sum\\n"; return 11; }
     if (received != "hello_from_dclpy") { std::cerr << "bad msg: " << received << "\\n"; return 12; }
+    if (!published_matched) { std::cerr << "pub never matched\\n"; return 13; }
 
-    for (int i = 0; i < 10; ++i) {
-        std_msgs::msg::String out_msg{};
-        out_msg.data = "hello_from_dclcpp";
-        (void)pub->publish(out_msg);
-        (void)exec->spin_once(dclcpp::WaitTimeout::finite(std::chrono::milliseconds(20)).value());
-    }
+    (void)pub->wait_for_all_acked(dclcpp::WaitTimeout::finite(std::chrono::seconds(2)).value());
     (void)exec->shutdown();
     (void)ctx->shutdown();
     std::cout << "CPP_PARITY_OK sum=123 msg=" << received << "\\n";
@@ -267,6 +261,9 @@ int main(int argc, char** argv) {
         )
         assert res.returncode == 0, f"cpp peer failed: stdout={res.stdout!r} stderr={res.stderr!r}"
         assert "CPP_PARITY_OK sum=123 msg=hello_from_dclpy" in res.stdout
+        wait_deadline = time.monotonic() + 2.0
+        while "hello_from_dclcpp" not in got_from_cpp and time.monotonic() < wait_deadline:
+            time.sleep(0.01)
         assert "hello_from_dclcpp" in got_from_cpp
 
         # Also verify `dcl` CLI sees the Python peer and calls its service cleanly!

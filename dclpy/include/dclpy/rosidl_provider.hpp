@@ -128,10 +128,17 @@ public:
             cdr.read_encapsulation();
             if (!callbacks_->cdr_deserialize(cdr, data)) return false;
 #if FASTCDR_VERSION_MAJOR >= 2
-            return cdr.get_serialized_data_length() == payload->length;
+            const std::size_t consumed = cdr.get_serialized_data_length();
 #else
-            return cdr.getSerializedDataLength() == payload->length;
+            const std::size_t consumed = cdr.getSerializedDataLength();
 #endif
+            if (consumed == payload->length) return true;
+            const std::size_t aligned = (consumed + 3U) & ~std::size_t{3U};
+            if (payload->length != aligned) return false;
+            for (std::size_t i = consumed; i < payload->length; ++i) {
+                if (payload->data[i] != 0U) return false;
+            }
+            return true;
         } catch (const std::bad_alloc&) {
             throw;
         } catch (...) {

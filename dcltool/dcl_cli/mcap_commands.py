@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from dclpy.exceptions import (
+    IncompatibleQosError,
     InvalidArgumentError,
     NotFoundError,
     TypeMismatchError,
@@ -462,16 +463,61 @@ def _verify_channel(
     return cls, info
 
 
+def _replay_qos(cfg: SessionConfig, args: Any) -> dclpy.Qos:
+    depth = getattr(args, "depth", None)
+    if depth is not None and (type(depth) is not int or depth <= 0):
+        raise InvalidArgumentError("--depth must be a positive integer")
+    qos = (
+        dclpy.Qos.ros2_default()
+        if cfg.runtime_mode == dclpy.RuntimeMode.ROS2
+        else dclpy.Qos.system_default()
+    )
+    if depth is not None:
+        qos.set_history(dclpy.HistoryPolicy(dclpy.HistoryKind.KEEP_LAST, depth))
+    if getattr(args, "transient_local", False):
+        qos.set_durability(dclpy.DurabilityKind.TRANSIENT_LOCAL)
+    if getattr(args, "best_effort", False):
+        qos.set_reliability(dclpy.ReliabilityKind.BEST_EFFORT)
+    return qos
+
+
+def _verify_effective_qos(actual: dclpy.Qos, args: Any) -> dict[str, Any]:
+    if (
+        getattr(args, "transient_local", False)
+        and actual.durability() != dclpy.DurabilityKind.TRANSIENT_LOCAL
+    ):
+        raise IncompatibleQosError("Effective replay QoS did not honor TRANSIENT_LOCAL")
+    if (
+        getattr(args, "best_effort", False)
+        and actual.reliability() != dclpy.ReliabilityKind.BEST_EFFORT
+    ):
+        raise IncompatibleQosError("Effective replay QoS did not honor BEST_EFFORT")
+    depth = getattr(args, "depth", None)
+    if depth is not None and (
+        actual.history().kind != dclpy.HistoryKind.KEEP_LAST
+        or actual.history().depth != depth
+    ):
+        raise IncompatibleQosError("Effective replay QoS did not honor KEEP_LAST depth")
+    return {
+        "history": actual.history().kind.name,
+        "depth": int(actual.history().depth),
+        "reliability": actual.reliability().name,
+        "durability": actual.durability().name,
+    }
+
+
 def cmd_replay(cfg: SessionConfig, args: Any) -> int:
     _positive(args.rate, "rate")
     _positive(args.duration, "duration")
     if not math.isfinite(args.start_offset) or args.start_offset < 0:
         raise InvalidArgumentError("start-offset must be finite and non-negative")
+    replay_qos = _replay_qos(cfg, args)
     limits = ReadLimits(file_bytes=args.max_input_file_bytes)
     filters = {normalize_name(topic) for topic in args.topic or ()}
     published = 0
     incomplete = False
     integrity: list[dict[str, Any]] = []
+    effective_qos: dict[str, dict[str, Any]] = {}
     with ToolSession(cfg) as session:
         try:
             for filename in args.files:
@@ -509,8 +555,12 @@ def cmd_replay(cfg: SessionConfig, args: Any) -> int:
                     target = time.monotonic()
                     try:
                         for channel_id, (channel, cls, _) in selected.items():
-                            publishers[channel_id] = session.node.create_publisher(
-                                cls, channel.topic
+                            pub = session.node.create_publisher(
+                                cls, channel.topic, replay_qos
+                            )
+                            publishers[channel_id] = pub
+                            effective_qos[channel.topic] = _verify_effective_qos(
+                                pub.actual_qos(), args
                             )
                         ready_deadline = time.monotonic() + cfg.discover_sec
                         while publishers and any(
@@ -612,6 +662,7 @@ def cmd_replay(cfg: SessionConfig, args: Any) -> int:
             "partial": incomplete,
             "complete": not incomplete,
             "integrity": integrity,
+            "effective_qos": effective_qos,
             "domain_id": cfg.domain_id,
             "runtime_mode": cfg.runtime_mode.name,
         },
