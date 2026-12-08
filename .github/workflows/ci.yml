@@ -11,16 +11,24 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Verify public header zero-leak & dcltool boundary & Python stub parity
+        with:
+          fetch-depth: 0
+      - name: Verify DMW public API inventory
+        run: |
+          python3 dmw/tools/check_public_api_inventory.py \
+            --repo . \
+            --manifest dmw/tools/public_api_headers.sha256 \
+            --source-ref HEAD
+      - name: Verify public header zero-leak, dcltool boundary, and Python 157-export stub parity
         run: |
           python3 - <<'PY'
-          import ast, pathlib, re
+          import ast, hashlib, pathlib, re
 
           repo = pathlib.Path(".")
           for hdr in (repo / "dmw/include/dmw").glob("*.hpp"):
               txt = hdr.read_text(encoding="utf-8")
               assert not re.search(r'#include\s*[<"](fastdds|fastrtps|fastcdr|rclcpp|rcl)/', txt), f"Leak in {hdr}"
-          for hdr in (repo / "dclcpp/include/dclcpp").glob("*.hpp"):
+          for hdr in (repo / "dclcpp/include/dclcpp").rglob("*.hpp"):
               txt = hdr.read_text(encoding="utf-8")
               assert not re.search(r'#include\s*[<"](fastdds|fastrtps|fastcdr|rclcpp)/', txt), f"Leak in {hdr}"
           for pyfile in (repo / "dcltool/dcl_cli").glob("*.py"):
@@ -34,7 +42,6 @@ jobs:
                   elif isinstance(node, ast.Attribute):
                       assert node.attr != "_native", f"Forbidden ._native access in {pyfile}"
 
-          # Verify dclpy/__init__.py __all__ matches canonical dclpy/__init__.pyi __all__
           def extract_all(path: pathlib.Path) -> list[str]:
               tree = ast.parse(path.read_text(encoding="utf-8"))
               for stmt in tree.body:
@@ -44,15 +51,20 @@ jobs:
                               return [e.value for e in stmt.value.elts if isinstance(e, ast.Constant)]
               return []
 
-          pyi_all = extract_all(repo / "dclpy/dclpy/__init__.pyi")
+          init_pyi = repo / "dclpy/dclpy/__init__.pyi"
+          pyi_sha = hashlib.sha256(init_pyi.read_bytes()).hexdigest()
+          assert pyi_sha == "2452f621c05955b0d77840c3e02a48914c46631bf6d219d47f4d17733fa3a1e7", f"Unexpected __init__.pyi sha256: {pyi_sha}"
+          pyi_all = extract_all(init_pyi)
           py_all = extract_all(repo / "dclpy/dclpy/__init__.py")
           assert len(pyi_all) == 157, f"Expected 157 canonical symbols, got {len(pyi_all)}"
           assert set(py_all) == set(pyi_all), f"__all__ mismatch: {set(pyi_all) ^ set(py_all)}"
           assert len(list((repo / "dclpy/dclpy").glob("*.pyi"))) == 18
-          print("Static boundary & 157-symbol stub parity checks PASSED")
+          print("Static boundary, DMW inventory, and 157-symbol stub parity checks PASSED")
           PY
+      - name: Check verification script syntax
+        run: bash -n scripts/verify_contract_closure.sh
 
-  stock-dmw-core:
+  stock-sdk-matrix:
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -61,16 +73,72 @@ jobs:
     container: ros:${{ matrix.distro }}-ros-base
     steps:
       - uses: actions/checkout@v4
-      - name: Install official dependencies
+        with:
+          fetch-depth: 0
+      - name: Install official ROS SDK and test dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends build-essential cmake ninja-build pkg-config libssl-dev libtinyxml2-dev ros-$ROS_DISTRO-fastrtps ros-$ROS_DISTRO-rmw-fastrtps-cpp ros-$ROS_DISTRO-example-interfaces ros-$ROS_DISTRO-rclcpp-action ros-$ROS_DISTRO-std-msgs ros-$ROS_DISTRO-rosidl-typesupport-fastrtps-cpp
-      - name: Compile and exercise stock SDK core
+          apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config libssl-dev libtinyxml2-dev \
+            python3-dev python3-pip python3-pytest python3-pytest-asyncio python3-yaml pybind11-dev \
+            ros-$ROS_DISTRO-fastrtps ros-$ROS_DISTRO-rmw-fastrtps-cpp \
+            ros-$ROS_DISTRO-example-interfaces ros-$ROS_DISTRO-rclcpp-action \
+            ros-$ROS_DISTRO-std-msgs ros-$ROS_DISTRO-std-srvs \
+            ros-$ROS_DISTRO-geometry-msgs ros-$ROS_DISTRO-sensor-msgs \
+            ros-$ROS_DISTRO-diagnostic-msgs ros-$ROS_DISTRO-nav-msgs \
+            ros-$ROS_DISTRO-rosidl-typesupport-fastrtps-cpp
+          python3 -m pip install --break-system-packages --no-deps mcap==1.7.0 2>/dev/null \
+            || python3 -m pip install --no-deps mcap==1.7.0
+      - name: Build, install, and verify DMW, DCLCPP, DCLPY, and DCLTool
         shell: bash
         run: |
+          set -eo pipefail
           source /opt/ros/$ROS_DISTRO/setup.bash
+          git config --global --add safe.directory "$PWD"
           export ROS_DOMAIN_ID=188 RMW_IMPLEMENTATION=rmw_fastrtps_cpp FASTDDS_BUILTIN_TRANSPORTS=UDPv4
-          cmake -S dmw -B build/stock -G Ninja -DCMAKE_BUILD_TYPE=Release -DDMW_ENABLE_DDS_INTEGRATION_TESTS=ON -DDMW_ROS_PROFILE=$ROS_DISTRO
-          cmake --build build/stock --parallel 2 --target dmw_ros2_topic_interop_test dmw_ros2_service_interop_test dmw_ros2_action_interop_test dmw_ros2_graph_interop_test dmw_ros2_graph_native_observer_test dmw_native_sample_test dmw_deployment_test dmw_context_shutdown_test dmw_endpoint_creation_fault_test
-          ctest --test-dir build/stock -R '^dmw\.(ros2_(topic|service|action|graph)_interop|ros2_graph_native_observer|native_sample|deployment|context_shutdown|native_creation_fault\.)' --output-on-failure
-          bash -n scripts/verify_contract_closure.sh
+          unset FASTRTPS_DEFAULT_PROFILES_FILE FASTDDS_DEFAULT_PROFILES_FILE ROS_DISCOVERY_SERVER ROS_SUPER_CLIENT
+          root="$PWD/build/ci/$ROS_DISTRO"
+          dmw_install="$root/dmw-install"
+          cpp_install="$root/cpp-install"
+          py_install="$root/py-install"
+
+          # 1. DMW (Zero Downstream Patch + full CTest suite)
+          cmake -S dmw -B "$root/dmw" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DBUILD_TESTING=ON -DDMW_ENABLE_DDS_INTEGRATION_TESTS=ON \
+            -DDMW_ROS_PROFILE=$ROS_DISTRO -DCMAKE_INSTALL_PREFIX="$dmw_install"
+          cmake --build "$root/dmw" --parallel 2
+          cmake --install "$root/dmw"
+          ! nm -D "$dmw_install/lib/libdmw.so" | grep -F dcl_fastdds_
+          if [ "$ROS_DISTRO" = "humble" ]; then
+            # Fast DDS 2.6.x upstream set_listener(nullptr) non-draining probe (EDR-07)
+            ctest --test-dir "$root/dmw" -E '^dmw\.native_listener_drain$' --output-on-failure
+          else
+            ctest --test-dir "$root/dmw" --output-on-failure
+          fi
+
+          # 2. DCLCPP (standard providers + installed consumer + full CTest suite)
+          export CMAKE_PREFIX_PATH="$dmw_install:${CMAKE_PREFIX_PATH:-}"
+          export LD_LIBRARY_PATH="$dmw_install/lib:${LD_LIBRARY_PATH:-}"
+          cmake -S dclcpp -B "$root/dclcpp" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DBUILD_TESTING=ON -DDCLCPP_BUILD_STANDARD_PROVIDERS=ON \
+            -DCMAKE_INSTALL_PREFIX="$cpp_install"
+          cmake --build "$root/dclcpp" --parallel 2
+          cmake --install "$root/dclcpp"
+          ! ldd "$cpp_install/lib/libdclcpp.so" | grep -E "libfastrtps|libfastdds|libfastcdr|librclcpp"
+          export LD_LIBRARY_PATH="$cpp_install/lib:$LD_LIBRARY_PATH"
+          ctest --test-dir "$root/dclcpp" --output-on-failure
+
+          # 3. DCLPY (standard providers + native CTest + installed Python pytest)
+          cmake -S dclpy -B "$root/dclpy" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DDCLPY_BUILD_TESTS=ON -DDCLPY_ENABLE_DDS_TESTS=ON \
+            -DDCLPY_BUILD_STANDARD_INTERFACES=ON -DDCLPY_ROS_PROFILE=$ROS_DISTRO \
+            -DCMAKE_INSTALL_PREFIX="$py_install"
+          cmake --build "$root/dclpy" --parallel 2
+          cmake --install "$root/dclpy"
+          ctest --test-dir "$root/dclpy" --output-on-failure
+          export PYTHONPATH="$py_install:$PWD/dcltool:${PYTHONPATH:-}"
+          python3 -m pytest -q -o cache_dir="$root/py-cache" dclpy/tests/unit
+
+          # 4. DCLTool (MCAP SDK 1.7.0 + Provider record/replay/QoS + Core CLI + Cross-Language Parity)
+          export DCL_DMW_INSTALL="$dmw_install" DCL_CPP_INSTALL="$cpp_install" DCL_PY_INSTALL="$py_install"
+          python3 -m pytest -q -o cache_dir="$root/tool-cache" dcltool/tests

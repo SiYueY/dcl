@@ -62,7 +62,7 @@ python3 -m dcl_cli --output json doctor
 python3 -m dcl_cli interface list
 python3 -m dcl_cli topic echo /chatter --count 5
 python3 -m dcl_cli record /chatter --output capture.mcap --duration 10
-python3 -m dcl_cli replay capture.mcap --rate 1.0
+python3 -m dcl_cli replay capture.mcap --rate 1.0 [--transient-local] [--best-effort] [--depth 10]
 ```
 
 ## 构建与测试

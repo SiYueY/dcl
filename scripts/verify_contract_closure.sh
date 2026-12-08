@@ -44,10 +44,14 @@ docker run --rm --entrypoint /bin/bash \
         export LD_LIBRARY_PATH="$dmw_install/lib:${LD_LIBRARY_PATH:-}"
         cmake -S dclcpp -B "$root/dclcpp" -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_FLAGS_RELEASE="-O3 -UNDEBUG" -DBUILD_TESTING=ON \
-            -DCMAKE_INSTALL_PREFIX="$cpp_install"
+            -DDCLCPP_BUILD_STANDARD_PROVIDERS=ON -DCMAKE_INSTALL_PREFIX="$cpp_install"
         cmake --build "$root/dclcpp" --parallel "$jobs"
         cmake --install "$root/dclcpp"
-        ctest --test-dir "$root/dclcpp" -R "^dclcpp\.(core|future_executor|typed_comm|ros2_peer_smoke|install_consumer|contract_closure|unsupported_trait_negative)$" --output-on-failure
+        if ldd "$cpp_install/lib/libdclcpp.so" | grep -E "libfastrtps|libfastdds|libfastcdr|librclcpp"; then
+            echo "Forbidden DT_NEEDED leak in libdclcpp.so" >&2; exit 1
+        fi
+        export LD_LIBRARY_PATH="$cpp_install/lib:$LD_LIBRARY_PATH"
+        ctest --test-dir "$root/dclcpp" --output-on-failure
         cmake -S dclpy -B "$root/dclpy" -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_FLAGS_RELEASE="-O3 -UNDEBUG" -DDCLPY_BUILD_TESTS=ON \
             -DDCLPY_ENABLE_DDS_TESTS=ON -DDCLPY_BUILD_STANDARD_INTERFACES=ON \
