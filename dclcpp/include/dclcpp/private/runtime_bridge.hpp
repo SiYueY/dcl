@@ -128,28 +128,91 @@ DCLCPP_PUBLIC void server_schedule_retry(
     const Entity& entity, std::chrono::steady_clock::time_point due, std::function<void()> work);
 
 // Action Client / Server raw bridge (reuses dmw::ActionClient & dmw::ActionServer)
+class DCLCPP_PUBLIC ActionClientNativeGuard {
+public:
+    ActionClientNativeGuard() noexcept = default;
+    ~ActionClientNativeGuard() noexcept;
+    ActionClientNativeGuard(const ActionClientNativeGuard&) = delete;
+    ActionClientNativeGuard& operator=(const ActionClientNativeGuard&) = delete;
+    ActionClientNativeGuard(ActionClientNativeGuard&& other) noexcept;
+    ActionClientNativeGuard& operator=(ActionClientNativeGuard&& other) noexcept;
+
+    explicit operator bool() const noexcept { return raw_ != nullptr; }
+    dmw::ActionClient* get() const noexcept { return raw_; }
+    dmw::ActionClient* operator->() const noexcept { return raw_; }
+    dmw::ActionClient& operator*() const noexcept { return *raw_; }
+    bool is_closing() const noexcept;
+    void release() noexcept;
+
+private:
+    std::shared_ptr<void> payload_;
+    dmw::ActionClient* raw_{nullptr};
+    friend struct ActionNativeGuardAccess;
+};
+
+class DCLCPP_PUBLIC ActionServerNativeGuard {
+public:
+    ActionServerNativeGuard() noexcept = default;
+    ~ActionServerNativeGuard() noexcept;
+    ActionServerNativeGuard(const ActionServerNativeGuard&) = delete;
+    ActionServerNativeGuard& operator=(const ActionServerNativeGuard&) = delete;
+    ActionServerNativeGuard(ActionServerNativeGuard&& other) noexcept;
+    ActionServerNativeGuard& operator=(ActionServerNativeGuard&& other) noexcept;
+
+    explicit operator bool() const noexcept { return raw_ != nullptr; }
+    dmw::ActionServer* get() const noexcept { return raw_; }
+    dmw::ActionServer* operator->() const noexcept { return raw_; }
+    dmw::ActionServer& operator*() const noexcept { return *raw_; }
+    bool is_closing() const noexcept;
+    void release() noexcept;
+
+private:
+    std::shared_ptr<void> payload_;
+    dmw::ActionServer* raw_{nullptr};
+    friend struct ActionNativeGuardAccess;
+};
+
+class DCLCPP_PUBLIC ExecutorOpRegistration {
+public:
+    ExecutorOpRegistration() noexcept = default;
+    ~ExecutorOpRegistration() noexcept;
+    ExecutorOpRegistration(const ExecutorOpRegistration&) = delete;
+    ExecutorOpRegistration& operator=(const ExecutorOpRegistration&) = delete;
+    ExecutorOpRegistration(ExecutorOpRegistration&& other) noexcept;
+    ExecutorOpRegistration& operator=(ExecutorOpRegistration&& other) noexcept;
+
+    void schedule_deadline(WaitTimeout timeout, std::function<void()> on_timeout);
+    void wake() noexcept;
+    void unregister() noexcept;
+
+private:
+    std::weak_ptr<void> exec_backing_;
+    std::uint64_t stop_hook_id_{0};
+    std::uint64_t deadline_seq_{0};
+    friend struct ActionNativeGuardAccess;
+};
+
 DCLCPP_PUBLIC Result<std::shared_ptr<void>> node_create_action_client_backing(
     Node& node, const dmw::ActionType& type, std::string_view action_name,
     const dmw::ActionClientOptions& options,
-    std::function<void(dmw::ActionClient&)> dispatch_fn);
+    std::function<void(dmw::ActionClient&)> dispatch_fn,
+    std::function<void(Error)> on_close_fail_pending);
 DCLCPP_PUBLIC Result<bool> action_client_wait_for_server(const Entity& entity, WaitTimeout timeout);
-DCLCPP_PUBLIC dmw::ActionClient* action_client_dmw(const Entity& entity) noexcept;
-DCLCPP_PUBLIC Result<void> entity_prepare_async_future(
+DCLCPP_PUBLIC Result<void> action_client_check_admissible(const Entity& entity);
+DCLCPP_PUBLIC Result<ActionClientNativeGuard> action_client_acquire_native(const Entity& entity);
+DCLCPP_PUBLIC Result<ExecutorOpRegistration> action_client_prepare_op(
     const Entity& entity,
     const std::shared_ptr<FutureStateBase>& state,
-    std::function<void()> on_cancel = {});
-DCLCPP_PUBLIC Result<void> entity_schedule_deadline(
-    const Entity& entity,
-    WaitTimeout timeout,
-    std::function<void()> on_timeout);
+    std::function<void()> on_cancel,
+    std::function<void(Error)> on_executor_stop);
 DCLCPP_PUBLIC void entity_wake_executor(const Entity& entity) noexcept;
 
 DCLCPP_PUBLIC Result<std::shared_ptr<void>> node_create_action_server_backing(
     Node& node, const dmw::ActionType& type, std::string_view action_name,
     const dmw::ActionServerOptions& options,
     std::function<void(dmw::ActionServer&)> dispatch_fn,
-    std::function<void()> on_close_cleanup);
-DCLCPP_PUBLIC dmw::ActionServer* action_server_dmw(const Entity& entity) noexcept;
+    std::function<void(dmw::ActionServer&)> on_close_cleanup);
+DCLCPP_PUBLIC Result<ActionServerNativeGuard> action_server_acquire_native(const Entity& entity);
 DCLCPP_PUBLIC bool entity_is_on_owner_thread(const Entity& entity) noexcept;
 DCLCPP_PUBLIC Result<void> entity_post_to_owner(
     const Entity& entity, std::function<void()> work);

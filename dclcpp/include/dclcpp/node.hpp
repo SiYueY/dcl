@@ -212,215 +212,19 @@ public:
     template<class A> Result<std::shared_ptr<ActionClient<A>>> create_action_client(
         std::string_view action_name, const dmw::ActionClientOptions& options = {}) {
         using Traits = ActionTypeSupport<A>;
-        using Handle = ClientGoalHandle<A>;
-        using Wrapped = WrappedResult<A>;
-        using CancelResp = typename Traits::CancelGoalResponse;
 
         auto at = Traits::type();
         if (!at) return Result<std::shared_ptr<ActionClient<A>>>::failure(std::move(at.error()));
 
         auto ac_facade = std::shared_ptr<ActionClient<A>>(new ActionClient<A>());
         auto st = std::make_shared<typename ActionClient<A>::ClientState>();
+        st->weak_ac = ac_facade;
         ac_facade->client_state_ = st;
-        std::weak_ptr<ActionClient<A>> weak_ac = ac_facade;
 
         auto backing = api_private::node_create_action_client_backing(
             *this, at.value(), action_name, options,
-            [st, weak_ac](dmw::ActionClient& dmw_ac) {
-                // 1. Drain goal responses
-                for (int i = 0; i < 16; ++i) {
-                    typename Traits::SendGoalResponse resp{};
-                    dmw::RequestId rid{};
-                    auto r = dmw_ac.read_goal_response(&resp, rid);
-                    if (!r || !r.value()) break;
-                    typename ActionClient<A>::PendingGoal pg{};
-                    bool found = false;
-                    {
-                        std::lock_guard<std::mutex> lock(st->mutex);
-                        auto it = st->pending_goals.find(rid);
-                        if (it != st->pending_goals.end()) {
-                            pg = std::move(it->second);
-                            st->pending_goals.erase(it);
-                            found = true;
-                        }
-                    }
-                    if (!found) continue;
-                    auto handle = std::shared_ptr<Handle>(new Handle());
-                    handle->state_ = std::make_shared<typename Handle::State>();
-                    handle->state_->goal_id = pg.goal_id;
-                    handle->state_->accepted = Traits::goal_response_accepted(resp);
-                    handle->state_->status.store(
-                        handle->state_->accepted ? dmw::GoalState::Accepted : dmw::GoalState::Unknown,
-                        std::memory_order_release);
-                    if (handle->state_->accepted) {
-                        {
-                            std::lock_guard<std::mutex> lock(st->mutex);
-                            st->handles[pg.goal_id] = handle->state_;
-                        }
-                        handle->state_->get_result_fn = [weak_ac, st](
-                            const dmw::GoalId& gid, WaitTimeout to) -> Result<Future<Wrapped>> {
-                            auto ac_ptr = weak_ac.lock();
-                            auto* raw = ac_ptr ? api_private::action_client_dmw(*ac_ptr) : nullptr;
-                            if (!raw) {
-                                return Result<Future<Wrapped>>::failure(
-                                    Error(ErrorCode::ParentDestroyed, "ActionClient closed"));
-                            }
-                            auto [fut, base] = api_private::FutureAccess::create<Wrapped>();
-                            auto prep = api_private::entity_prepare_async_future(*ac_ptr, base);
-                            if (!prep) return Result<Future<Wrapped>>::failure(std::move(prep.error()));
-                            typename Traits::GetResultRequest greq{};
-                            Traits::fill_get_result_request(gid, greq);
-                            auto g_rid = raw->write_result_request(&greq);
-                            if (!g_rid) return Result<Future<Wrapped>>::failure(std::move(g_rid.error()));
-                            {
-                                std::lock_guard<std::mutex> lock(st->mutex);
-                                st->pending_results[g_rid.value()] = {gid, base};
-                            }
-                            if (to.kind() != WaitTimeout::Kind::Infinite) {
-                                const auto rq = g_rid.value();
-                                (void)api_private::entity_schedule_deadline(*ac_ptr, to, [st, rq, base]() {
-                                    {
-                                        std::lock_guard<std::mutex> lock(st->mutex);
-                                        st->pending_results.erase(rq);
-                                    }
-                                    api_private::FutureAccess::commit<Wrapped>(
-                                        base, Result<std::shared_ptr<const Wrapped>>::failure(
-                                                  Error(ErrorCode::Timeout, "get_result_async timed out")));
-                                });
-                            }
-                            api_private::entity_wake_executor(*ac_ptr);
-                            return Result<Future<Wrapped>>::success(std::move(fut));
-                        };
-                        handle->state_->cancel_goal_fn = [weak_ac, st](
-                            const dmw::GoalId& gid, WaitTimeout to) -> Result<Future<CancelResp>> {
-                            auto ac_ptr = weak_ac.lock();
-                            auto* raw = ac_ptr ? api_private::action_client_dmw(*ac_ptr) : nullptr;
-                            if (!raw) {
-                                return Result<Future<CancelResp>>::failure(
-                                    Error(ErrorCode::ParentDestroyed, "ActionClient closed"));
-                            }
-                            auto [fut, base] = api_private::FutureAccess::create<CancelResp>();
-                            auto prep = api_private::entity_prepare_async_future(*ac_ptr, base);
-                            if (!prep) return Result<Future<CancelResp>>::failure(std::move(prep.error()));
-                            typename Traits::CancelGoalRequest creq{};
-                            Traits::fill_cancel_goal_request(gid, creq);
-                            auto c_rid = raw->write_cancel_request(&creq);
-                            if (!c_rid) return Result<Future<CancelResp>>::failure(std::move(c_rid.error()));
-                            {
-                                std::lock_guard<std::mutex> lock(st->mutex);
-                                st->pending_cancels[c_rid.value()] = base;
-                            }
-                            if (to.kind() != WaitTimeout::Kind::Infinite) {
-                                const auto rq = c_rid.value();
-                                (void)api_private::entity_schedule_deadline(*ac_ptr, to, [st, rq, base]() {
-                                    {
-                                        std::lock_guard<std::mutex> lock(st->mutex);
-                                        st->pending_cancels.erase(rq);
-                                    }
-                                    api_private::FutureAccess::commit<CancelResp>(
-                                        base, Result<std::shared_ptr<const CancelResp>>::failure(
-                                                  Error(ErrorCode::Timeout, "cancel_goal_async timed out")));
-                                });
-                            }
-                            api_private::entity_wake_executor(*ac_ptr);
-                            return Result<Future<CancelResp>>::success(std::move(fut));
-                        };
-                    }
-                    api_private::FutureAccess::commit<Handle>(
-                        pg.future, Result<std::shared_ptr<const Handle>>::success(std::move(handle)));
-                }
-                // 2. Drain result responses
-                for (int i = 0; i < 16; ++i) {
-                    typename Traits::GetResultResponse rresp{};
-                    dmw::RequestId rid{};
-                    auto r = dmw_ac.read_result_response(&rresp, rid);
-                    if (!r || !r.value()) break;
-                    typename ActionClient<A>::PendingResult pr{};
-                    bool found = false;
-                    {
-                        std::lock_guard<std::mutex> lock(st->mutex);
-                        auto it = st->pending_results.find(rid);
-                        if (it != st->pending_results.end()) {
-                            pr = std::move(it->second);
-                            st->pending_results.erase(it);
-                            found = true;
-                        }
-                    }
-                    if (!found) continue;
-                    auto wrapped = std::make_shared<Wrapped>();
-                    wrapped->goal_id = pr.goal_id;
-                    wrapped->state = Traits::result_response_state(rresp);
-                    wrapped->result = std::make_shared<const typename A::Result>(
-                        Traits::result_response_payload(rresp));
-                    if (wrapped->state != dmw::GoalState::Unknown) {
-                        std::lock_guard<std::mutex> lock(st->mutex);
-                        if (auto hit = st->handles.find(pr.goal_id); hit != st->handles.end()) {
-                            if (auto hs = hit->second.lock()) {
-                                hs->status.store(wrapped->state, std::memory_order_release);
-                            }
-                        }
-                    }
-                    api_private::FutureAccess::commit<Wrapped>(
-                        pr.future, Result<std::shared_ptr<const Wrapped>>::success(std::move(wrapped)));
-                }
-                // 3. Drain cancel responses
-                for (int i = 0; i < 16; ++i) {
-                    auto cresp = std::make_shared<CancelResp>();
-                    dmw::RequestId rid{};
-                    auto r = dmw_ac.read_cancel_response(cresp.get(), rid);
-                    if (!r || !r.value()) break;
-                    std::shared_ptr<api_private::FutureStateBase> base;
-                    {
-                        std::lock_guard<std::mutex> lock(st->mutex);
-                        auto it = st->pending_cancels.find(rid);
-                        if (it != st->pending_cancels.end()) {
-                            base = std::move(it->second);
-                            st->pending_cancels.erase(it);
-                        }
-                    }
-                    if (base) {
-                        api_private::FutureAccess::commit<CancelResp>(
-                            base, Result<std::shared_ptr<const CancelResp>>::success(std::move(cresp)));
-                    }
-                }
-                // 4. Drain feedback messages
-                for (int i = 0; i < 32; ++i) {
-                    typename Traits::FeedbackMessage fmsg{};
-                    dmw::MessageInfo minfo{};
-                    auto r = dmw_ac.read_feedback(&fmsg, minfo);
-                    if (!r || !r.value()) break;
-                    const auto gid = Traits::feedback_goal_id(fmsg);
-                    std::function<void(const dmw::GoalId&, std::shared_ptr<const typename A::Feedback>)> fcb;
-                    {
-                        std::lock_guard<std::mutex> lock(st->mutex);
-                        auto it = st->feedback_cbs.find(gid);
-                        if (it != st->feedback_cbs.end()) fcb = it->second;
-                    }
-                    if (fcb) {
-                        auto fb = std::make_shared<const typename A::Feedback>(
-                            Traits::feedback_payload(fmsg));
-                        try {
-                            fcb(gid, std::move(fb));
-                        } catch (...) {
-                        }
-                    }
-                }
-                // 5. Drain status messages
-                for (int i = 0; i < 8; ++i) {
-                    typename Traits::StatusMessage smsg{};
-                    dmw::MessageInfo minfo{};
-                    auto r = dmw_ac.read_status(&smsg, minfo);
-                    if (!r || !r.value()) break;
-                    Traits::for_each_status(smsg, [&](const dmw::GoalId& gid, dmw::GoalState gs) {
-                        std::lock_guard<std::mutex> lock(st->mutex);
-                        if (auto hit = st->handles.find(gid); hit != st->handles.end()) {
-                            if (auto hs = hit->second.lock()) {
-                                hs->status.store(gs, std::memory_order_release);
-                            }
-                        }
-                    });
-                }
-            });
+            [st](dmw::ActionClient& dmw_ac) { st->dispatch(dmw_ac); },
+            [st](Error err) { st->fail_all_pending(std::move(err)); });
         if (!backing) {
             return Result<std::shared_ptr<ActionClient<A>>>::failure(std::move(backing.error()));
         }
@@ -553,27 +357,30 @@ public:
                     handle->state_->goal = goal_ptr;
                     handle->state_->execute_fn = [weak_as, gid, publish_status_fn]() -> Result<void> {
                         auto as_ptr = weak_as.lock();
-                        auto* raw = as_ptr ? api_private::action_server_dmw(*as_ptr) : nullptr;
-                        if (!raw) return Result<void>::failure(Error(ErrorCode::ParentDestroyed, "ActionServer closed"));
-                        auto tr = raw->update_goal_state(gid, dmw::GoalEvent::Execute);
+                        if (!as_ptr) return Result<void>::failure(Error(ErrorCode::ParentDestroyed, "ActionServer closed"));
+                        auto guard = api_private::action_server_acquire_native(*as_ptr);
+                        if (!guard) return Result<void>::failure(std::move(guard.error()));
+                        auto tr = guard.value()->update_goal_state(gid, dmw::GoalEvent::Execute);
                         if (!tr) return Result<void>::failure(tr.error());
-                        publish_status_fn(*raw);
+                        publish_status_fn(*guard.value());
                         return Result<void>::success();
                     };
                     handle->state_->feedback_fn = [weak_as, gid](const typename A::Feedback& fb) -> Result<void> {
                         auto as_ptr = weak_as.lock();
-                        auto* raw = as_ptr ? api_private::action_server_dmw(*as_ptr) : nullptr;
-                        if (!raw) return Result<void>::failure(Error(ErrorCode::ParentDestroyed, "ActionServer closed"));
+                        if (!as_ptr) return Result<void>::failure(Error(ErrorCode::ParentDestroyed, "ActionServer closed"));
                         typename Traits::FeedbackMessage fmsg{};
                         Traits::fill_feedback_message(gid, fb, fmsg);
-                        return raw->write_feedback(&fmsg);
+                        auto guard = api_private::action_server_acquire_native(*as_ptr);
+                        if (!guard) return Result<void>::failure(std::move(guard.error()));
+                        return guard.value()->write_feedback(&fmsg);
                     };
                     handle->state_->terminal_fn = [weak_as, gid, finish_goal_fn](
                         dmw::GoalEvent ev, const typename A::Result& res) -> Result<void> {
                         auto as_ptr = weak_as.lock();
-                        auto* raw = as_ptr ? api_private::action_server_dmw(*as_ptr) : nullptr;
-                        if (!raw) return Result<void>::failure(Error(ErrorCode::ParentDestroyed, "ActionServer closed"));
-                        return finish_goal_fn(*raw, gid, ev, res);
+                        if (!as_ptr) return Result<void>::failure(Error(ErrorCode::ParentDestroyed, "ActionServer closed"));
+                        auto guard = api_private::action_server_acquire_native(*as_ptr);
+                        if (!guard) return Result<void>::failure(std::move(guard.error()));
+                        return finish_goal_fn(*guard.value(), gid, ev, res);
                     };
 
                     {
@@ -681,19 +488,15 @@ public:
                     // Pending: DMW holds rid until terminal transition calls take_pending_result_requests!
                 }
             },
-            [st, weak_as, finish_goal_fn]() {
-                auto as_ptr = weak_as.lock();
-                auto* raw = as_ptr ? api_private::action_server_dmw(*as_ptr) : nullptr;
+            [st, finish_goal_fn](dmw::ActionServer& srv) {
                 std::vector<dmw::GoalId> remaining;
                 {
                     std::lock_guard<std::mutex> lock(st->mutex);
                     for (const auto& [gid, _] : st->active_handles) remaining.push_back(gid);
                 }
-                if (raw) {
-                    typename A::Result fallback{};
-                    for (const auto& gid : remaining) {
-                        (void)finish_goal_fn(*raw, gid, dmw::GoalEvent::Abort, fallback);
-                    }
+                typename A::Result fallback{};
+                for (const auto& gid : remaining) {
+                    (void)finish_goal_fn(srv, gid, dmw::GoalEvent::Abort, fallback);
                 }
                 std::lock_guard<std::mutex> lock(st->mutex);
                 st->active_handles.clear();

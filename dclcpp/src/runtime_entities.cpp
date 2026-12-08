@@ -124,15 +124,29 @@ struct ServicePayload {
 
 struct ActionClientPayload {
     std::shared_ptr<NodeBacking> node;
+    std::weak_ptr<EntityBacking> entity_backing;
     std::unique_ptr<dmw::ActionClient> dmw_client;
     std::uint64_t binding_id{0};
+    std::function<void(Error)> on_close_fail_pending;
+
+    mutable std::mutex native_mutex;
+    bool closing{false};
+    bool close_deferred{false};
+    std::size_t active_native_ops{0};
 };
 
 struct ActionServerPayload {
     std::shared_ptr<NodeBacking> node;
+    std::weak_ptr<EntityBacking> entity_backing;
     std::unique_ptr<dmw::ActionServer> dmw_server;
     AdmissionLedger::Lease cancel_slot_lease;
     std::uint64_t binding_id{0};
+    std::function<void(dmw::ActionServer&)> on_close_cleanup;
+
+    mutable std::mutex native_mutex;
+    bool closing{false};
+    bool close_deferred{false};
+    std::size_t active_native_ops{0};
 };
 
 // Static interface registry (S3-04)
@@ -1793,10 +1807,237 @@ void server_schedule_retry(
 
 // ---------------- Action Client / Server raw bridge ----------------
 
+struct ActionNativeGuardAccess {
+    static ActionClientNativeGuard make_client_guard(
+        std::shared_ptr<ActionClientPayload> payload, dmw::ActionClient* raw) noexcept {
+        ActionClientNativeGuard g;
+        g.payload_ = std::move(payload);
+        g.raw_ = raw;
+        return g;
+    }
+
+    static ActionServerNativeGuard make_server_guard(
+        std::shared_ptr<ActionServerPayload> payload, dmw::ActionServer* raw) noexcept {
+        ActionServerNativeGuard g;
+        g.payload_ = std::move(payload);
+        g.raw_ = raw;
+        return g;
+    }
+
+    static ExecutorOpRegistration make_op_reg(
+        std::weak_ptr<ExecutorBacking> exec, std::uint64_t stop_hook_id) noexcept {
+        ExecutorOpRegistration reg;
+        reg.exec_backing_ = std::move(exec);
+        reg.stop_hook_id_ = stop_hook_id;
+        return reg;
+    }
+};
+
+namespace {
+
+Result<ActionClientNativeGuard> acquire_action_client_guard(
+    const std::shared_ptr<ActionClientPayload>& p) {
+    if (!p || !p->node || !p->node->context) {
+        return Result<ActionClientNativeGuard>::failure(
+            Error(ErrorCode::ParentDestroyed, "ActionClient is closed"));
+    }
+    if (p->node->context->is_shutdown()) {
+        return Result<ActionClientNativeGuard>::failure(
+            Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    }
+    std::lock_guard<std::mutex> lock(p->native_mutex);
+    if (p->closing || !p->dmw_client) {
+        return Result<ActionClientNativeGuard>::failure(
+            Error(ErrorCode::ParentDestroyed, "ActionClient is closed"));
+    }
+    ++p->active_native_ops;
+    return Result<ActionClientNativeGuard>::success(
+        ActionNativeGuardAccess::make_client_guard(p, p->dmw_client.get()));
+}
+
+Result<ActionServerNativeGuard> acquire_action_server_guard(
+    const std::shared_ptr<ActionServerPayload>& p) {
+    if (!p || !p->node || !p->node->context) {
+        return Result<ActionServerNativeGuard>::failure(
+            Error(ErrorCode::ParentDestroyed, "ActionServer is closed"));
+    }
+    if (p->node->context->is_shutdown()) {
+        return Result<ActionServerNativeGuard>::failure(
+            Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    }
+    std::lock_guard<std::mutex> lock(p->native_mutex);
+    if (p->closing || !p->dmw_server) {
+        return Result<ActionServerNativeGuard>::failure(
+            Error(ErrorCode::ParentDestroyed, "ActionServer is closed"));
+    }
+    ++p->active_native_ops;
+    return Result<ActionServerNativeGuard>::success(
+        ActionNativeGuardAccess::make_server_guard(p, p->dmw_server.get()));
+}
+
+}  // namespace
+
+ActionClientNativeGuard::~ActionClientNativeGuard() noexcept {
+    release();
+}
+
+ActionClientNativeGuard::ActionClientNativeGuard(ActionClientNativeGuard&& other) noexcept
+: payload_(std::move(other.payload_)), raw_(std::exchange(other.raw_, nullptr)) {}
+
+ActionClientNativeGuard& ActionClientNativeGuard::operator=(
+    ActionClientNativeGuard&& other) noexcept {
+    if (this != &other) {
+        release();
+        payload_ = std::move(other.payload_);
+        raw_ = std::exchange(other.raw_, nullptr);
+    }
+    return *this;
+}
+
+bool ActionClientNativeGuard::is_closing() const noexcept {
+    if (!payload_) return true;
+    auto p = std::static_pointer_cast<ActionClientPayload>(payload_);
+    std::lock_guard<std::mutex> lock(p->native_mutex);
+    return p->closing || !p->dmw_client;
+}
+
+void ActionClientNativeGuard::release() noexcept {
+    if (!payload_) return;
+    std::shared_ptr<void> owned = std::move(payload_);
+    auto p = std::static_pointer_cast<ActionClientPayload>(owned);
+    raw_ = nullptr;
+    std::unique_ptr<dmw::ActionClient> to_destroy;
+    std::shared_ptr<EntityBacking> eb;
+    {
+        std::lock_guard<std::mutex> lock(p->native_mutex);
+        --p->active_native_ops;
+        if (p->active_native_ops == 0 && p->close_deferred) {
+            to_destroy = std::move(p->dmw_client);
+            eb = p->entity_backing.lock();
+        }
+    }
+    to_destroy.reset();
+    if (eb) {
+        eb->finish_close(std::nullopt);
+    }
+}
+
+ActionServerNativeGuard::~ActionServerNativeGuard() noexcept {
+    release();
+}
+
+ActionServerNativeGuard::ActionServerNativeGuard(ActionServerNativeGuard&& other) noexcept
+: payload_(std::move(other.payload_)), raw_(std::exchange(other.raw_, nullptr)) {}
+
+ActionServerNativeGuard& ActionServerNativeGuard::operator=(
+    ActionServerNativeGuard&& other) noexcept {
+    if (this != &other) {
+        release();
+        payload_ = std::move(other.payload_);
+        raw_ = std::exchange(other.raw_, nullptr);
+    }
+    return *this;
+}
+
+bool ActionServerNativeGuard::is_closing() const noexcept {
+    if (!payload_) return true;
+    auto p = std::static_pointer_cast<ActionServerPayload>(payload_);
+    std::lock_guard<std::mutex> lock(p->native_mutex);
+    return p->closing || !p->dmw_server;
+}
+
+void ActionServerNativeGuard::release() noexcept {
+    if (!payload_) return;
+    std::shared_ptr<void> owned = std::move(payload_);
+    auto p = std::static_pointer_cast<ActionServerPayload>(owned);
+    raw_ = nullptr;
+    std::unique_ptr<dmw::ActionServer> to_destroy;
+    std::function<void(dmw::ActionServer&)> cleanup;
+    AdmissionLedger::Lease lease;
+    std::shared_ptr<EntityBacking> eb;
+    {
+        std::lock_guard<std::mutex> lock(p->native_mutex);
+        --p->active_native_ops;
+        if (p->active_native_ops == 0 && p->close_deferred) {
+            to_destroy = std::move(p->dmw_server);
+            cleanup = std::move(p->on_close_cleanup);
+            lease = std::move(p->cancel_slot_lease);
+            eb = p->entity_backing.lock();
+        }
+    }
+    if (cleanup && to_destroy) {
+        try {
+            cleanup(*to_destroy);
+        } catch (...) {
+        }
+    }
+    to_destroy.reset();
+    lease.release();
+    if (eb) {
+        eb->finish_close(std::nullopt);
+    }
+}
+
+ExecutorOpRegistration::~ExecutorOpRegistration() noexcept {
+    unregister();
+}
+
+ExecutorOpRegistration::ExecutorOpRegistration(ExecutorOpRegistration&& other) noexcept
+: exec_backing_(std::move(other.exec_backing_)),
+  stop_hook_id_(std::exchange(other.stop_hook_id_, 0)),
+  deadline_seq_(std::exchange(other.deadline_seq_, 0)) {}
+
+ExecutorOpRegistration& ExecutorOpRegistration::operator=(
+    ExecutorOpRegistration&& other) noexcept {
+    if (this != &other) {
+        unregister();
+        exec_backing_ = std::move(other.exec_backing_);
+        stop_hook_id_ = std::exchange(other.stop_hook_id_, 0);
+        deadline_seq_ = std::exchange(other.deadline_seq_, 0);
+    }
+    return *this;
+}
+
+void ExecutorOpRegistration::schedule_deadline(
+    WaitTimeout timeout, std::function<void()> on_timeout) {
+    if (timeout.kind() == WaitTimeout::Kind::Infinite || !on_timeout) return;
+    auto exec = std::static_pointer_cast<ExecutorBacking>(exec_backing_.lock());
+    if (!exec) return;
+    if (deadline_seq_ != 0) {
+        exec->cancel_deadline(deadline_seq_);
+        deadline_seq_ = 0;
+    }
+    const auto due = (timeout.kind() == WaitTimeout::Kind::Poll)
+                         ? std::chrono::steady_clock::now()
+                         : (std::chrono::steady_clock::now() + timeout.duration());
+    deadline_seq_ = exec->schedule_deadline(due, std::move(on_timeout));
+}
+
+void ExecutorOpRegistration::wake() noexcept {
+    if (auto exec = std::static_pointer_cast<ExecutorBacking>(exec_backing_.lock())) {
+        (void)exec->wake();
+    }
+}
+
+void ExecutorOpRegistration::unregister() noexcept {
+    const auto hook_id = std::exchange(stop_hook_id_, 0);
+    const auto deadline_seq = std::exchange(deadline_seq_, 0);
+    if (hook_id == 0 && deadline_seq == 0) {
+        exec_backing_.reset();
+        return;
+    }
+    if (auto exec = std::static_pointer_cast<ExecutorBacking>(exec_backing_.lock())) {
+        if (hook_id != 0) exec->unregister_stop_hook(hook_id);
+        if (deadline_seq != 0) exec->cancel_deadline(deadline_seq);
+    }
+    exec_backing_.reset();
+}
+
 Result<std::shared_ptr<void>> node_create_action_client_backing(
     Node& node, const dmw::ActionType& type, std::string_view action_name,
     const dmw::ActionClientOptions& options,
-    std::function<void(dmw::ActionClient&)> dispatch_fn) {
+    std::function<void(dmw::ActionClient&)> dispatch_fn,
+    std::function<void(Error)> on_close_fail_pending) {
     auto nb = NodeAccess::backing(node);
     if (!nb || node.is_closed() || !nb->dmw_node) {
         return Result<std::shared_ptr<void>>::failure(
@@ -1809,63 +2050,182 @@ Result<std::shared_ptr<void>> node_create_action_client_backing(
     p->node = nb;
     p->dmw_client = std::move(ac.value());
     p->binding_id = g_next_binding_id.fetch_add(1, std::memory_order_relaxed);
+    p->on_close_fail_pending = std::move(on_close_fail_pending);
 
     auto eb = std::make_shared<EntityBacking>();
     eb->context = nb->context;
     eb->payload = p;
+    p->entity_backing = eb;
     nb->context->register_entity(eb);
     nb->register_child(eb);
 
     auto wb = std::make_shared<WaitableBinding>();
     wb->binding_id = p->binding_id;
     wb->node_id = nb->node_id;
-    wb->attach_fn = [p](dmw::WaitSet& ws) { return ws.add(*p->dmw_client); };
+    wb->attach_fn = [p](dmw::WaitSet& ws) -> Result<dmw::WaitableRegistration> {
+        auto guard = acquire_action_client_guard(p);
+        if (!guard) {
+            return Result<dmw::WaitableRegistration>::failure(std::move(guard.error()));
+        }
+        return ws.add(*guard.value());
+    };
     wb->dispatch_fn = [p, fn = std::move(dispatch_fn)]() {
-        if (p->dmw_client && fn) fn(*p->dmw_client);
+        auto guard = acquire_action_client_guard(p);
+        if (guard && fn) fn(*guard.value());
     };
     nb->register_waitable(wb);
 
-    eb->on_close = [p]() {
+    eb->on_close_async = [p]() -> bool {
+        std::function<void(Error)> fail_pending;
+        bool pinned_for_interrupt = false;
+        dmw::ActionClient* raw_for_interrupt = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(p->native_mutex);
+            p->closing = true;
+            fail_pending = std::move(p->on_close_fail_pending);
+            if (p->dmw_client) {
+                ++p->active_native_ops;
+                pinned_for_interrupt = true;
+                raw_for_interrupt = p->dmw_client.get();
+            }
+        }
+        if (pinned_for_interrupt && raw_for_interrupt) {
+            (void)raw_for_interrupt->interrupt_waits();
+        }
         if (p->node) p->node->unregister_waitable(p->binding_id);
-        p->dmw_client.reset();
+        if (fail_pending) {
+            const bool ctx_down = p->node && p->node->context && p->node->context->is_shutdown();
+            const Error err = ctx_down
+                ? Error(ErrorCode::ContextShutdown,
+                        "Context shut down before ActionClient operation completed")
+                : Error(ErrorCode::ParentDestroyed,
+                        "ActionClient closed before operation completed");
+            try {
+                fail_pending(err);
+            } catch (...) {
+            }
+        }
+        std::unique_ptr<dmw::ActionClient> to_destroy;
+        bool completed_sync = true;
+        {
+            std::lock_guard<std::mutex> lock(p->native_mutex);
+            if (pinned_for_interrupt) {
+                --p->active_native_ops;
+            }
+            if (p->active_native_ops == 0) {
+                to_destroy = std::move(p->dmw_client);
+                completed_sync = true;
+            } else {
+                p->close_deferred = true;
+                completed_sync = false;
+            }
+        }
+        to_destroy.reset();
+        return completed_sync;
     };
     return Result<std::shared_ptr<void>>::success(std::move(eb));
 }
 
 Result<bool> action_client_wait_for_server(const Entity& entity, WaitTimeout timeout) {
-    auto p = payload_of<ActionClientPayload>(entity);
-    if (!p || !p->dmw_client) {
-        return Result<bool>::failure(Error(ErrorCode::ParentDestroyed, "ActionClient is closed"));
+    auto guard = action_client_acquire_native(entity);
+    if (!guard) {
+        return Result<bool>::failure(std::move(guard.error()));
     }
-    return p->dmw_client->wait_for_server(timeout);
+    auto token = guard.value()->prepare_availability_wait();
+    if (!token) return Result<bool>::failure(std::move(token.error()));
+    if (guard.value().is_closing()) {
+        return Result<bool>::failure(
+            Error(ErrorCode::ParentDestroyed, "ActionClient is closed"));
+    }
+    auto res = guard.value()->wait_for_server(timeout, token.value());
+    if (!res && res.error().code() == ErrorCode::Interrupted && guard.value().is_closing()) {
+        return Result<bool>::failure(
+            Error(ErrorCode::ParentDestroyed, "ActionClient closed during wait_for_server"));
+    }
+    return res;
 }
 
-dmw::ActionClient* action_client_dmw(const Entity& entity) noexcept {
-    auto p = payload_of<ActionClientPayload>(entity);
-    return p ? p->dmw_client.get() : nullptr;
-}
-
-Result<void> entity_prepare_async_future(
-    const Entity& entity,
-    const std::shared_ptr<FutureStateBase>& state,
-    std::function<void()> on_cancel) {
+Result<void> action_client_check_admissible(const Entity& entity) {
     auto eb = EntityAccess::get(entity);
-    if (!eb || eb->is_closed()) {
-        return Result<void>::failure(Error(ErrorCode::ParentDestroyed, "Entity is closed"));
+    if (!eb) {
+        return Result<void>::failure(Error(ErrorCode::ParentDestroyed, "ActionClient is closed"));
     }
-    auto ctx = eb->context.lock();
-    if (!ctx || ctx->is_shutdown()) {
+    auto p = std::static_pointer_cast<ActionClientPayload>(eb->payload);
+    if (!p || !p->node || !p->node->context) {
+        return Result<void>::failure(Error(ErrorCode::ParentDestroyed, "ActionClient is closed"));
+    }
+    if (p->node->context->is_shutdown()) {
         return Result<void>::failure(Error(ErrorCode::ContextShutdown, "Context is shut down"));
     }
-    std::shared_ptr<NodeBacking> nb;
-    if (auto p = std::static_pointer_cast<ActionClientPayload>(eb->payload)) nb = p->node;
-    auto exec = attached_executor_of(nb);
+    {
+        std::lock_guard<std::mutex> lock(p->native_mutex);
+        if (p->closing || !p->dmw_client) {
+            return Result<void>::failure(
+                Error(ErrorCode::ParentDestroyed, "ActionClient is closed"));
+        }
+    }
+    auto exec = attached_executor_of(p->node);
     if (!exec) {
         return Result<void>::failure(
+            Error(ErrorCode::InvalidState, "Node must be attached to an active Executor"));
+    }
+    if (!exec->is_accepting_work()) {
+        if (p->node->context->is_shutdown()) {
+            return Result<void>::failure(Error(ErrorCode::ContextShutdown, "Context is shut down"));
+        }
+        return Result<void>::failure(
+            Error(ErrorCode::InvalidState, "Executor is stopping or stopped"));
+    }
+    return Result<void>::success();
+}
+
+Result<ActionClientNativeGuard> action_client_acquire_native(const Entity& entity) {
+    auto eb = EntityAccess::get(entity);
+    if (!eb) {
+        return Result<ActionClientNativeGuard>::failure(
+            Error(ErrorCode::ParentDestroyed, "ActionClient is closed"));
+    }
+    auto p = std::static_pointer_cast<ActionClientPayload>(eb->payload);
+    return acquire_action_client_guard(p);
+}
+
+Result<ExecutorOpRegistration> action_client_prepare_op(
+    const Entity& entity,
+    const std::shared_ptr<FutureStateBase>& state,
+    std::function<void()> on_cancel,
+    std::function<void(Error)> on_executor_stop) {
+    auto eb = EntityAccess::get(entity);
+    if (!eb) {
+        return Result<ExecutorOpRegistration>::failure(
+            Error(ErrorCode::ParentDestroyed, "ActionClient is closed"));
+    }
+    auto p = std::static_pointer_cast<ActionClientPayload>(eb->payload);
+    if (!p || !p->node || !p->node->context) {
+        return Result<ExecutorOpRegistration>::failure(
+            Error(ErrorCode::ParentDestroyed, "ActionClient is closed"));
+    }
+    if (p->node->context->is_shutdown()) {
+        return Result<ExecutorOpRegistration>::failure(
+            Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    }
+    {
+        std::lock_guard<std::mutex> lock(p->native_mutex);
+        if (p->closing || !p->dmw_client) {
+            return Result<ExecutorOpRegistration>::failure(
+                Error(ErrorCode::ParentDestroyed, "ActionClient is closed"));
+        }
+    }
+    auto exec = attached_executor_of(p->node);
+    if (!exec) {
+        return Result<ExecutorOpRegistration>::failure(
             Error(ErrorCode::InvalidState, "Node must be attached to an Executor"));
     }
+    auto hook_id = exec->try_register_stop_hook(std::move(on_executor_stop));
+    if (!hook_id) {
+        return Result<ExecutorOpRegistration>::failure(std::move(hook_id.error()));
+    }
     state->set_owner(
-        ctx, exec,
+        p->node->context, exec,
         [weak_exec = std::weak_ptr<ExecutorBacking>(exec)]() {
             if (auto e = weak_exec.lock()) (void)e->wake();
         },
@@ -1877,30 +2237,14 @@ Result<void> entity_prepare_async_future(
             return e->post_control_checked(std::move(cb));
         },
         std::move(on_cancel));
-    return Result<void>::success();
-}
-
-Result<void> entity_schedule_deadline(
-    const Entity& entity, WaitTimeout timeout, std::function<void()> on_timeout) {
-    if (timeout.kind() == WaitTimeout::Kind::Infinite) return Result<void>::success();
-    auto p = payload_of<ActionClientPayload>(entity);
-    if (!p || !p->node) {
-        return Result<void>::failure(Error(ErrorCode::ParentDestroyed, "Entity is closed"));
-    }
-    auto exec = attached_executor_of(p->node);
-    if (!exec) {
-        return Result<void>::failure(
-            Error(ErrorCode::InvalidState, "Node is not attached to an Executor"));
-    }
-    const auto due = (timeout.kind() == WaitTimeout::Kind::Poll)
-                         ? std::chrono::steady_clock::now()
-                         : (std::chrono::steady_clock::now() + timeout.duration());
-    exec->schedule_deadline(due, std::move(on_timeout));
-    return Result<void>::success();
+    return Result<ExecutorOpRegistration>::success(
+        ActionNativeGuardAccess::make_op_reg(exec, hook_id.value()));
 }
 
 void entity_wake_executor(const Entity& entity) noexcept {
-    auto p = payload_of<ActionClientPayload>(entity);
+    auto eb = EntityAccess::get(entity);
+    if (!eb || !eb->payload) return;
+    auto p = std::static_pointer_cast<ActionClientPayload>(eb->payload);
     if (!p || !p->node) return;
     if (auto exec = attached_executor_of(p->node)) (void)exec->wake();
 }
@@ -1909,7 +2253,7 @@ Result<std::shared_ptr<void>> node_create_action_server_backing(
     Node& node, const dmw::ActionType& type, std::string_view action_name,
     const dmw::ActionServerOptions& options,
     std::function<void(dmw::ActionServer&)> dispatch_fn,
-    std::function<void()> on_close_cleanup) {
+    std::function<void(dmw::ActionServer&)> on_close_cleanup) {
     auto nb = NodeAccess::backing(node);
     if (!nb || node.is_closed() || !nb->dmw_node || !nb->context) {
         return Result<std::shared_ptr<void>>::failure(
@@ -1927,10 +2271,12 @@ Result<std::shared_ptr<void>> node_create_action_server_backing(
     p->dmw_server = std::move(as.value());
     p->cancel_slot_lease = std::move(cancel_lease.value());
     p->binding_id = g_next_binding_id.fetch_add(1, std::memory_order_relaxed);
+    p->on_close_cleanup = std::move(on_close_cleanup);
 
     auto eb = std::make_shared<EntityBacking>();
     eb->context = nb->context;
     eb->payload = p;
+    p->entity_backing = eb;
     nb->context->register_entity(eb);
     nb->register_child(eb);
 
@@ -1938,29 +2284,62 @@ Result<std::shared_ptr<void>> node_create_action_server_backing(
     wb->binding_id = p->binding_id;
     wb->node_id = nb->node_id;
     wb->is_action_server = true;
-    wb->attach_fn = [p](dmw::WaitSet& ws) { return ws.add(*p->dmw_server); };
+    wb->attach_fn = [p](dmw::WaitSet& ws) -> Result<dmw::WaitableRegistration> {
+        auto guard = acquire_action_server_guard(p);
+        if (!guard) {
+            return Result<dmw::WaitableRegistration>::failure(std::move(guard.error()));
+        }
+        return ws.add(*guard.value());
+    };
     wb->dispatch_fn = [p, fn = std::move(dispatch_fn)]() {
-        if (p->dmw_server && fn) fn(*p->dmw_server);
+        auto guard = acquire_action_server_guard(p);
+        if (guard && fn) fn(*guard.value());
     };
     nb->register_waitable(wb);
 
-    eb->on_close = [p, cleanup = std::move(on_close_cleanup)]() {
+    eb->on_close_async = [p]() -> bool {
+        {
+            std::lock_guard<std::mutex> lock(p->native_mutex);
+            p->closing = true;
+        }
         if (p->node) p->node->unregister_waitable(p->binding_id);
-        if (cleanup) {
+        std::unique_ptr<dmw::ActionServer> to_destroy;
+        std::function<void(dmw::ActionServer&)> cleanup;
+        AdmissionLedger::Lease lease;
+        bool completed_sync = true;
+        {
+            std::lock_guard<std::mutex> lock(p->native_mutex);
+            if (p->active_native_ops == 0) {
+                to_destroy = std::move(p->dmw_server);
+                cleanup = std::move(p->on_close_cleanup);
+                lease = std::move(p->cancel_slot_lease);
+                completed_sync = true;
+            } else {
+                p->close_deferred = true;
+                completed_sync = false;
+            }
+        }
+        if (cleanup && to_destroy) {
             try {
-                cleanup();
+                cleanup(*to_destroy);
             } catch (...) {
             }
         }
-        p->dmw_server.reset();
-        p->cancel_slot_lease.release();
+        to_destroy.reset();
+        lease.release();
+        return completed_sync;
     };
     return Result<std::shared_ptr<void>>::success(std::move(eb));
 }
 
-dmw::ActionServer* action_server_dmw(const Entity& entity) noexcept {
-    auto p = payload_of<ActionServerPayload>(entity);
-    return p ? p->dmw_server.get() : nullptr;
+Result<ActionServerNativeGuard> action_server_acquire_native(const Entity& entity) {
+    auto eb = EntityAccess::get(entity);
+    if (!eb) {
+        return Result<ActionServerNativeGuard>::failure(
+            Error(ErrorCode::ParentDestroyed, "ActionServer is closed"));
+    }
+    auto p = std::static_pointer_cast<ActionServerPayload>(eb->payload);
+    return acquire_action_server_guard(p);
 }
 
 bool entity_is_on_owner_thread(const Entity& entity) noexcept {

@@ -268,5 +268,18 @@ if(BUILD_TESTING)
         set_tests_properties(dclcpp.contract_closure PROPERTIES
             ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
             LABELS "integration;contract-closure;c2" TIMEOUT 60)
+
+        add_executable(dclcpp_action_lifetime_test tests/action_lifetime_test.cpp)
+        target_link_libraries(dclcpp_action_lifetime_test PRIVATE
+            dclcpp::dclcpp
+            dclcpp::example_interfaces_dcl
+        )
+        set_target_properties(dclcpp_action_lifetime_test PROPERTIES
+            CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+        target_compile_options(dclcpp_action_lifetime_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        add_test(NAME dclcpp.action_lifetime COMMAND dclcpp_action_lifetime_test)
+        set_tests_properties(dclcpp.action_lifetime PROPERTIES
+            ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
+            LABELS "integration;lifetime;action" TIMEOUT 60)
     endif()
 endif()

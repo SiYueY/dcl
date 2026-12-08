@@ -251,6 +251,7 @@ struct Entity::Backing : std::enable_shared_from_this<EntityBacking> {
     EntityLifecycle state{EntityLifecycle::Open};
     std::optional<Error> first_error;
     std::function<void()> on_close;
+    std::function<bool()> on_close_async;
     std::shared_ptr<void> payload;  // Concrete per-entity internal state
 
     ~Backing() noexcept = default;
@@ -365,7 +366,8 @@ struct ExecutorBacking : std::enable_shared_from_this<ExecutorBacking> {
 
     std::deque<std::function<void()>> control_queue;
     std::deque<std::function<void()>> user_queue;
-    std::vector<std::function<void()>> on_stop_hooks;
+    std::uint64_t next_stop_hook_id{1};
+    std::map<std::uint64_t, std::function<void(Error)>> stop_hooks;
     std::uint64_t next_deadline_seq{1};
     std::vector<DeadlineTask> deadlines;
 
@@ -394,8 +396,13 @@ struct ExecutorBacking : std::enable_shared_from_this<ExecutorBacking> {
     Result<void> post(std::function<void()> work);
     void post_control(std::function<void()> work) noexcept;
     Result<void> post_control_checked(std::function<void()> work);
+    bool is_accepting_work() const noexcept;
     void register_stop_hook(std::function<void()> hook);
-    void schedule_deadline(std::chrono::steady_clock::time_point due, std::function<void()> fn);
+    Result<std::uint64_t> try_register_stop_hook(std::function<void(Error)> hook);
+    void unregister_stop_hook(std::uint64_t id) noexcept;
+    std::uint64_t schedule_deadline(
+        std::chrono::steady_clock::time_point due, std::function<void()> fn);
+    void cancel_deadline(std::uint64_t seq) noexcept;
     Result<void> request_shutdown();
     Result<void> shutdown(WaitTimeout timeout);
 

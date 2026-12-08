@@ -77,6 +77,12 @@ Result<void> ExecutorBacking::post_control_checked(std::function<void()> work) {
     return Result<void>::success();
 }
 
+bool ExecutorBacking::is_accepting_work() const noexcept {
+    if (context && context->is_shutdown()) return false;
+    std::lock_guard<std::mutex> lock(mutex);
+    return state == State::Created || state == State::Running;
+}
+
 void ExecutorBacking::register_stop_hook(std::function<void()> hook) {
     if (!hook) return;
     bool invoke_now = false;
@@ -85,7 +91,8 @@ void ExecutorBacking::register_stop_hook(std::function<void()> hook) {
         if (state == State::Stopping || state == State::Stopped) {
             invoke_now = true;
         } else {
-            on_stop_hooks.push_back(std::move(hook));
+            const std::uint64_t id = next_stop_hook_id++;
+            stop_hooks.emplace(id, [h = std::move(hook)](const Error&) { h(); });
         }
     }
     if (invoke_now) {
@@ -96,15 +103,52 @@ void ExecutorBacking::register_stop_hook(std::function<void()> hook) {
     }
 }
 
-void ExecutorBacking::schedule_deadline(
+Result<std::uint64_t> ExecutorBacking::try_register_stop_hook(std::function<void(Error)> hook) {
+    if (!hook) {
+        return Result<std::uint64_t>::failure(
+            Error(ErrorCode::InvalidArgument, "Stop hook must not be empty"));
+    }
+    if (context && context->is_shutdown()) {
+        return Result<std::uint64_t>::failure(
+            Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    if (state == State::Stopping || state == State::Stopped) {
+        return Result<std::uint64_t>::failure(
+            Error(ErrorCode::InvalidState, "Executor is stopping or stopped"));
+    }
+    const std::uint64_t id = next_stop_hook_id++;
+    stop_hooks.emplace(id, std::move(hook));
+    return Result<std::uint64_t>::success(id);
+}
+
+void ExecutorBacking::unregister_stop_hook(std::uint64_t id) noexcept {
+    if (id == 0) return;
+    std::lock_guard<std::mutex> lock(mutex);
+    stop_hooks.erase(id);
+}
+
+std::uint64_t ExecutorBacking::schedule_deadline(
     std::chrono::steady_clock::time_point due, std::function<void()> fn) {
-    if (!fn) return;
+    if (!fn) return 0;
+    std::uint64_t seq = 0;
     {
         std::lock_guard<std::mutex> lock(mutex);
-        if (state == State::Stopped) return;
-        deadlines.push_back(DeadlineTask{due, next_deadline_seq++, std::move(fn)});
+        if (state == State::Stopped) return 0;
+        seq = next_deadline_seq++;
+        deadlines.push_back(DeadlineTask{due, seq, std::move(fn)});
     }
     (void)wake();
+    return seq;
+}
+
+void ExecutorBacking::cancel_deadline(std::uint64_t seq) noexcept {
+    if (seq == 0) return;
+    std::lock_guard<std::mutex> lock(mutex);
+    deadlines.erase(
+        std::remove_if(deadlines.begin(), deadlines.end(),
+                       [seq](const DeadlineTask& task) { return task.seq == seq; }),
+        deadlines.end());
 }
 
 Result<void> ExecutorBacking::add_node(const std::shared_ptr<NodeBacking>& node) {
@@ -366,13 +410,17 @@ void ExecutorBacking::drain_stopping_locked(
     std::optional<std::chrono::steady_clock::time_point> deadline) {
     // First fail any registered pending operations (with cancelled()==false) so their
     // control callbacks can drain cleanly before STOPPED.
-    if (!on_stop_hooks.empty()) {
-        std::vector<std::function<void()>> hooks;
-        hooks.swap(on_stop_hooks);
+    if (!stop_hooks.empty()) {
+        std::map<std::uint64_t, std::function<void(Error)>> hooks;
+        hooks.swap(stop_hooks);
+        const bool ctx_down = context && context->is_shutdown();
+        const Error stop_err = ctx_down
+            ? Error(ErrorCode::ContextShutdown, "Context shut down before operation completed")
+            : Error(ErrorCode::Interrupted, "Executor stopped before operation completed");
         lock.unlock();
-        for (auto& h : hooks) {
+        for (auto& [_, h] : hooks) {
             try {
-                if (h) h();
+                if (h) h(stop_err);
             } catch (...) {
             }
         }

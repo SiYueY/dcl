@@ -37,6 +37,7 @@ bool ActiveSpinScope::is_in_executor_spin(const void* exec) noexcept {
 
 Result<void> Entity::Backing::close() {
     std::function<void()> close_cb;
+    std::function<bool()> async_close_cb;
     {
         std::lock_guard<std::mutex> lock(mutex);
         if (state == EntityLifecycle::Closed || state == EntityLifecycle::FaultRetained) {
@@ -47,10 +48,18 @@ Result<void> Entity::Backing::close() {
         }
         state = EntityLifecycle::Closing;
         close_cb = std::move(on_close);
+        async_close_cb = std::move(on_close_async);
     }
     try {
-        if (close_cb) close_cb();
-        finish_close(std::nullopt);
+        bool completed_sync = true;
+        if (async_close_cb) {
+            completed_sync = async_close_cb();
+        } else if (close_cb) {
+            close_cb();
+        }
+        if (completed_sync) {
+            finish_close(std::nullopt);
+        }
     } catch (const std::bad_alloc&) {
         finish_close(Error(ErrorCode::ResourceExhausted, "Allocation failed during entity close"));
         throw;
@@ -73,6 +82,9 @@ void Entity::Backing::finish_close(std::optional<Error> fault) noexcept {
     }
     {
         std::lock_guard<std::mutex> lock(mutex);
+        if (state == EntityLifecycle::Closed || state == EntityLifecycle::FaultRetained) {
+            return;
+        }
         if (fault && !first_error) first_error = *fault;
         if (ctx_fault && !first_error) first_error = *ctx_fault;
         state = first_error ? EntityLifecycle::FaultRetained : EntityLifecycle::Closed;
