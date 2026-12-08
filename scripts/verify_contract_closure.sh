@@ -47,7 +47,7 @@ docker run --rm --entrypoint /bin/bash \
             -DDCLCPP_BUILD_STANDARD_PROVIDERS=ON -DCMAKE_INSTALL_PREFIX="$cpp_install"
         cmake --build "$root/dclcpp" --parallel "$jobs"
         cmake --install "$root/dclcpp"
-        if ldd "$cpp_install/lib/libdclcpp.so" | grep -E "libfastrtps|libfastdds|libfastcdr|librclcpp"; then
+        if readelf -d "$cpp_install/lib/libdclcpp.so" | grep '(NEEDED)' | grep -E "libfastrtps|libfastdds|libfastcdr|librclcpp"; then
             echo "Forbidden DT_NEEDED leak in libdclcpp.so" >&2; exit 1
         fi
         export LD_LIBRARY_PATH="$cpp_install/lib:$LD_LIBRARY_PATH"

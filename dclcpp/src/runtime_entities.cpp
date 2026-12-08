@@ -2795,40 +2795,6 @@ Result<bool> action_client_wait_for_server(const Entity& entity, WaitTimeout tim
     return res;
 }
 
-Result<void> action_client_check_admissible(const Entity& entity) {
-    auto eb = EntityAccess::get(entity);
-    if (!eb) {
-        return Result<void>::failure(Error(ErrorCode::ParentDestroyed, "ActionClient is closed"));
-    }
-    auto p = std::static_pointer_cast<ActionClientPayload>(eb->payload);
-    if (!p || !p->node || !p->node->context) {
-        return Result<void>::failure(Error(ErrorCode::ParentDestroyed, "ActionClient is closed"));
-    }
-    if (p->node->context->is_shutdown()) {
-        return Result<void>::failure(Error(ErrorCode::ContextShutdown, "Context is shut down"));
-    }
-    {
-        std::lock_guard<std::mutex> lock(p->native_mutex);
-        if (p->closing || !p->dmw_client) {
-            return Result<void>::failure(
-                Error(ErrorCode::ParentDestroyed, "ActionClient is closed"));
-        }
-    }
-    auto exec = attached_executor_of(p->node);
-    if (!exec) {
-        return Result<void>::failure(
-            Error(ErrorCode::InvalidState, "Node must be attached to an active Executor"));
-    }
-    if (!exec->is_accepting_work()) {
-        if (p->node->context->is_shutdown()) {
-            return Result<void>::failure(Error(ErrorCode::ContextShutdown, "Context is shut down"));
-        }
-        return Result<void>::failure(
-            Error(ErrorCode::InvalidState, "Executor is stopping or stopped"));
-    }
-    return Result<void>::success();
-}
-
 Result<AdmissionLeaseHandle> action_client_admit_op(
     const Entity& entity, std::size_t measured_request_bytes, bool is_control,
     std::size_t current_pending_count) {
@@ -3084,27 +3050,6 @@ Result<GoalStorageLeaseHandle> action_server_reserve_goal_storage(
     }
     return Result<GoalStorageLeaseHandle>::success(
         GoalStorageLeaseAccess::from_lease(p->node->context, std::move(lease.value())));
-}
-
-bool entity_is_on_owner_thread(const Entity& entity) noexcept {
-    auto p = payload_of<ActionServerPayload>(entity);
-    if (!p || !p->node) return false;
-    auto exec = attached_executor_of(p->node);
-    if (!exec) return false;
-    return ActiveSpinScope::is_in_executor_spin(exec.get());
-}
-
-Result<void> entity_post_to_owner(const Entity& entity, std::function<void()> work) {
-    auto p = payload_of<ActionServerPayload>(entity);
-    if (!p || !p->node) {
-        return Result<void>::failure(Error(ErrorCode::ParentDestroyed, "ActionServer is closed"));
-    }
-    auto exec = attached_executor_of(p->node);
-    if (!exec) {
-        return Result<void>::failure(
-            Error(ErrorCode::InvalidState, "ActionServer Node is not attached to an Executor"));
-    }
-    return exec->post(std::move(work));
 }
 
 }  // namespace api_private

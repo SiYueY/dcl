@@ -272,7 +272,7 @@ class Node:
         )
 
     def create_publisher(
-        self, message_type: type, topic: str, qos_profile: Any = None
+        self, message_type: type, topic_name: str, qos_profile: Any = None
     ) -> Any:
         from .publisher import Publisher
         from .qos import qos_profile_default
@@ -280,14 +280,14 @@ class Node:
         return Publisher(
             self,
             message_type,
-            topic,
+            topic_name,
             qos_profile_default if qos_profile is None else qos_profile,
         )
 
     def create_subscription(
         self,
         message_type: type,
-        topic: str,
+        topic_name: str,
         callback: Any,
         qos_profile: Any = None,
         *,
@@ -299,17 +299,15 @@ class Node:
         return Subscription(
             self,
             message_type,
-            topic,
+            topic_name,
             callback,
             qos_profile_default if qos_profile is None else qos_profile,
             with_message_info=with_message_info,
         )
 
-
-
     def create_timer(
         self,
-        period_sec: float,
+        timer_period_sec: float,
         callback: Any,
         *,
         clock: Any = None,
@@ -321,7 +319,7 @@ class Node:
         timer_clock = clock if clock is not None else self.get_clock()
         return Timer(
             self,
-            period_sec,
+            timer_period_sec,
             callback,
             clock=timer_clock,
             autostart=autostart,
@@ -330,7 +328,7 @@ class Node:
 
     def create_wall_timer(
         self,
-        period_sec: float,
+        timer_period_sec: float,
         callback: Any,
         *,
         autostart: bool = True,
@@ -341,7 +339,7 @@ class Node:
         wall_clock = Clock(self.context, ClockType.STEADY)
         return Timer(
             self,
-            period_sec,
+            timer_period_sec,
             callback,
             clock=wall_clock,
             autostart=autostart,

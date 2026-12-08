@@ -77,13 +77,13 @@ class Clock:
             raise TypeError("enabled must be bool")
         self._native.enable_ros_time_override(enabled)
 
-    def set_ros_time(self, value: TimePoint) -> None:
+    def set_ros_time(self, time: TimePoint) -> None:
         self._check_open()
-        if not isinstance(value, Time):
-            raise TypeError("value must be a TimePoint")
-        if value.clock_type is not ClockType.ROS:
+        if not isinstance(time, Time):
+            raise TypeError("time must be a TimePoint")
+        if time.clock_type is not ClockType.ROS:
             raise TypeError("ROS time override requires a ROS clock TimePoint")
-        self._native.set_ros_time(value._to_native())
+        self._native.set_ros_time(time._to_native())
 
     def ros_time_override_enabled(self) -> bool:
         self._check_open()

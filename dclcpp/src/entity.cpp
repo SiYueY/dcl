@@ -191,10 +191,6 @@ void attach_entity_backing(Entity& entity, std::shared_ptr<void> backing) noexce
     EntityAccess::set(entity, std::static_pointer_cast<EntityBacking>(std::move(backing)));
 }
 
-std::shared_ptr<void> get_entity_backing(const Entity& entity) noexcept {
-    return EntityAccess::get(entity);
-}
-
 }  // namespace api_private
 
 }  // namespace dclcpp

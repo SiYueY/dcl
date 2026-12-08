@@ -481,7 +481,7 @@ class Context:
             raise DclpyTimeoutError("Context shutdown has not completed") from error
 
     async def shutdown_async(
-        self, *, cancel_tasks: bool = True, timeout: float | None = None
+        self, cancel_tasks: bool = True, timeout: float | None = None
     ) -> bool:
         timeout = _timeout(timeout)
         deadline = None if timeout is None else time.monotonic() + timeout

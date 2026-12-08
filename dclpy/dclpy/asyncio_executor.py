@@ -477,7 +477,7 @@ class AsyncIOExecutor(SingleThreadedExecutor):
     async def _shutdown_join(self) -> bool:
         return await self._shutdown_barrier
 
-    async def shutdown_async(self, *, cancel_tasks: bool = True,
+    async def shutdown_async(self, cancel_tasks: bool = True,
                              timeout: float | None = None) -> bool:
         if self._is_managed_current_task():
             raise InvalidStateError("Managed Task cannot await its own executor shutdown barrier")
@@ -495,7 +495,7 @@ class AsyncIOExecutor(SingleThreadedExecutor):
             if not waiter.done():
                 waiter.cancel()
 
-    def shutdown(self, *, cancel_tasks: bool = True, timeout: float | None = None) -> bool:
+    def shutdown(self, timeout: float | None = None, *, cancel_tasks: bool = True) -> bool:
         if self._in_owner_thread():
             raise InvalidStateError("Blocking shutdown cannot run on the bound event-loop thread")
         timeout = _timeout(timeout)

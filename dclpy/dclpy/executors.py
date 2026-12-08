@@ -754,7 +754,7 @@ class SingleThreadedExecutor:
                 self._dispatcher.stop_route(self._port)
         self._wake_control()
 
-    def request_shutdown(self, *, cancel_tasks: bool = True) -> None:
+    def request_shutdown(self, cancel_tasks: bool = True) -> None:
         self._request_shutdown(cause=None, cancel_tasks=cancel_tasks)
 
     def _drain_shutdown(self) -> None:
@@ -787,7 +787,7 @@ class SingleThreadedExecutor:
         import asyncio
         return await asyncio.to_thread(self.shutdown, cancel_tasks=self._cancel_tasks)
 
-    def shutdown(self, *, cancel_tasks: bool = True, timeout: float | None = None) -> bool:
+    def shutdown(self, timeout: float | None = None, *, cancel_tasks: bool = True) -> bool:
         if self._in_owner_thread():
             raise InvalidStateError("Blocking shutdown cannot wait on its spin owner")
         timeout = _timeout(timeout)

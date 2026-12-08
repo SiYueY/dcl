@@ -110,7 +110,7 @@ jobs:
           cmake --install "$root/dmw"
           ! nm -D "$dmw_install/lib/libdmw.so" | grep -F dcl_fastdds_
           if [ "$ROS_DISTRO" = "humble" ]; then
-            # Fast DDS 2.6.x upstream set_listener(nullptr) non-draining probe (EDR-07)
+            # Fast DDS 2.6.x upstream set_listener(nullptr) non-draining probe (EDR-04)
             ctest --test-dir "$root/dmw" -E '^dmw\.native_listener_drain$' --output-on-failure
           else
             ctest --test-dir "$root/dmw" --output-on-failure
@@ -124,7 +124,7 @@ jobs:
             -DCMAKE_INSTALL_PREFIX="$cpp_install"
           cmake --build "$root/dclcpp" --parallel 2
           cmake --install "$root/dclcpp"
-          ! ldd "$cpp_install/lib/libdclcpp.so" | grep -E "libfastrtps|libfastdds|libfastcdr|librclcpp"
+          ! readelf -d "$cpp_install/lib/libdclcpp.so" | grep '(NEEDED)' | grep -E "libfastrtps|libfastdds|libfastcdr|librclcpp"
           export LD_LIBRARY_PATH="$cpp_install/lib:$LD_LIBRARY_PATH"
           ctest --test-dir "$root/dclcpp" --output-on-failure
 

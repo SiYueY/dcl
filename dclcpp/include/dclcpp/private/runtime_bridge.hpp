@@ -77,7 +77,6 @@ DCLCPP_PUBLIC dmw::Context* context_dmw(Context& context) noexcept;
 DCLCPP_PUBLIC Result<std::shared_ptr<void>> node_create_publisher_backing(
     Node& node, const dmw::MessageType& type, std::string_view topic, const Qos& qos);
 DCLCPP_PUBLIC void attach_entity_backing(Entity& entity, std::shared_ptr<void> backing) noexcept;
-DCLCPP_PUBLIC std::shared_ptr<void> get_entity_backing(const Entity& entity) noexcept;
 
 DCLCPP_PUBLIC Result<void> publisher_publish_raw(
     const Entity& entity, const void* msg, std::size_t measured_bytes);
@@ -266,7 +265,6 @@ DCLCPP_PUBLIC Result<std::shared_ptr<void>> node_create_action_client_backing(
     std::function<void(dmw::ActionClient&)> dispatch_fn,
     std::function<void(Error)> on_close_fail_pending);
 DCLCPP_PUBLIC Result<bool> action_client_wait_for_server(const Entity& entity, WaitTimeout timeout);
-DCLCPP_PUBLIC Result<void> action_client_check_admissible(const Entity& entity);
 DCLCPP_PUBLIC Result<AdmissionLeaseHandle> action_client_admit_op(
     const Entity& entity, std::size_t measured_request_bytes, bool is_control,
     std::size_t current_pending_count);
@@ -288,9 +286,6 @@ DCLCPP_PUBLIC Result<std::shared_ptr<void>> node_create_action_server_backing(
 DCLCPP_PUBLIC Result<ActionServerNativeGuard> action_server_acquire_native(const Entity& entity);
 DCLCPP_PUBLIC Result<GoalStorageLeaseHandle> action_server_reserve_goal_storage(
     const Entity& entity, std::size_t bytes);
-DCLCPP_PUBLIC bool entity_is_on_owner_thread(const Entity& entity) noexcept;
-DCLCPP_PUBLIC Result<void> entity_post_to_owner(
-    const Entity& entity, std::function<void()> work);
 
 // Static interface registry helper for generated providers
 DCLCPP_PUBLIC void register_interface_provider(
