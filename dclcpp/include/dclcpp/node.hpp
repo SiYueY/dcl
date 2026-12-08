@@ -256,11 +256,14 @@ public:
             std::mutex mutex;
             ActionServerCallbacks<A> cbs;
             std::unordered_map<dmw::GoalId, std::shared_ptr<Handle>, dmw::GoalIdHash> active_handles;
-            std::unordered_map<
-                dmw::GoalId,
-                std::pair<dmw::GoalState, std::shared_ptr<const typename A::Result>>,
-                dmw::GoalIdHash>
-                terminal_results;
+            std::unordered_map<dmw::GoalId, api_private::GoalStorageLeaseHandle, dmw::GoalIdHash>
+                active_goal_leases;
+            struct TerminalRecord {
+                dmw::GoalState state{dmw::GoalState::Unknown};
+                std::shared_ptr<const typename A::Result> result;
+                api_private::GoalStorageLeaseHandle lease;
+            };
+            std::unordered_map<dmw::GoalId, TerminalRecord, dmw::GoalIdHash> terminal_results;
         };
         auto st = std::make_shared<ServerState>();
         st->cbs = std::move(callbacks);
@@ -287,7 +290,13 @@ public:
             auto stored = std::make_shared<const typename A::Result>(res);
             {
                 std::lock_guard<std::mutex> lock(st->mutex);
-                st->terminal_results[gid] = {final_state, stored};
+                api_private::GoalStorageLeaseHandle goal_lease;
+                if (auto lit = st->active_goal_leases.find(gid); lit != st->active_goal_leases.end()) {
+                    goal_lease = std::move(lit->second);
+                    st->active_goal_leases.erase(lit);
+                }
+                st->terminal_results[gid] =
+                    typename ServerState::TerminalRecord{final_state, stored, std::move(goal_lease)};
                 if (auto it = st->active_handles.find(gid); it != st->active_handles.end()) {
                     if (it->second && it->second->state_) {
                         it->second->state_->terminal.store(true, std::memory_order_release);
@@ -336,6 +345,26 @@ public:
                         Traits::fill_send_goal_response(false, dmw::TimePoint{0}, resp);
                         (void)srv.write_goal_response(rid, &resp);
                         continue;
+                    }
+
+                    // Pre-reserve GoalStorageLedger (goal payload + fallback abort result) BEFORE
+                    // accepting goal so no goal is accepted without guaranteed cleanup storage.
+                    api_private::GoalStorageLeaseHandle goal_storage_lease;
+                    if (auto as_ptr = weak_as.lock()) {
+                        typename A::Result fallback_probe{};
+                        auto gm = MessageTypeSupport<typename A::Goal>::measure(*goal_ptr);
+                        auto rm = MessageTypeSupport<typename A::Result>::measure(fallback_probe);
+                        const std::size_t need =
+                            (gm ? gm.value() : sizeof(typename A::Goal)) +
+                            (rm ? rm.value() : sizeof(typename A::Result));
+                        auto gl = api_private::action_server_reserve_goal_storage(*as_ptr, need);
+                        if (!gl) {
+                            typename Traits::SendGoalResponse resp{};
+                            Traits::fill_send_goal_response(false, dmw::TimePoint{0}, resp);
+                            (void)srv.write_goal_response(rid, &resp);
+                            continue;
+                        }
+                        goal_storage_lease = std::move(gl.value());
                     }
 
                     const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -389,6 +418,7 @@ public:
                     {
                         std::lock_guard<std::mutex> lock(st->mutex);
                         st->active_handles[gid] = handle;
+                        st->active_goal_leases[gid] = std::move(goal_storage_lease);
                     }
                     publish_status_fn(srv);
 
@@ -478,8 +508,8 @@ public:
                             std::lock_guard<std::mutex> lock(st->mutex);
                             auto it = st->terminal_results.find(gid);
                             if (it != st->terminal_results.end()) {
-                                gs = it->second.first;
-                                payload = it->second.second;
+                                gs = it->second.state;
+                                payload = it->second.result;
                             }
                         }
                         typename Traits::GetResultResponse rresp{};
@@ -503,6 +533,7 @@ public:
                 }
                 std::lock_guard<std::mutex> lock(st->mutex);
                 st->active_handles.clear();
+                st->active_goal_leases.clear();
                 st->terminal_results.clear();
             });
         if (!backing) {

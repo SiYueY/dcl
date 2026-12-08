@@ -59,6 +59,7 @@ private:
         dmw::GoalId goal_id{};
         std::shared_ptr<api_private::FutureStateBase> future;
         api_private::ExecutorOpRegistration op_reg;
+        api_private::AdmissionLeaseHandle lease;
         bool has_request_id{false};
         dmw::RequestId request_id{};
         bool registered_feedback{false};
@@ -68,6 +69,7 @@ private:
         dmw::GoalId goal_id{};
         std::shared_ptr<api_private::FutureStateBase> future;
         api_private::ExecutorOpRegistration op_reg;
+        api_private::AdmissionLeaseHandle lease;
         bool has_request_id{false};
         dmw::RequestId request_id{};
     };
@@ -75,12 +77,14 @@ private:
     struct PendingCancel {
         std::shared_ptr<api_private::FutureStateBase> future;
         api_private::ExecutorOpRegistration op_reg;
+        api_private::AdmissionLeaseHandle lease;
         bool has_request_id{false};
         dmw::RequestId request_id{};
     };
 
     struct ClientState : std::enable_shared_from_this<ClientState> {
         static constexpr std::size_t kMaxEarlyResponses = 4096;
+        static constexpr std::size_t kMaxGoalRecords = 4096;
 
         std::weak_ptr<ActionClient<A>> weak_ac;
         mutable std::mutex mutex;
@@ -164,6 +168,7 @@ private:
         void complete_goal_response(
             PendingGoal pg, const typename Traits::SendGoalResponse& resp) {
             pg.op_reg.unregister();
+            pg.lease.release();
             auto handle = build_goal_handle(pg.goal_id, resp);
             api_private::FutureAccess::commit<Handle>(
                 pg.future, Result<std::shared_ptr<const Handle>>::success(std::move(handle)));
@@ -172,6 +177,7 @@ private:
         void complete_result_response(
             PendingResult pr, const typename Traits::GetResultResponse& rresp) {
             pr.op_reg.unregister();
+            pr.lease.release();
             auto wrapped = std::make_shared<Wrapped>();
             wrapped->goal_id = pr.goal_id;
             wrapped->state = Traits::result_response_state(rresp);
@@ -194,6 +200,7 @@ private:
 
         void complete_cancel_response(PendingCancel pc, std::shared_ptr<CancelResp> cresp) {
             pc.op_reg.unregister();
+            pc.lease.release();
             api_private::FutureAccess::commit<CancelResp>(
                 pc.future, Result<std::shared_ptr<const CancelResp>>::success(std::move(cresp)));
         }
@@ -235,9 +242,32 @@ private:
             const typename A::Goal& goal,
             FeedbackCb feedback,
             WaitTimeout timeout) {
-            auto admissible = api_private::action_client_check_admissible(entity);
-            if (!admissible) {
-                return Result<Future<Handle>>::failure(std::move(admissible.error()));
+            auto measured_goal = MessageTypeSupport<typename A::Goal>::measure(goal);
+            if (!measured_goal) {
+                return Result<Future<Handle>>::failure(std::move(measured_goal.error()));
+            }
+            std::size_t pending_count = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (closed) {
+                    return Result<Future<Handle>>::failure(
+                        close_error.value_or(Error(ErrorCode::ParentDestroyed, "ActionClient is closed")));
+                }
+                // Prune expired weak handle records before checking the per-ActionClient limit.
+                for (auto it = handles.begin(); it != handles.end();) {
+                    if (it->second.expired()) it = handles.erase(it);
+                    else ++it;
+                }
+                if (handles.size() + pending_goals.size() >= kMaxGoalRecords) {
+                    return Result<Future<Handle>>::failure(
+                        Error(ErrorCode::ResourceExhausted, "ActionClient max_goal_records limit reached"));
+                }
+                pending_count = pending_goals.size() + pending_results.size();
+            }
+            auto lease = api_private::action_client_admit_op(
+                entity, measured_goal.value(), false, pending_count);
+            if (!lease) {
+                return Result<Future<Handle>>::failure(std::move(lease.error()));
             }
 
             // Build request outside locks and without pinning native teardown so slow or
@@ -267,7 +297,10 @@ private:
                 [weak_st, op_id]() {
                     if (auto st = weak_st.lock()) {
                         auto pg = st->take_pending_goal(op_id, true);
-                        if (pg) pg->op_reg.unregister();
+                        if (pg) {
+                            pg->op_reg.unregister();
+                            pg->lease.release();
+                        }
                     }
                 },
                 [weak_st, op_id](Error err) {
@@ -275,6 +308,7 @@ private:
                         auto pg = st->take_pending_goal(op_id, true);
                         if (pg) {
                             pg->op_reg.unregister();
+                            pg->lease.release();
                             api_private::FutureAccess::commit<Handle>(
                                 pg->future, Result<std::shared_ptr<const Handle>>::failure(std::move(err)));
                         }
@@ -290,6 +324,7 @@ private:
                         auto pg = st->take_pending_goal(op_id, true);
                         if (pg) {
                             pg->op_reg.unregister();
+                            pg->lease.release();
                             api_private::FutureAccess::commit<Handle>(
                                 pg->future, Result<std::shared_ptr<const Handle>>::failure(
                                                 Error(ErrorCode::Timeout, "send_goal_async timed out")));
@@ -310,11 +345,14 @@ private:
                     feedback_cbs[goal_id] = std::move(feedback);
                 }
                 pending_goals.emplace(
-                    op_id, PendingGoal{goal_id, base, std::move(op_reg.value()), false, {}, has_feedback});
+                    op_id, PendingGoal{goal_id, base, std::move(op_reg.value()),
+                                       std::move(lease.value()), false, {}, has_feedback});
                 ++inflight_goal_sends;
             }
 
             auto rid = guard.value()->write_goal_request(&req);
+            const std::size_t resp_backing =
+                api_private::action_client_response_backing_bytes(entity, false);
 
             std::optional<PendingGoal> failed_pg;
             std::optional<PendingGoal> early_pg;
@@ -332,6 +370,7 @@ private:
                     if (inflight_goal_sends == 0) early_goal_responses.clear();
                 } else {
                     if (it != pending_goals.end()) {
+                        it->second.lease.shrink_bytes(resp_backing);
                         const dmw::RequestId req_id = rid.value();
                         for (auto eit = early_goal_responses.begin();
                              eit != early_goal_responses.end(); ++eit) {
@@ -357,7 +396,10 @@ private:
             guard.value().release();
 
             if (!rid) {
-                if (failed_pg) failed_pg->op_reg.unregister();
+                if (failed_pg) {
+                    failed_pg->op_reg.unregister();
+                    failed_pg->lease.release();
+                }
                 return Result<Future<Handle>>::failure(std::move(rid.error()));
             }
             if (early_pg && early_resp) {
@@ -369,9 +411,19 @@ private:
 
         Result<Future<Wrapped>> get_result(
             const Entity& entity, const dmw::GoalId& gid, WaitTimeout timeout) {
-            auto admissible = api_private::action_client_check_admissible(entity);
-            if (!admissible) {
-                return Result<Future<Wrapped>>::failure(std::move(admissible.error()));
+            std::size_t pending_count = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (closed) {
+                    return Result<Future<Wrapped>>::failure(
+                        close_error.value_or(Error(ErrorCode::ParentDestroyed, "ActionClient is closed")));
+                }
+                pending_count = pending_goals.size() + pending_results.size();
+            }
+            auto lease = api_private::action_client_admit_op(
+                entity, sizeof(typename Traits::GetResultRequest), false, pending_count);
+            if (!lease) {
+                return Result<Future<Wrapped>>::failure(std::move(lease.error()));
             }
 
             typename Traits::GetResultRequest greq{};
@@ -399,7 +451,10 @@ private:
                 [weak_st, op_id]() {
                     if (auto st = weak_st.lock()) {
                         auto pr = st->take_pending_result(op_id);
-                        if (pr) pr->op_reg.unregister();
+                        if (pr) {
+                            pr->op_reg.unregister();
+                            pr->lease.release();
+                        }
                     }
                 },
                 [weak_st, op_id](Error err) {
@@ -407,6 +462,7 @@ private:
                         auto pr = st->take_pending_result(op_id);
                         if (pr) {
                             pr->op_reg.unregister();
+                            pr->lease.release();
                             api_private::FutureAccess::commit<Wrapped>(
                                 pr->future, Result<std::shared_ptr<const Wrapped>>::failure(std::move(err)));
                         }
@@ -422,6 +478,7 @@ private:
                         auto pr = st->take_pending_result(op_id);
                         if (pr) {
                             pr->op_reg.unregister();
+                            pr->lease.release();
                             api_private::FutureAccess::commit<Wrapped>(
                                 pr->future, Result<std::shared_ptr<const Wrapped>>::failure(
                                                 Error(ErrorCode::Timeout, "get_result_async timed out")));
@@ -438,11 +495,14 @@ private:
                     return Result<Future<Wrapped>>::failure(err);
                 }
                 pending_results.emplace(
-                    op_id, PendingResult{gid, base, std::move(op_reg.value()), false, {}});
+                    op_id, PendingResult{gid, base, std::move(op_reg.value()),
+                                         std::move(lease.value()), false, {}});
                 ++inflight_result_sends;
             }
 
             auto g_rid = guard.value()->write_result_request(&greq);
+            const std::size_t resp_backing =
+                api_private::action_client_response_backing_bytes(entity, false);
 
             std::optional<PendingResult> failed_pr;
             std::optional<PendingResult> early_pr;
@@ -459,6 +519,7 @@ private:
                     if (inflight_result_sends == 0) early_result_responses.clear();
                 } else {
                     if (it != pending_results.end()) {
+                        it->second.lease.shrink_bytes(resp_backing);
                         const dmw::RequestId req_id = g_rid.value();
                         for (auto eit = early_result_responses.begin();
                              eit != early_result_responses.end(); ++eit) {
@@ -483,7 +544,10 @@ private:
             guard.value().release();
 
             if (!g_rid) {
-                if (failed_pr) failed_pr->op_reg.unregister();
+                if (failed_pr) {
+                    failed_pr->op_reg.unregister();
+                    failed_pr->lease.release();
+                }
                 return Result<Future<Wrapped>>::failure(std::move(g_rid.error()));
             }
             if (early_pr && early_resp) {
@@ -495,9 +559,10 @@ private:
 
         Result<Future<CancelResp>> cancel_goal(
             const Entity& entity, const dmw::GoalId& gid, WaitTimeout timeout) {
-            auto admissible = api_private::action_client_check_admissible(entity);
-            if (!admissible) {
-                return Result<Future<CancelResp>>::failure(std::move(admissible.error()));
+            auto lease = api_private::action_client_admit_op(
+                entity, sizeof(typename Traits::CancelGoalRequest), true, 0);
+            if (!lease) {
+                return Result<Future<CancelResp>>::failure(std::move(lease.error()));
             }
 
             typename Traits::CancelGoalRequest creq{};
@@ -525,7 +590,10 @@ private:
                 [weak_st, op_id]() {
                     if (auto st = weak_st.lock()) {
                         auto pc = st->take_pending_cancel(op_id);
-                        if (pc) pc->op_reg.unregister();
+                        if (pc) {
+                            pc->op_reg.unregister();
+                            pc->lease.release();
+                        }
                     }
                 },
                 [weak_st, op_id](Error err) {
@@ -533,6 +601,7 @@ private:
                         auto pc = st->take_pending_cancel(op_id);
                         if (pc) {
                             pc->op_reg.unregister();
+                            pc->lease.release();
                             api_private::FutureAccess::commit<CancelResp>(
                                 pc->future,
                                 Result<std::shared_ptr<const CancelResp>>::failure(std::move(err)));
@@ -549,6 +618,7 @@ private:
                         auto pc = st->take_pending_cancel(op_id);
                         if (pc) {
                             pc->op_reg.unregister();
+                            pc->lease.release();
                             api_private::FutureAccess::commit<CancelResp>(
                                 pc->future, Result<std::shared_ptr<const CancelResp>>::failure(
                                                 Error(ErrorCode::Timeout, "cancel_goal_async timed out")));
@@ -565,11 +635,14 @@ private:
                     return Result<Future<CancelResp>>::failure(err);
                 }
                 pending_cancels.emplace(
-                    op_id, PendingCancel{base, std::move(op_reg.value()), false, {}});
+                    op_id, PendingCancel{base, std::move(op_reg.value()),
+                                         std::move(lease.value()), false, {}});
                 ++inflight_cancel_sends;
             }
 
             auto c_rid = guard.value()->write_cancel_request(&creq);
+            const std::size_t resp_backing =
+                api_private::action_client_response_backing_bytes(entity, true);
 
             std::optional<PendingCancel> failed_pc;
             std::optional<PendingCancel> early_pc;
@@ -586,6 +659,7 @@ private:
                     if (inflight_cancel_sends == 0) early_cancel_responses.clear();
                 } else {
                     if (it != pending_cancels.end()) {
+                        it->second.lease.shrink_bytes(resp_backing);
                         const dmw::RequestId req_id = c_rid.value();
                         for (auto eit = early_cancel_responses.begin();
                              eit != early_cancel_responses.end(); ++eit) {
@@ -610,7 +684,10 @@ private:
             guard.value().release();
 
             if (!c_rid) {
-                if (failed_pc) failed_pc->op_reg.unregister();
+                if (failed_pc) {
+                    failed_pc->op_reg.unregister();
+                    failed_pc->lease.release();
+                }
                 return Result<Future<CancelResp>>::failure(std::move(c_rid.error()));
             }
             if (early_pc && early_resp) {
@@ -643,16 +720,19 @@ private:
             }
             for (auto& [_, pg] : goals) {
                 pg.op_reg.unregister();
+                pg.lease.release();
                 api_private::FutureAccess::commit<Handle>(
                     pg.future, Result<std::shared_ptr<const Handle>>::failure(err));
             }
             for (auto& [_, pr] : results) {
                 pr.op_reg.unregister();
+                pr.lease.release();
                 api_private::FutureAccess::commit<Wrapped>(
                     pr.future, Result<std::shared_ptr<const Wrapped>>::failure(err));
             }
             for (auto& [_, pc] : cancels) {
                 pc.op_reg.unregister();
+                pc.lease.release();
                 api_private::FutureAccess::commit<CancelResp>(
                     pc.future, Result<std::shared_ptr<const CancelResp>>::failure(err));
             }

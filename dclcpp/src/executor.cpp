@@ -24,11 +24,75 @@ Result<void> ExecutorBacking::wake() noexcept {
     return Result<void>::success();
 }
 
+void ExecutorBacking::ProtocolWorkTicket::release() noexcept {
+    if (!active) return;
+    active = false;
+    if (auto e = exec.lock()) {
+        std::lock_guard<std::mutex> lock(e->mutex);
+        if (e->protocol_work_used > 0) --e->protocol_work_used;
+        if (kind == AdmissionLedger::WorkClass::Ordinary) {
+            if (e->ordinary_protocol_work_used > 0) --e->ordinary_protocol_work_used;
+        } else if (kind == AdmissionLedger::WorkClass::Cancel) {
+            if (e->cancel_protocol_work_used > 0) --e->cancel_protocol_work_used;
+        }
+    }
+    exec.reset();
+}
+
+Result<ExecutorBacking::ProtocolWorkTicket> ExecutorBacking::reserve_protocol_ticket(
+    AdmissionLedger::WorkClass kind) {
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (state == State::Stopping || state == State::Stopped) {
+            return Result<ProtocolWorkTicket>::failure(
+                Error(ErrorCode::InvalidState, "Executor is stopping or stopped"));
+        }
+        bool ok = protocol_work_used < options.max_protocol_work;
+        if (ok && kind == AdmissionLedger::WorkClass::Ordinary) {
+            ok = ordinary_protocol_work_used <
+                 (options.max_protocol_work - options.reserved_goal_cancel_work);
+        }
+        if (ok && kind != AdmissionLedger::WorkClass::Cancel) {
+            const std::size_t non_cancel_used = protocol_work_used - cancel_protocol_work_used;
+            ok = non_cancel_used < (options.max_protocol_work - options.reserved_cancel_work);
+        }
+        if (ok) {
+            ++protocol_work_used;
+            if (kind == AdmissionLedger::WorkClass::Ordinary) {
+                ++ordinary_protocol_work_used;
+            } else if (kind == AdmissionLedger::WorkClass::Cancel) {
+                ++cancel_protocol_work_used;
+            }
+            return Result<ProtocolWorkTicket>::success(
+                ProtocolWorkTicket(weak_from_this(), kind));
+        }
+    }
+    return Result<ProtocolWorkTicket>::failure(
+        Error(ErrorCode::ResourceExhausted, "Executor protocol work capacity exhausted"));
+}
+
 Result<void> ExecutorBacking::post(std::function<void()> work) {
     if (!work) {
         return Result<void>::failure(
             Error(ErrorCode::InvalidArgument, "Posted work must not be empty"));
     }
+    if (!context || context->is_shutdown()) {
+        return Result<void>::failure(Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    }
+    auto leased = context->ledger.reserve(1, 0, false);
+    if (!leased) {
+        return Result<void>::failure(std::move(leased.error()));
+    }
+    auto shared_lease = std::make_shared<AdmissionLedger::Lease>(std::move(leased.value()));
+    auto wrapped = [fn = std::move(work), shared_lease]() mutable {
+        struct Guard {
+            std::shared_ptr<AdmissionLedger::Lease> l;
+            ~Guard() noexcept {
+                if (l) l->release();
+            }
+        } g{std::move(shared_lease)};
+        fn();
+    };
     {
         std::lock_guard<std::mutex> lock(mutex);
         if (state == State::Stopping || state == State::Stopped ||
@@ -36,11 +100,7 @@ Result<void> ExecutorBacking::post(std::function<void()> work) {
             return Result<void>::failure(
                 Error(ErrorCode::InvalidState, "Executor is stopping or stopped"));
         }
-        if (user_queue.size() >= context->options.max_pending_operations) {
-            return Result<void>::failure(
-                Error(ErrorCode::ResourceExhausted, "Executor user work queue is full"));
-        }
-        user_queue.push_back(std::move(work));
+        user_queue.push_back(std::move(wrapped));
     }
     (void)wake();
     return Result<void>::success();
@@ -196,7 +256,15 @@ Result<void> ExecutorBacking::add_node(const std::shared_ptr<NodeBacking>& node)
     return Result<void>::success();
 }
 
-Result<void> ExecutorBacking::remove_node(const std::shared_ptr<NodeBacking>& node) {
+bool ExecutorBacking::is_node_attached_to_this(const std::shared_ptr<NodeBacking>& node) const noexcept {
+    if (!node) return false;
+    std::lock_guard<std::mutex> nlock(node->mutex);
+    auto cur = node->attached_executor.lock();
+    return cur.get() == this;
+}
+
+Result<void> ExecutorBacking::remove_node(
+    const std::shared_ptr<NodeBacking>& node, bool allow_busy) {
     if (!node) {
         return Result<void>::failure(Error(ErrorCode::InvalidArgument, "Node must not be null"));
     }
@@ -207,6 +275,11 @@ Result<void> ExecutorBacking::remove_node(const std::shared_ptr<NodeBacking>& no
         if (it == attached_nodes.end()) {
             return Result<void>::failure(
                 Error(ErrorCode::NotFound, "Node is not attached to this Executor"));
+        }
+        if (!allow_busy && node->active_work_count.load(std::memory_order_acquire) > 0) {
+            return Result<void>::failure(Error(
+                ErrorCode::Busy,
+                "Cannot remove Node while active pending operations remain on this attachment"));
         }
         attached_nodes.erase(it);
         std::lock_guard<std::mutex> nlock(node->mutex);

@@ -1,5 +1,7 @@
 #include "internal.hpp"
 
+#include <atomic>
+#include <csignal>
 #include <cstdlib>
 #include <fstream>
 #include <mutex>
@@ -86,10 +88,63 @@ dmw::ParameterValue parse_yaml_scalar(const std::string& raw) {
     return dmw::ParameterValue::make_string(raw);
 }
 
+std::atomic<std::sig_atomic_t> g_signal_shutdown_requested{0};
+
+extern "C" void dclcpp_default_signal_handler(int) noexcept {
+    g_signal_shutdown_requested.store(1, std::memory_order_relaxed);
+}
+
 struct GlobalAppState {
     std::mutex mutex;
     std::shared_ptr<Context> context;
     std::shared_ptr<SingleThreadedExecutor> executor;
+    bool sigint_owned{false};
+    bool sigterm_owned{false};
+    struct sigaction prev_sigint{};
+    struct sigaction prev_sigterm{};
+
+    void install_signal_handlers_locked() noexcept {
+        g_signal_shutdown_requested.store(0, std::memory_order_relaxed);
+        struct sigaction cur{};
+        if (::sigaction(SIGINT, nullptr, &cur) == 0 && cur.sa_handler == SIG_DFL) {
+            struct sigaction act{};
+            act.sa_handler = &dclcpp_default_signal_handler;
+            sigemptyset(&act.sa_mask);
+            act.sa_flags = 0;
+            if (::sigaction(SIGINT, &act, &prev_sigint) == 0) {
+                sigint_owned = true;
+            }
+        }
+        if (::sigaction(SIGTERM, nullptr, &cur) == 0 && cur.sa_handler == SIG_DFL) {
+            struct sigaction act{};
+            act.sa_handler = &dclcpp_default_signal_handler;
+            sigemptyset(&act.sa_mask);
+            act.sa_flags = 0;
+            if (::sigaction(SIGTERM, &act, &prev_sigterm) == 0) {
+                sigterm_owned = true;
+            }
+        }
+    }
+
+    void restore_signal_handlers_locked() noexcept {
+        if (sigint_owned) {
+            struct sigaction cur{};
+            if (::sigaction(SIGINT, nullptr, &cur) == 0 &&
+                cur.sa_handler == &dclcpp_default_signal_handler) {
+                (void)::sigaction(SIGINT, &prev_sigint, nullptr);
+            }
+            sigint_owned = false;
+        }
+        if (sigterm_owned) {
+            struct sigaction cur{};
+            if (::sigaction(SIGTERM, nullptr, &cur) == 0 &&
+                cur.sa_handler == &dclcpp_default_signal_handler) {
+                (void)::sigaction(SIGTERM, &prev_sigterm, nullptr);
+            }
+            sigterm_owned = false;
+        }
+        g_signal_shutdown_requested.store(0, std::memory_order_relaxed);
+    }
 };
 
 GlobalAppState& app_state() {
@@ -239,12 +294,22 @@ Result<void> init(int argc, char* const* argv, const ContextOptions& options) {
         (void)ctx.value()->shutdown();
         return Result<void>::failure(std::move(exec.error()));
     }
+    s.install_signal_handlers_locked();
     s.context = std::move(ctx.value());
     s.executor = std::move(exec.value());
     return Result<void>::success();
 }
 
 Result<std::shared_ptr<Node>> create_node(std::string_view name, const NodeOptions& options) {
+    if (name.empty()) {
+        return Result<std::shared_ptr<Node>>::failure(
+            Error(ErrorCode::InvalidName, "Node name must not be empty"));
+    }
+    if (!options.runtime.node_name.empty() && options.runtime.node_name != name) {
+        return Result<std::shared_ptr<Node>>::failure(Error(
+            ErrorCode::InvalidArgument,
+            "Conflicting node_name between create_node(name, options) and options.runtime.node_name"));
+    }
     std::shared_ptr<Context> ctx;
     std::shared_ptr<SingleThreadedExecutor> exec;
     {
@@ -270,6 +335,9 @@ Result<std::shared_ptr<Node>> create_node(std::string_view name, const NodeOptio
 }
 
 bool ok() noexcept {
+    if (g_signal_shutdown_requested.load(std::memory_order_relaxed) != 0) {
+        return false;
+    }
     auto& s = app_state();
     std::lock_guard<std::mutex> lock(s.mutex);
     return s.context && !s.context->is_shutdown();
@@ -302,19 +370,31 @@ Result<std::shared_ptr<SingleThreadedExecutor>> get_or_create_app_executor(
     }
     auto added = exec->add_node(node);
     if (!added) {
-        // Already attached to the default executor is expected (create_node auto-attaches).
-        // Distinguish "attached to THIS executor" vs "attached to a DIFFERENT executor".
+        // Already attached to THIS default executor is expected (create_node auto-attaches).
+        // Reject Nodes attached to any other Executor or Context!
         bool already_on_default = false;
         if (added.error().code() == ErrorCode::Busy) {
-            std::lock_guard<std::mutex> lock(nb->mutex);
-            if (auto cur = nb->attached_executor.lock()) {
-                // Verify by checking whether add_node returned Busy because it's already ours:
-                // We can check attached_nodes membership on exec cleanly by checking node's context.
-                already_on_default = (cur->context == nb->context);
+            auto default_ctx = ContextAccess::get(*ctx);
+            if (default_ctx && nb->context.get() == default_ctx.get()) {
+                // Verify exact executor pointer match (not merely same Context).
+                std::shared_ptr<ExecutorBacking> attached;
+                {
+                    std::lock_guard<std::mutex> lock(nb->mutex);
+                    attached = nb->attached_executor.lock();
+                }
+                if (attached) {
+                    // Check whether attached executor is the default executor by inspecting
+                    // Context::executors or testing exact identity via ExecutorAccess.
+                    auto [probe_fut, probe_st] = api_private::FutureAccess::create_void();
+                    (void)api_private::bind_future_to_executor(*exec, probe_st);
+                    already_on_default = (probe_st->executor_backing().lock().get() == attached.get());
+                }
             }
         }
         if (!already_on_default) {
-            return Result<std::shared_ptr<SingleThreadedExecutor>>::failure(std::move(added.error()));
+            return Result<std::shared_ptr<SingleThreadedExecutor>>::failure(
+                Error(ErrorCode::InvalidArgument,
+                      "Node does not belong to the global default Context/Executor"));
         }
     }
     return Result<std::shared_ptr<SingleThreadedExecutor>>::success(std::move(exec));
@@ -325,10 +405,39 @@ Result<std::shared_ptr<SingleThreadedExecutor>> get_or_create_app_executor(
 Result<void> spin(const std::shared_ptr<Node>& node) {
     auto exec = get_or_create_app_executor(node);
     if (!exec) return Result<void>::failure(std::move(exec.error()));
-    return exec.value()->spin();
+    const auto slice = WaitTimeout::finite(std::chrono::milliseconds(100)).value();
+    while (true) {
+        if (g_signal_shutdown_requested.load(std::memory_order_relaxed) != 0) {
+            std::shared_ptr<Context> ctx;
+            {
+                auto& s = app_state();
+                std::lock_guard<std::mutex> lock(s.mutex);
+                ctx = s.context;
+            }
+            if (ctx) (void)ctx->request_shutdown();
+            return Result<void>::success();
+        }
+        auto r = exec.value()->spin_once(slice);
+        if (!r) {
+            const auto code = r.error().code();
+            if (code == ErrorCode::Interrupted || code == ErrorCode::ContextShutdown) {
+                return Result<void>::success();
+            }
+            return Result<void>::failure(std::move(r.error()));
+        }
+    }
 }
 
 Result<bool> spin_once(const std::shared_ptr<Node>& node, WaitTimeout timeout) {
+    if (g_signal_shutdown_requested.load(std::memory_order_relaxed) != 0) {
+        std::shared_ptr<Context> ctx;
+        {
+            auto& s = app_state();
+            std::lock_guard<std::mutex> lock(s.mutex);
+            ctx = s.context;
+        }
+        if (ctx) (void)ctx->request_shutdown();
+    }
     auto exec = get_or_create_app_executor(node);
     if (!exec) return Result<bool>::failure(std::move(exec.error()));
     return exec.value()->spin_once(timeout);
@@ -352,6 +461,7 @@ Result<void> shutdown(WaitTimeout timeout) {
         if (s.context == ctx) {
             s.executor.reset();
             s.context.reset();
+            s.restore_signal_handlers_locked();
         }
     }
     return r;

@@ -252,6 +252,72 @@ private:
     }
 };
 
+struct GoalStorageLedger {
+    std::mutex mutex;
+    std::size_t max_context_bytes{0};
+    std::size_t max_per_server_bytes{0};
+    std::size_t context_used_bytes{0};
+    std::map<std::uint64_t, std::size_t> server_used_bytes;
+
+    GoalStorageLedger(std::size_t ctx_max, std::size_t srv_max)
+    : max_context_bytes(ctx_max), max_per_server_bytes(srv_max) {}
+
+    struct Lease {
+        GoalStorageLedger* ledger{nullptr};
+        std::uint64_t server_id{0};
+        std::size_t bytes{0};
+
+        Lease() noexcept = default;
+        Lease(GoalStorageLedger* l, std::uint64_t sid, std::size_t b) noexcept
+        : ledger(l), server_id(sid), bytes(b) {}
+        ~Lease() noexcept { release(); }
+        Lease(const Lease&) = delete;
+        Lease& operator=(const Lease&) = delete;
+        Lease(Lease&& other) noexcept
+        : ledger(std::exchange(other.ledger, nullptr)),
+          server_id(std::exchange(other.server_id, 0)),
+          bytes(std::exchange(other.bytes, 0)) {}
+        Lease& operator=(Lease&& other) noexcept {
+            if (this != &other) {
+                release();
+                ledger = std::exchange(other.ledger, nullptr);
+                server_id = std::exchange(other.server_id, 0);
+                bytes = std::exchange(other.bytes, 0);
+            }
+            return *this;
+        }
+        void release() noexcept {
+            if (!ledger) return;
+            std::lock_guard<std::mutex> lock(ledger->mutex);
+            ledger->context_used_bytes -= bytes;
+            auto it = ledger->server_used_bytes.find(server_id);
+            if (it != ledger->server_used_bytes.end()) {
+                it->second -= bytes;
+                if (it->second == 0) ledger->server_used_bytes.erase(it);
+            }
+            ledger = nullptr;
+            server_id = 0;
+            bytes = 0;
+        }
+    };
+
+    Result<Lease> reserve(std::uint64_t server_id, std::size_t bytes) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            const std::size_t srv_used = server_used_bytes[server_id];
+            if (bytes <= max_context_bytes - context_used_bytes &&
+                bytes <= max_per_server_bytes - srv_used) {
+                context_used_bytes += bytes;
+                server_used_bytes[server_id] = srv_used + bytes;
+                return Result<Lease>::success(Lease(this, server_id, bytes));
+            }
+            if (srv_used == 0) server_used_bytes.erase(server_id);
+        }
+        return Result<Lease>::failure(
+            Error(ErrorCode::ResourceExhausted, "ActionServer goal storage budget exhausted"));
+    }
+};
+
 enum class EntityLifecycle { Open, Closing, Closed, FaultRetained };
 
 struct WaitableBinding {
@@ -312,6 +378,7 @@ struct Context::Backing : std::enable_shared_from_this<ContextBacking> {
     ContextOptions options;
     std::unique_ptr<dmw::Context> dmw_context;
     AdmissionLedger ledger;
+    GoalStorageLedger goal_storage;
 
     mutable std::mutex mutex;
     std::condition_variable cv;
@@ -323,7 +390,10 @@ struct Context::Backing : std::enable_shared_from_this<ContextBacking> {
     std::vector<std::weak_ptr<ExecutorBacking>> executors;
 
     Backing(ContextOptions opts, std::unique_ptr<dmw::Context> ctx)
-    : options(std::move(opts)), dmw_context(std::move(ctx)), ledger(options) {}
+    : options(std::move(opts)),
+      dmw_context(std::move(ctx)),
+      ledger(options),
+      goal_storage(options.max_goal_storage_bytes, options.max_goal_storage_bytes_per_server) {}
 
     ~Backing() noexcept;
 
@@ -348,6 +418,7 @@ struct NodeBacking : std::enable_shared_from_this<NodeBacking> {
     mutable std::mutex mutex;
     std::weak_ptr<ExecutorBacking> attached_executor;
     std::uint64_t attachment_generation{0};
+    std::atomic<std::size_t> active_work_count{0};
     std::vector<std::shared_ptr<WaitableBinding>> waitables;
     std::vector<std::weak_ptr<EntityBacking>> child_entities;
 
@@ -401,6 +472,36 @@ struct ExecutorBacking : std::enable_shared_from_this<ExecutorBacking> {
     bool spin_claimed{false};
     std::thread::id owner_thread{};
     std::size_t reserved_cancel_servers{0};
+    std::size_t protocol_work_used{0};
+    std::size_t ordinary_protocol_work_used{0};
+    std::size_t cancel_protocol_work_used{0};
+
+    struct ProtocolWorkTicket {
+        std::weak_ptr<ExecutorBacking> exec;
+        AdmissionLedger::WorkClass kind{AdmissionLedger::WorkClass::Ordinary};
+        bool active{false};
+
+        ProtocolWorkTicket() noexcept = default;
+        ProtocolWorkTicket(std::weak_ptr<ExecutorBacking> e, AdmissionLedger::WorkClass k) noexcept
+        : exec(std::move(e)), kind(k), active(true) {}
+        ~ProtocolWorkTicket() noexcept { release(); }
+        ProtocolWorkTicket(const ProtocolWorkTicket&) = delete;
+        ProtocolWorkTicket& operator=(const ProtocolWorkTicket&) = delete;
+        ProtocolWorkTicket(ProtocolWorkTicket&& other) noexcept
+        : exec(std::move(other.exec)), kind(other.kind), active(std::exchange(other.active, false)) {}
+        ProtocolWorkTicket& operator=(ProtocolWorkTicket&& other) noexcept {
+            if (this != &other) {
+                release();
+                exec = std::move(other.exec);
+                kind = other.kind;
+                active = std::exchange(other.active, false);
+            }
+            return *this;
+        }
+        void release() noexcept;
+    };
+
+    Result<ProtocolWorkTicket> reserve_protocol_ticket(AdmissionLedger::WorkClass kind);
 
     std::vector<std::shared_ptr<NodeBacking>> attached_nodes;
     std::map<std::uint64_t, RegisteredWaitable> registered_waitables;
@@ -428,7 +529,8 @@ struct ExecutorBacking : std::enable_shared_from_this<ExecutorBacking> {
     ~ExecutorBacking() noexcept;
 
     Result<void> add_node(const std::shared_ptr<NodeBacking>& node);
-    Result<void> remove_node(const std::shared_ptr<NodeBacking>& node);
+    Result<void> remove_node(const std::shared_ptr<NodeBacking>& node, bool allow_busy = false);
+    bool is_node_attached_to_this(const std::shared_ptr<NodeBacking>& node) const noexcept;
     void attach_waitable_from_node(
         const std::shared_ptr<NodeBacking>& node,
         const std::shared_ptr<WaitableBinding>& binding);

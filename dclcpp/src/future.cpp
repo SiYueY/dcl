@@ -147,6 +147,28 @@ Result<void> FutureStateBase::add_done_callback(std::function<void()> callback) 
         return Result<void>::failure(
             Error(ErrorCode::InvalidArgument, "Done callback must not be empty"));
     }
+    std::shared_ptr<ContextBacking> ctx;
+    {
+        std::lock_guard<std::mutex> lock(impl->mutex);
+        ctx = std::static_pointer_cast<ContextBacking>(impl->context_backing.lock());
+    }
+    std::shared_ptr<AdmissionLedger::Lease> cb_lease;
+    if (ctx) {
+        auto leased = ctx->ledger.reserve(1, 0, false);
+        if (!leased) {
+            return Result<void>::failure(std::move(leased.error()));
+        }
+        cb_lease = std::make_shared<AdmissionLedger::Lease>(std::move(leased.value()));
+    }
+    auto wrapped_cb = [cb = std::move(callback), cb_lease]() mutable {
+        struct Guard {
+            std::shared_ptr<AdmissionLedger::Lease> l;
+            ~Guard() noexcept {
+                if (l) l->release();
+            }
+        } g{std::move(cb_lease)};
+        cb();
+    };
     std::function<Result<void>(std::function<void()>)> post;
     bool already_terminal = false;
     {
@@ -159,7 +181,7 @@ Result<void> FutureStateBase::add_done_callback(std::function<void()> callback) 
                 return Result<void>::failure(
                     Error(ErrorCode::ResourceExhausted, "Per-Future callback limit (64) exceeded"));
             }
-            impl->callbacks.push_back(std::move(callback));
+            impl->callbacks.push_back(std::move(wrapped_cb));
             return Result<void>::success();
         }
     }
@@ -168,7 +190,7 @@ Result<void> FutureStateBase::add_done_callback(std::function<void()> callback) 
             return Result<void>::failure(
                 Error(ErrorCode::InvalidState, "Future owner is unavailable for done callback"));
         }
-        auto r = post(std::move(callback));
+        auto r = post(std::move(wrapped_cb));
         if (!r) {
             return Result<void>::failure(Error(
                 ErrorCode::InvalidState, "Future owner stopped; cannot schedule done callback"));

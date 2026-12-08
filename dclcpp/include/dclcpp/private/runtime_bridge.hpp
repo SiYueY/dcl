@@ -233,9 +233,31 @@ public:
 
 private:
     std::weak_ptr<void> exec_backing_;
+    std::weak_ptr<void> node_backing_;
     std::uint64_t stop_hook_id_{0};
     std::uint64_t deadline_seq_{0};
+    bool counts_active_work_{false};
     friend struct ActionNativeGuardAccess;
+};
+
+class DCLCPP_PUBLIC GoalStorageLeaseHandle {
+public:
+    GoalStorageLeaseHandle() noexcept = default;
+    ~GoalStorageLeaseHandle() noexcept;
+    GoalStorageLeaseHandle(const GoalStorageLeaseHandle&) = delete;
+    GoalStorageLeaseHandle& operator=(const GoalStorageLeaseHandle&) = delete;
+    GoalStorageLeaseHandle(GoalStorageLeaseHandle&& other) noexcept;
+    GoalStorageLeaseHandle& operator=(GoalStorageLeaseHandle&& other) noexcept;
+
+    explicit operator bool() const noexcept { return active_; }
+    void release() noexcept;
+
+private:
+    std::shared_ptr<void> context_backing_;
+    std::uint64_t server_id_{0};
+    std::size_t bytes_{0};
+    bool active_{false};
+    friend struct GoalStorageLeaseAccess;
 };
 
 DCLCPP_PUBLIC Result<std::shared_ptr<void>> node_create_action_client_backing(
@@ -245,6 +267,11 @@ DCLCPP_PUBLIC Result<std::shared_ptr<void>> node_create_action_client_backing(
     std::function<void(Error)> on_close_fail_pending);
 DCLCPP_PUBLIC Result<bool> action_client_wait_for_server(const Entity& entity, WaitTimeout timeout);
 DCLCPP_PUBLIC Result<void> action_client_check_admissible(const Entity& entity);
+DCLCPP_PUBLIC Result<AdmissionLeaseHandle> action_client_admit_op(
+    const Entity& entity, std::size_t measured_request_bytes, bool is_control,
+    std::size_t current_pending_count);
+DCLCPP_PUBLIC std::size_t action_client_response_backing_bytes(
+    const Entity& entity, bool is_control) noexcept;
 DCLCPP_PUBLIC Result<ActionClientNativeGuard> action_client_acquire_native(const Entity& entity);
 DCLCPP_PUBLIC Result<ExecutorOpRegistration> action_client_prepare_op(
     const Entity& entity,
@@ -259,6 +286,8 @@ DCLCPP_PUBLIC Result<std::shared_ptr<void>> node_create_action_server_backing(
     std::function<void(dmw::ActionServer&)> dispatch_fn,
     std::function<void(dmw::ActionServer&)> on_close_cleanup);
 DCLCPP_PUBLIC Result<ActionServerNativeGuard> action_server_acquire_native(const Entity& entity);
+DCLCPP_PUBLIC Result<GoalStorageLeaseHandle> action_server_reserve_goal_storage(
+    const Entity& entity, std::size_t bytes);
 DCLCPP_PUBLIC bool entity_is_on_owner_thread(const Entity& entity) noexcept;
 DCLCPP_PUBLIC Result<void> entity_post_to_owner(
     const Entity& entity, std::function<void()> work);

@@ -237,7 +237,6 @@ Result<std::shared_ptr<Node>> Context::create_node(const NodeOptions& options) {
             nb->parameter_event_publish_fn = nullptr;
             owned_ext.swap(nb->owned_extension_entities);
         }
-        if (exec) (void)exec->remove_node(nb);
         for (auto it = owned_ext.rbegin(); it != owned_ext.rend(); ++it) {
             if (*it) (void)(*it)->close();
         }
@@ -245,6 +244,7 @@ Result<std::shared_ptr<Node>> Context::create_node(const NodeOptions& options) {
         for (auto it = children.rbegin(); it != children.rend(); ++it) {
             (void)(*it)->close();
         }
+        if (exec) (void)exec->remove_node(nb, true);
         if (nb->default_clock) (void)nb->default_clock->close();
         nb->dmw_node.reset();
     };

@@ -1136,6 +1136,15 @@ Result<std::shared_ptr<AsyncParametersClient>> AsyncParametersClient::create(
         return Result<std::shared_ptr<AsyncParametersClient>>::failure(
             Error(ErrorCode::InvalidArgument, "Valid open Node is required"));
     }
+    auto node_backing = NodeAccess::backing(*node);
+    if (!node_backing || !node_backing->context) {
+        return Result<std::shared_ptr<AsyncParametersClient>>::failure(
+            Error(ErrorCode::ParentDestroyed, "Node is closed"));
+    }
+    if (node_backing->context->options.runtime.runtime_mode == RuntimeMode::DDS) {
+        return Result<std::shared_ptr<AsyncParametersClient>>::failure(
+            Error(ErrorCode::Unsupported, "AsyncParametersClient is unsupported in DDS mode"));
+    }
     if (remote_node_name.empty()) {
         return Result<std::shared_ptr<AsyncParametersClient>>::failure(
             Error(ErrorCode::InvalidName, "remote_node_name must not be empty"));
@@ -1674,13 +1683,73 @@ struct ActionNativeGuardAccess {
     }
 
     static ExecutorOpRegistration make_op_reg(
-        std::weak_ptr<ExecutorBacking> exec, std::uint64_t stop_hook_id) noexcept {
+        std::weak_ptr<ExecutorBacking> exec, std::uint64_t stop_hook_id,
+        const std::shared_ptr<NodeBacking>& node = nullptr) noexcept {
         ExecutorOpRegistration reg;
         reg.exec_backing_ = std::move(exec);
         reg.stop_hook_id_ = stop_hook_id;
+        if (node) {
+            node->active_work_count.fetch_add(1, std::memory_order_acq_rel);
+            reg.node_backing_ = node;
+            reg.counts_active_work_ = true;
+        }
         return reg;
     }
 };
+
+struct GoalStorageLeaseAccess {
+    static GoalStorageLeaseHandle from_lease(
+        std::shared_ptr<ContextBacking> ctx, GoalStorageLedger::Lease lease) noexcept {
+        GoalStorageLeaseHandle h;
+        if (ctx && lease.ledger != nullptr) {
+            h.context_backing_ = std::move(ctx);
+            h.server_id_ = std::exchange(lease.server_id, 0);
+            h.bytes_ = std::exchange(lease.bytes, 0);
+            h.active_ = true;
+            lease.ledger = nullptr;
+        }
+        return h;
+    }
+};
+
+GoalStorageLeaseHandle::~GoalStorageLeaseHandle() noexcept {
+    release();
+}
+
+GoalStorageLeaseHandle::GoalStorageLeaseHandle(GoalStorageLeaseHandle&& other) noexcept
+: context_backing_(std::move(other.context_backing_)),
+  server_id_(std::exchange(other.server_id_, 0)),
+  bytes_(std::exchange(other.bytes_, 0)),
+  active_(std::exchange(other.active_, false)) {}
+
+GoalStorageLeaseHandle& GoalStorageLeaseHandle::operator=(
+    GoalStorageLeaseHandle&& other) noexcept {
+    if (this != &other) {
+        release();
+        context_backing_ = std::move(other.context_backing_);
+        server_id_ = std::exchange(other.server_id_, 0);
+        bytes_ = std::exchange(other.bytes_, 0);
+        active_ = std::exchange(other.active_, false);
+    }
+    return *this;
+}
+
+void GoalStorageLeaseHandle::release() noexcept {
+    if (!active_ || !context_backing_) {
+        context_backing_.reset();
+        active_ = false;
+        server_id_ = 0;
+        bytes_ = 0;
+        return;
+    }
+    std::shared_ptr<void> owned = std::move(context_backing_);
+    auto ctx = std::static_pointer_cast<ContextBacking>(owned);
+    const auto sid = std::exchange(server_id_, 0);
+    const auto b = std::exchange(bytes_, 0);
+    active_ = false;
+    GoalStorageLedger::Lease l(&ctx->goal_storage, sid, b);
+    l.release();
+}
 
 Result<std::shared_ptr<void>> node_create_publisher_backing(
     Node& node, const dmw::MessageType& type, std::string_view topic, const Qos& qos) {
@@ -2192,7 +2261,7 @@ Result<void> client_send_async_raw(
     if (!hook_id) {
         return Result<void>::failure(std::move(hook_id.error()));
     }
-    auto op_reg = ActionNativeGuardAccess::make_op_reg(exec, hook_id.value());
+    auto op_reg = ActionNativeGuardAccess::make_op_reg(exec, hook_id.value(), p->node);
 
     future_state->set_owner(
         p->node->context, exec,
@@ -2341,7 +2410,14 @@ Result<std::shared_ptr<void>> node_create_service_backing(
     wb->dispatch_fn = [p, fn = std::move(dispatch_fn)]() {
         auto guard = acquire_service_guard(p);
         if (!guard || !fn || !p->node || !p->node->context) return;
-        // Reserve 1 op + max_sample_bytes before destructive take; backpressure if full.
+        // Jointly reserve Executor ordinary protocol ticket + Context ordinary receive storage.
+        auto exec = attached_executor_of(p->node);
+        std::optional<ExecutorBacking::ProtocolWorkTicket> ticket;
+        if (exec) {
+            auto t = exec->reserve_protocol_ticket(AdmissionLedger::WorkClass::Ordinary);
+            if (!t) return;
+            ticket.emplace(std::move(t.value()));
+        }
         auto lease = p->node->context->ledger.reserve(
             1, p->node->context->options.max_sample_bytes, false);
         if (!lease) return;
@@ -2547,16 +2623,20 @@ ExecutorOpRegistration::~ExecutorOpRegistration() noexcept {
 
 ExecutorOpRegistration::ExecutorOpRegistration(ExecutorOpRegistration&& other) noexcept
 : exec_backing_(std::move(other.exec_backing_)),
+  node_backing_(std::move(other.node_backing_)),
   stop_hook_id_(std::exchange(other.stop_hook_id_, 0)),
-  deadline_seq_(std::exchange(other.deadline_seq_, 0)) {}
+  deadline_seq_(std::exchange(other.deadline_seq_, 0)),
+  counts_active_work_(std::exchange(other.counts_active_work_, false)) {}
 
 ExecutorOpRegistration& ExecutorOpRegistration::operator=(
     ExecutorOpRegistration&& other) noexcept {
     if (this != &other) {
         unregister();
         exec_backing_ = std::move(other.exec_backing_);
+        node_backing_ = std::move(other.node_backing_);
         stop_hook_id_ = std::exchange(other.stop_hook_id_, 0);
         deadline_seq_ = std::exchange(other.deadline_seq_, 0);
+        counts_active_work_ = std::exchange(other.counts_active_work_, false);
     }
     return *this;
 }
@@ -2585,6 +2665,13 @@ void ExecutorOpRegistration::wake() noexcept {
 void ExecutorOpRegistration::unregister() noexcept {
     const auto hook_id = std::exchange(stop_hook_id_, 0);
     const auto deadline_seq = std::exchange(deadline_seq_, 0);
+    const bool dec_work = std::exchange(counts_active_work_, false);
+    if (dec_work) {
+        if (auto nb = std::static_pointer_cast<NodeBacking>(node_backing_.lock())) {
+            nb->active_work_count.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
+    node_backing_.reset();
     if (hook_id == 0 && deadline_seq == 0) {
         exec_backing_.reset();
         return;
@@ -2742,6 +2829,70 @@ Result<void> action_client_check_admissible(const Entity& entity) {
     return Result<void>::success();
 }
 
+Result<AdmissionLeaseHandle> action_client_admit_op(
+    const Entity& entity, std::size_t measured_request_bytes, bool is_control,
+    std::size_t current_pending_count) {
+    auto eb = EntityAccess::get(entity);
+    if (!eb) {
+        return Result<AdmissionLeaseHandle>::failure(
+            Error(ErrorCode::ParentDestroyed, "ActionClient is closed"));
+    }
+    auto p = std::static_pointer_cast<ActionClientPayload>(eb->payload);
+    if (!p || !p->node || !p->node->context) {
+        return Result<AdmissionLeaseHandle>::failure(
+            Error(ErrorCode::ParentDestroyed, "ActionClient is closed"));
+    }
+    if (p->node->context->is_shutdown()) {
+        return Result<AdmissionLeaseHandle>::failure(
+            Error(ErrorCode::ContextShutdown, "Context is shut down"));
+    }
+    {
+        std::lock_guard<std::mutex> lock(p->native_mutex);
+        if (p->closing || !p->dmw_client) {
+            return Result<AdmissionLeaseHandle>::failure(
+                Error(ErrorCode::ParentDestroyed, "ActionClient is closed"));
+        }
+    }
+    auto exec = attached_executor_of(p->node);
+    if (!exec) {
+        return Result<AdmissionLeaseHandle>::failure(
+            Error(ErrorCode::InvalidState, "Node must be attached to an active Executor"));
+    }
+    if (!exec->is_accepting_work()) {
+        if (p->node->context->is_shutdown()) {
+            return Result<AdmissionLeaseHandle>::failure(
+                Error(ErrorCode::ContextShutdown, "Context is shut down"));
+        }
+        return Result<AdmissionLeaseHandle>::failure(
+            Error(ErrorCode::InvalidState, "Executor is stopping or stopped"));
+    }
+    if (!is_control &&
+        current_pending_count >= p->node->context->options.max_pending_operations_per_entity) {
+        return Result<AdmissionLeaseHandle>::failure(
+            Error(ErrorCode::ResourceExhausted, "ActionClient per-entity pending limit reached"));
+    }
+    const std::size_t resp_backing = is_control
+        ? p->node->context->options.max_control_sample_bytes
+        : p->node->context->options.max_sample_bytes;
+    auto lease = p->node->context->ledger.reserve_pair(
+        1, measured_request_bytes, resp_backing, is_control);
+    if (!lease) {
+        return Result<AdmissionLeaseHandle>::failure(std::move(lease.error()));
+    }
+    return Result<AdmissionLeaseHandle>::success(
+        AdmissionLeaseAccess::from_lease(p->node->context, std::move(lease.value())));
+}
+
+std::size_t action_client_response_backing_bytes(
+    const Entity& entity, bool is_control) noexcept {
+    auto eb = EntityAccess::get(entity);
+    if (!eb || !eb->payload) return 0;
+    auto p = std::static_pointer_cast<ActionClientPayload>(eb->payload);
+    if (!p || !p->node || !p->node->context) return 0;
+    return is_control ? p->node->context->options.max_control_sample_bytes
+                      : p->node->context->options.max_sample_bytes;
+}
+
 Result<ActionClientNativeGuard> action_client_acquire_native(const Entity& entity) {
     auto eb = EntityAccess::get(entity);
     if (!eb) {
@@ -2801,7 +2952,7 @@ Result<ExecutorOpRegistration> action_client_prepare_op(
         },
         std::move(on_cancel));
     return Result<ExecutorOpRegistration>::success(
-        ActionNativeGuardAccess::make_op_reg(exec, hook_id.value()));
+        ActionNativeGuardAccess::make_op_reg(exec, hook_id.value(), p->node));
 }
 
 void entity_wake_executor(const Entity& entity) noexcept {
@@ -2821,6 +2972,16 @@ Result<std::shared_ptr<void>> node_create_action_server_backing(
     if (!nb || node.is_closed() || !nb->dmw_node || !nb->context) {
         return Result<std::shared_ptr<void>>::failure(
             Error(ErrorCode::ParentDestroyed, "Node is closed"));
+    }
+    // Validate worst-case Cancel/Status envelope for max_goal_records against
+    // max_control_sample_bytes before reserving native or ledger resources (DCLCPP §3.4).
+    constexpr std::size_t kWorstCaseGoalRecordEnvelopeBytes = 32;
+    const std::size_t max_ctrl = nb->context->options.max_control_sample_bytes;
+    if (options.max_goal_records == 0 ||
+        options.max_goal_records > max_ctrl / kWorstCaseGoalRecordEnvelopeBytes) {
+        return Result<std::shared_ptr<void>>::failure(Error(
+            ErrorCode::InvalidArgument,
+            "ActionServer max_goal_records worst-case Cancel/Status envelope exceeds max_control_sample_bytes"));
     }
     auto cancel_lease = nb->context->ledger.reserve_cancel_server_slot();
     if (!cancel_lease) {
@@ -2903,6 +3064,26 @@ Result<ActionServerNativeGuard> action_server_acquire_native(const Entity& entit
     }
     auto p = std::static_pointer_cast<ActionServerPayload>(eb->payload);
     return acquire_action_server_guard(p);
+}
+
+Result<GoalStorageLeaseHandle> action_server_reserve_goal_storage(
+    const Entity& entity, std::size_t bytes) {
+    auto eb = EntityAccess::get(entity);
+    if (!eb) {
+        return Result<GoalStorageLeaseHandle>::failure(
+            Error(ErrorCode::ParentDestroyed, "ActionServer is closed"));
+    }
+    auto p = std::static_pointer_cast<ActionServerPayload>(eb->payload);
+    if (!p || !p->node || !p->node->context) {
+        return Result<GoalStorageLeaseHandle>::failure(
+            Error(ErrorCode::ParentDestroyed, "ActionServer is closed"));
+    }
+    auto lease = p->node->context->goal_storage.reserve(p->binding_id, bytes);
+    if (!lease) {
+        return Result<GoalStorageLeaseHandle>::failure(std::move(lease.error()));
+    }
+    return Result<GoalStorageLeaseHandle>::success(
+        GoalStorageLeaseAccess::from_lease(p->node->context, std::move(lease.value())));
 }
 
 bool entity_is_on_owner_thread(const Entity& entity) noexcept {

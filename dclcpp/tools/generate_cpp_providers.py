@@ -423,6 +423,9 @@ struct ServiceTypeSupport<{typ}> {{
         stem = snake(nt.name)
         typ = cpp_key(nt)
         fn = sym_name(nt)
+        goal_fn = sym_name(act.goal.structure.namespaced_type)
+        res_fn = sym_name(act.result.structure.namespaced_type)
+        fb_fn = sym_name(act.feedback.structure.namespaced_type)
         hdr_rel = f"{package.name}_dcl/{group}/{stem}.hpp"
         hdr_path = destination / "include" / hdr_rel
         hdr_path.parent.mkdir(parents=True, exist_ok=True)
@@ -431,6 +434,7 @@ struct ServiceTypeSupport<{typ}> {{
             f"""#pragma once
 // Generated DCLCPP C++ action provider header (ZERO Fast DDS includes).
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 #include <action_msgs/msg/goal_status.hpp>
@@ -445,6 +449,12 @@ struct ServiceTypeSupport<{typ}> {{
 #include <dmw/clock.hpp>
 
 namespace {ns_detail} {{
+{export_macro} dclcpp::Result<dmw::MessageType> {goal_fn}_type();
+{export_macro} dclcpp::Result<std::size_t> {goal_fn}_measure(const {typ}::Goal& msg);
+{export_macro} dclcpp::Result<dmw::MessageType> {res_fn}_type();
+{export_macro} dclcpp::Result<std::size_t> {res_fn}_measure(const {typ}::Result& msg);
+{export_macro} dclcpp::Result<dmw::MessageType> {fb_fn}_type();
+{export_macro} dclcpp::Result<std::size_t> {fb_fn}_measure(const {typ}::Feedback& msg);
 {export_macro} dclcpp::Result<dmw::ActionType> {fn}_type();
 inline builtin_interfaces::msg::Time {fn}_ns_to_time(std::int64_t ns) {{
     builtin_interfaces::msg::Time t{{}};
@@ -455,6 +465,21 @@ inline builtin_interfaces::msg::Time {fn}_ns_to_time(std::int64_t ns) {{
 }}  // namespace {ns_detail}
 
 namespace dclcpp {{
+template <>
+struct MessageTypeSupport<{typ}::Goal> {{
+    static Result<dmw::MessageType> type() {{ return {ns_detail}::{goal_fn}_type(); }}
+    static Result<std::size_t> measure(const {typ}::Goal& msg) {{ return {ns_detail}::{goal_fn}_measure(msg); }}
+}};
+template <>
+struct MessageTypeSupport<{typ}::Result> {{
+    static Result<dmw::MessageType> type() {{ return {ns_detail}::{res_fn}_type(); }}
+    static Result<std::size_t> measure(const {typ}::Result& msg) {{ return {ns_detail}::{res_fn}_measure(msg); }}
+}};
+template <>
+struct MessageTypeSupport<{typ}::Feedback> {{
+    static Result<dmw::MessageType> type() {{ return {ns_detail}::{fb_fn}_type(); }}
+    static Result<std::size_t> measure(const {typ}::Feedback& msg) {{ return {ns_detail}::{fb_fn}_measure(msg); }}
+}};
 template <>
 struct ActionTypeSupport<{typ}> {{
     using Action = {typ};

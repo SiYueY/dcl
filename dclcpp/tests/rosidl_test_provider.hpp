@@ -575,6 +575,41 @@ struct ServiceTypeSupport<example_interfaces::srv::AddTwoInts> {
 };
 
 template <>
+struct MessageTypeSupport<example_interfaces::action::Fibonacci::Goal> {
+    static Result<dmw::MessageType> type() {
+        return Result<dmw::MessageType>::failure(
+            dmw::Error{dmw::ErrorCode::Unsupported, "Fibonacci::Goal standalone MessageType not used in test"});
+    }
+    static Result<std::size_t> measure(const example_interfaces::action::Fibonacci::Goal& msg) {
+        return Result<std::size_t>::success(sizeof(msg));
+    }
+};
+
+template <>
+struct MessageTypeSupport<example_interfaces::action::Fibonacci::Result> {
+    static Result<dmw::MessageType> type() {
+        return Result<dmw::MessageType>::failure(
+            dmw::Error{dmw::ErrorCode::Unsupported, "Fibonacci::Result standalone MessageType not used in test"});
+    }
+    static Result<std::size_t> measure(const example_interfaces::action::Fibonacci::Result& msg) {
+        return Result<std::size_t>::success(
+            sizeof(msg) + msg.sequence.size() * sizeof(std::int32_t));
+    }
+};
+
+template <>
+struct MessageTypeSupport<example_interfaces::action::Fibonacci::Feedback> {
+    static Result<dmw::MessageType> type() {
+        return Result<dmw::MessageType>::failure(
+            dmw::Error{dmw::ErrorCode::Unsupported, "Fibonacci::Feedback standalone MessageType not used in test"});
+    }
+    static Result<std::size_t> measure(const example_interfaces::action::Fibonacci::Feedback& msg) {
+        return Result<std::size_t>::success(
+            sizeof(msg) + msg.sequence.size() * sizeof(std::int32_t));
+    }
+};
+
+template <>
 struct ActionTypeSupport<example_interfaces::action::Fibonacci> {
     using Action = example_interfaces::action::Fibonacci;
     using SendGoalRequest = Action::Impl::SendGoalService::Request;
