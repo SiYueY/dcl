@@ -10,7 +10,7 @@ import pytest
 from example_interfaces_dclpy.action import Fibonacci
 from std_srvs_dclpy.srv import Trigger
 
-from dclpy import ActionClient, ActionServer, AsyncIOExecutor, Context, ResourcePolicy
+from dclpy import ActionClient, ActionServer, AsyncIOExecutor, Context, GoalState, ResourcePolicy
 
 
 @pytest.mark.parametrize("channel", ["service", "action"])
@@ -34,8 +34,13 @@ def test_first_request_after_graph_availability_completes_without_peer_warmup(ch
             ready = client.service_is_ready
             send = lambda: client.call_async(Trigger.Request(), operation_timeout_sec=1)
         else:
-            ActionServer(server_node, Fibonacci, "/first_request_action",
-                         lambda handle: calls.append(True) or Fibonacci.Result())
+            def execute_goal(handle):
+                calls.append(True)
+                result = Fibonacci.Result()
+                handle.succeed(result)
+                return result
+
+            ActionServer(server_node, Fibonacci, "/first_request_action", execute_goal)
             client = ActionClient(client_node, Fibonacci, "/first_request_action")
             ready = client.server_is_ready
             send = lambda: client.send_goal_async(Fibonacci.Goal(order=1), operation_timeout_sec=1)
@@ -51,6 +56,10 @@ def test_first_request_after_graph_availability_completes_without_peer_warmup(ch
             response = await asyncio.wait_for(send(), 3)
             if channel == "action":
                 assert response.accepted
+                result_response = await asyncio.wait_for(
+                    response.get_result_async(operation_timeout_sec=1), 3
+                )
+                assert result_response.status == int(GoalState.SUCCEEDED)
             assert calls and client_owner._fault is None and server_owner._fault is None
         finally:
             await client_owner.shutdown_async(timeout=5)
