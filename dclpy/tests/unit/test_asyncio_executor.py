@@ -3,7 +3,7 @@ import threading
 
 import pytest
 from dclpy.exceptions import DclpyTimeoutError, InvalidStateError
-from mfr3duo_msgs_dclpy.action import Move
+from example_interfaces_dclpy.action import Fibonacci as Move
 from std_msgs_dclpy.msg import String
 
 from dclpy import (

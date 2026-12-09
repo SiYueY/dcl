@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
-from mfr3duo_msgs_dclpy.action import Move
+from example_interfaces_dclpy.action import Fibonacci as Move
 
 from dclpy import (
     ActionClient,

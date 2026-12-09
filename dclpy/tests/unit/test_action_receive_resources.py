@@ -4,7 +4,6 @@ import uuid
 
 import pytest
 from example_interfaces_dclpy.action import Fibonacci
-from mfr3duo_msgs_dclpy.action import Grasp
 
 from dclpy import (
     ActionClient,
@@ -138,19 +137,22 @@ def test_goal_envelope_exact_sample_boundary_uses_fixed_result_admission():
         owner = AsyncIOExecutor(context)
 
         def execute(handle):
-            handle.succeed(Grasp.Result(success=True))
+            handle.succeed(Fibonacci.Result(sequence=[1, 2, 3, 4, 5, 6]))
 
-        ActionServer(node, Grasp, "/goal_receive_exact_bound", execute)
-        client = ActionClient(node, Grasp, "/goal_receive_exact_bound")
+        ActionServer(node, Fibonacci, "/goal_receive_exact_bound", execute)
+        client = ActionClient(node, Fibonacci, "/goal_receive_exact_bound")
         owner.add_node(node)
         owner.start()
         try:
-            request = Grasp.Impl.SendGoalService.Request()
-            assert context._bindings.measure(Grasp.Impl.SendGoalService.Request, request) == 56
-            handle = await asyncio.wait_for(client.send_goal_async(Grasp.Goal(width=0.01, speed=0.02)), 5)
+            expected_response = Fibonacci.Impl.GetResultService.Response(
+                result=Fibonacci.Result(sequence=[1, 2, 3, 4, 5, 6]))
+            assert context._bindings.measure(
+                Fibonacci.Impl.GetResultService.Response, expected_response) == 56
+            handle = await asyncio.wait_for(client.send_goal_async(Fibonacci.Goal(order=6)), 5)
             assert handle.accepted
             result = await asyncio.wait_for(handle.get_result_async(), 5)
-            assert result.result.success and context.resource_usage()["goal_storage_bytes"].drops == 0
+            assert list(result.result.sequence) == [1, 2, 3, 4, 5, 6]
+            assert context.resource_usage()["goal_storage_bytes"].drops == 0
             assert owner._fault is None
         finally:
             await owner.shutdown_async(timeout=5)

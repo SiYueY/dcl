@@ -199,7 +199,7 @@ def test_saturated_service_is_not_restored_using_general_callback_capacity():
 
 
 def test_execute_task_cancel_before_start_retires_registry_and_execute_counter():
-    from mfr3duo_msgs_dclpy.action import Move
+    from example_interfaces_dclpy.action import Fibonacci as Move
 
     from dclpy import ActionServer
 

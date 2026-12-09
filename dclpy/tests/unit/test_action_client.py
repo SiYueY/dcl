@@ -14,7 +14,7 @@ from dclpy.exceptions import EntityClosedError, InvalidArgumentError, InvalidSta
 from dclpy.executors import SingleThreadedExecutor
 from dclpy.future import Future
 from dclpy.node import Node
-from mfr3duo_msgs_dclpy.action import Grasp, Move
+from example_interfaces_dclpy.action import Fibonacci as Move
 
 
 def test_action_client_goal_admission_cancellation_and_shutdown():
@@ -24,7 +24,7 @@ def test_action_client_goal_admission_cancellation_and_shutdown():
         client = ActionClient(node, Move, "/move")
         executor = SingleThreadedExecutor(context)
         executor.add_node(node)
-        future = client.send_goal_async(Move.Goal(width=0.01, speed=0.02))
+        future = client.send_goal_async(Move.Goal(order=3))
         assert future.cancel()
         executor.spin_once(0.1)
         executor.request_shutdown()
@@ -365,26 +365,24 @@ def test_action_server_expiry_turns_late_result_request_into_unknown_goal():
         context.shutdown(timeout=5)
 
 
-def test_action_server_round_trips_mfr3duo_grasp():
-    context = Context(domain_id=219, participant_name="dclpy-grasp-round-trip-test")
+def test_action_server_round_trips_fibonacci_action():
+    context = Context(domain_id=219, participant_name="dclpy-fibonacci-round-trip-test")
     executor = None
     try:
-        server_node = Node("grasp_server", context=context)
-        client_node = Node("grasp_client", context=context)
+        server_node = Node("fibonacci_server", context=context)
+        client_node = Node("fibonacci_client", context=context)
 
         def execute(handle):
-            result = Grasp.Result()
-            result.success = True
+            result = Move.Result()
+            result.sequence = [0, 1, 1, 2, 3, 5]
             return result
 
-        ActionServer(server_node, Grasp, "/left_gripper_controller/grasp", execute)
-        client = ActionClient(client_node, Grasp, "/left_gripper_controller/grasp")
+        ActionServer(server_node, Move, "/fibonacci_round_trip", execute)
+        client = ActionClient(client_node, Move, "/fibonacci_round_trip")
         executor = SingleThreadedExecutor(context)
         executor.add_node(server_node)
         executor.add_node(client_node)
-        goal = Grasp.Goal(width=0.02, speed=0.03, force=2.0)
-        goal.epsilon.inner = 0.001
-        goal.epsilon.outer = 0.002
+        goal = Move.Goal(order=5)
         goal_future = client.send_goal_async(goal)
         deadline = time.monotonic() + 5
         while not goal_future.done() and time.monotonic() < deadline:
@@ -395,7 +393,7 @@ def test_action_server_round_trips_mfr3duo_grasp():
             executor.spin_once(0.02)
         result = result_future.result()
         assert result.status == int(native.GoalState.ABORTED)
-        assert result.result.success is True
+        assert list(result.result.sequence) == [0, 1, 1, 2, 3, 5]
     finally:
         if executor is not None:
             executor.shutdown(timeout=5)
