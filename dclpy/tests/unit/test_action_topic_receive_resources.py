@@ -93,7 +93,7 @@ def test_oversized_status_is_dropped_before_tracking_update_and_valid_status_rec
     import uuid
     from action_msgs_dclpy.msg import GoalStatus
     from dclpy.action import ClientGoalHandle
-    from dclpy.qos import qos_profile_action_status_default
+    from dclpy.qos import Qos
 
     async def run():
         policy = ResourcePolicy(max_sample_bytes=128, max_control_sample_bytes=64,
@@ -109,7 +109,7 @@ def test_oversized_status_is_dropped_before_tracking_update_and_valid_status_rec
         client = ActionClient(receiver, Fibonacci, "/status_receive")
         publisher = sender.create_publisher(Fibonacci.Impl.GoalStatusMessage,
                                             "/status_receive/_action/status",
-                                            qos_profile_action_status_default)
+                                            Qos.ros2_action_status_default())
         identifier = uuid.uuid4()
         # Seed the existing accepted Client record; the actual Status delivery
         # is a separate Provider-based DDS writer using the real action topic.

@@ -8,13 +8,13 @@ from . import _dclpy as _native
 from ._entity import Entity
 from ._time import _timeout
 from .event import Event, EventType
-from .qos import Qos, QoSProfile, _profile
+from .qos import Qos, _profile
 
 
 class Publisher(Entity):
     _dispatch_kind = "publisher"
 
-    def __init__(self, node: Any, message_type: type, topic: str, qos: Qos | QoSProfile | int) -> None:
+    def __init__(self, node: Any, message_type: type, topic: str, qos: Qos | int) -> None:
         node._check_open()
         self.message_type = message_type
         self.topic_name = topic
@@ -46,10 +46,6 @@ class Publisher(Entity):
     def actual_qos(self) -> Qos:
         self._check_open()
         return Qos._from_native(self._native.actual_qos())
-
-    def get_actual_qos(self) -> QoSProfile:
-        self._check_open()
-        return QoSProfile._from_native(self._native.actual_qos())
 
     def wait_for_all_acked(self, timeout_sec: float | None = None) -> bool:
         timeout_sec = _timeout(timeout_sec)

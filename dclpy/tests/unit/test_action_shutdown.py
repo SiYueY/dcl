@@ -9,9 +9,9 @@ from dclpy import (
     ActionServer,
     AsyncIOExecutor,
     Context,
-    ExecutorState,
     GoalState,
 )
+from dclpy.executors import ExecutorState
 
 
 @pytest.mark.parametrize("scope", ["executor", "entity", "context"])

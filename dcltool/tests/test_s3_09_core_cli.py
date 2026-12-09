@@ -21,8 +21,7 @@ from dclpy import (
     Node,
     Parameter,
     ParameterDescriptor,
-    ParameterServices,
-    QoSProfile,
+    Qos,
     RuntimeMode,
     SingleThreadedExecutor,
 )
@@ -103,8 +102,7 @@ def _start_live_peer(domain_id: int):
     ro_desc.description = "immutable flag"
     node.declare_parameter("locked", 42, ro_desc)
 
-    pub = node.create_publisher(String, "/peer_chatter", QoSProfile(depth=10))
-    param_srv = ParameterServices(node)
+    pub = node.create_publisher(String, "/peer_chatter", Qos.keep_last(10))
 
     def on_add(req, resp):
         resp.sum = req.a + req.b
@@ -134,7 +132,7 @@ def _start_live_peer(domain_id: int):
     stop_ev = threading.Event()
 
     def spin_loop():
-        while not stop_ev.is_set() and executor.state != dclpy.ExecutorState.STOPPED:
+        while not stop_ev.is_set():
             executor.spin_once(0.02)
 
     thread = threading.Thread(target=spin_loop, daemon=True)
@@ -147,7 +145,6 @@ def _start_live_peer(domain_id: int):
         executor.shutdown(timeout=5.0)
         act.close()
         srv.close()
-        param_srv.close()
         pub.close()
         node.close()
         ctx.shutdown(timeout=5.0)

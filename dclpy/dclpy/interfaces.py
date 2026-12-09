@@ -204,27 +204,10 @@ def resolve_interface(canonical_name: str) -> type:
     return cls
 
 
-def resolve_rosidl_type(py_type: type) -> type:
-    """Auto-resolve a ROS 2 rosidl_generator_py type to its DCLPY provider type if needed."""
-    if any(hasattr(py_type, attr) for attr in (
-        "__dclpy_message_binding__",
-        "__dclpy_service_binding__",
-        "__dclpy_action_binding__",
-    )):
-        return py_type
-    mod = getattr(py_type, "__module__", "")
-    name = getattr(py_type, "__name__", "")
-    parts = mod.split(".")
-    if len(parts) >= 2 and parts[1] in ("msg", "srv", "action"):
-        return resolve_interface(f"{parts[0]}/{parts[1]}/{name}")
-    raise TypeMismatchError(f"Type {py_type!r} is neither a DCLPY provider nor a known ROSIDL type")
-
-
 __all__ = [
     "InterfaceKind",
     "InterfaceInfo",
     "list_interfaces",
     "describe_interface",
     "resolve_interface",
-    "resolve_rosidl_type",
 ]

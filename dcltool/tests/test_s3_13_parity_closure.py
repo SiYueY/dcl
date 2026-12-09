@@ -11,7 +11,7 @@ import threading
 import time
 
 import dclpy
-from dclpy import Context, Node, QoSProfile, RuntimeMode, SingleThreadedExecutor
+from dclpy import Context, Node, Qos, RuntimeMode, SingleThreadedExecutor
 from example_interfaces_dclpy.srv import AddTwoInts
 from std_msgs_dclpy.msg import String
 
@@ -226,9 +226,9 @@ int main(int argc, char** argv) {
 
     got_from_cpp: list[str] = []
     sub_py = node.create_subscription(
-        String, "/s313_cpp_to_py", lambda m: got_from_cpp.append(m.data), QoSProfile(depth=10)
+        String, "/s313_cpp_to_py", lambda m: got_from_cpp.append(m.data), Qos.keep_last(10)
     )
-    pub_py = node.create_publisher(String, "/s313_py_to_cpp", QoSProfile(depth=10))
+    pub_py = node.create_publisher(String, "/s313_py_to_cpp", Qos.keep_last(10))
     srv_py = node.create_service(
         AddTwoInts,
         "/s313_py_add",

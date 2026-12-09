@@ -7,14 +7,14 @@ from typing import Any
 from . import _dclpy as _native
 from ._entity import Entity
 from .exceptions import InvalidStateError
-from .qos import QoSProfile, _profile, qos_profile_services_default
+from .qos import Qos, _profile, qos_profile_services_default
 
 
 class Service(Entity):
     _dispatch_kind = "service"
 
     def __init__(self, node: Any, service_type: type, service_name: str, callback: Any,
-                 qos_profile: QoSProfile | int = qos_profile_services_default,
+                 qos_profile: Qos | int = qos_profile_services_default,
                  max_pending_requests: int = 1024) -> None:
         if not callable(callback):
             raise TypeError("Service callback must be callable")

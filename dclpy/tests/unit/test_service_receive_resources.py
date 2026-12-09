@@ -10,10 +10,10 @@ from dclpy import (
     AsyncIOExecutor,
     Context,
     DclpyTimeoutError,
-    ExecutorState,
     ResourcePolicy,
     SingleThreadedExecutor,
 )
+from dclpy.executors import ExecutorState
 
 
 async def until(predicate):

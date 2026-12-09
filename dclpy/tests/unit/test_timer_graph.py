@@ -12,8 +12,8 @@ def test_clock_ros_override_and_timer_consumption():
     try:
         clock = context.create_clock(ClockType.ROS)
         clock.enable_ros_time_override(True)
-        from dclpy import Time
-        clock.set_ros_time(Time(123, clock_type=ClockType.ROS))
+        from dclpy import TimePoint
+        clock.set_ros_time(TimePoint(123, clock_type=ClockType.ROS))
         assert clock.now().nanoseconds == 123
 
         node = Node("timer_node", context=context)

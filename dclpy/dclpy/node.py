@@ -17,10 +17,10 @@ from .parameter import (
     ParameterCallbackHandle,
     ParameterChangeSet,
     ParameterDescriptor,
-    ParameterEventPublisher,
-    ParameterServices,
     ParameterType,
     SetParameterResult,
+    _ParameterEventPublisher,
+    _ParameterServices,
 )
 
 
@@ -62,7 +62,6 @@ class Node:
         context: Context,
         namespace: str = "/",
         arguments: Sequence[str] | None = None,
-        cli_args: Sequence[str] | None = None,
         use_global_arguments: bool = True,
         allow_undeclared_parameters: bool = False,
         enable_parameter_services: bool = True,
@@ -70,7 +69,7 @@ class Node:
         parameter_overrides: Sequence[Parameter] = (),
     ) -> None:
         context._check_open()
-        resolved_args = list(arguments) if arguments is not None else list(cli_args or ())
+        resolved_args = list(arguments or ())
         options = _native._NodeOptions()
         options.node_name = node_name
         options.namespace = namespace
@@ -96,8 +95,8 @@ class Node:
         self._next_cb_id = 1
         self._on_set_cbs: list[tuple[int, Callable[[Sequence[Parameter]], SetParameterResult]]] = []
         self._post_set_cbs: list[tuple[int, Callable[[ParameterChangeSet], None]]] = []
-        self._parameter_services: ParameterServices | None = None
-        self._parameter_event_pub: ParameterEventPublisher | None = None
+        self._parameter_services: _ParameterServices | None = None
+        self._parameter_event_pub: _ParameterEventPublisher | None = None
 
         try:
             context._register_node(self)
@@ -107,12 +106,12 @@ class Node:
             if context._runtime_mode == _native.RuntimeMode.ROS2:
                 if enable_parameter_events:
                     try:
-                        self._parameter_event_pub = ParameterEventPublisher(self)
+                        self._parameter_event_pub = _ParameterEventPublisher(self)
                     except ImportError:
                         self._parameter_event_pub = None
                 if enable_parameter_services:
                     try:
-                        self._parameter_services = ParameterServices(self)
+                        self._parameter_services = _ParameterServices(self)
                     except ImportError:
                         self._parameter_services = None
         except BaseException:
@@ -214,8 +213,6 @@ class Node:
 
     def close(self) -> None:
         self._request_close(EntityClosedError("Node was closed"))
-
-    destroy_node = close
 
     def wait_closed(self, timeout: float | None = None) -> bool:
         from .context import _timeout

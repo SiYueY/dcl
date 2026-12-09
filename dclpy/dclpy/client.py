@@ -16,7 +16,7 @@ from .exceptions import (
     InvalidStateError,
     ResourceExhaustedError,
 )
-from .qos import QoSProfile, _profile, qos_profile_services_default
+from .qos import Qos, _profile, qos_profile_services_default
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -32,7 +32,7 @@ class Client(Entity):
     _dispatch_kind = "client"
 
     def __init__(self, node: Any, service_type: type, service_name: str,
-                 qos_profile: QoSProfile | int = qos_profile_services_default) -> None:
+                 qos_profile: Qos | int = qos_profile_services_default) -> None:
         node._check_open()
         self.service_type = service_type
         self.service_name = service_name

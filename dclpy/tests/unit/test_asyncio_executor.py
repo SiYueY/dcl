@@ -11,9 +11,9 @@ from dclpy import (
     ActionServer,
     AsyncIOExecutor,
     Context,
-    ExecutorState,
     Node,
 )
+from dclpy.executors import ExecutorState
 
 
 def test_repeated_dynamic_subscriptions_retire_node_and_executor_records():

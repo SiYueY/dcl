@@ -83,7 +83,7 @@ from .application import (
 )
 from .asyncio_executor import AsyncIOExecutor
 from .client import Client
-from .clock import Clock, ClockType, Time, TimePoint
+from .clock import Clock, ClockType, TimePoint
 from .context import Context, ResourceCounter, ResourceKind, ResourcePolicy, ResourceUsage
 from .event import (
     DeadlineMissedInfo,
@@ -123,7 +123,7 @@ from .exceptions import (
     TypeMismatchError,
     UnsupportedError,
 )
-from .executors import ExecutorState, SingleThreadedExecutor
+from .executors import SingleThreadedExecutor
 from .serialization import (
     deserialize_message,
     serialize_message,
@@ -147,7 +147,6 @@ from .parameter import (
     ParameterChangeSet,
     ParameterDescriptor,
     ParameterListResult,
-    ParameterServices,
     ParameterType,
     SetParameterResult,
     format_parameter_file,
@@ -159,7 +158,6 @@ from .qos import (
     HistoryKind,
     HistoryPolicy,
     LivelinessKind,
-    QoSProfile,
     Qos,
     QosCompatibility,
     QosCompatibilityResult,

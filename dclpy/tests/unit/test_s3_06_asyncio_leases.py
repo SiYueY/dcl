@@ -14,10 +14,10 @@ from dclpy import (
     ActionServer,
     AsyncIOExecutor,
     Context,
-    ExecutorState,
     Node,
     SingleThreadedExecutor,
 )
+from dclpy.executors import ExecutorState
 from dclpy.exceptions import DclpyTimeoutError, InvalidStateError, ResourceExhaustedError
 from example_interfaces_dclpy.action import Fibonacci
 from std_msgs_dclpy.msg import String

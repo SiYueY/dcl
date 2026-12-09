@@ -5,7 +5,7 @@ import pytest
 from dclpy import Context, Node
 from dclpy import _dclpy as native
 from dclpy.exceptions import AlreadyRegisteredError, EntityClosedError, InvalidStateError
-from dclpy.qos import QoSProfile, HistoryPolicy, QosDuration, InvalidArgumentError
+from dclpy.qos import HistoryKind, HistoryPolicy, InvalidArgumentError, Qos, QosDuration
 from std_msgs_dclpy.msg import String
 from std_msgs_dclpy.msg import UInt8MultiArray
 
@@ -19,19 +19,22 @@ def test_uint8_sequence_byte_accessor_preserves_list_api_and_empty_data():
 
 
 def test_qos_values_and_invalid_duration_access():
-    qos = QoSProfile(depth=3, deadline=QosDuration.finite(4000),
-                     max_blocking_time=QosDuration.finite(17000000))
+    qos = Qos.keep_last(3)
+    qos.set_deadline(QosDuration.finite(4000))
+    qos.set_max_blocking_time(QosDuration.finite(17000000))
     converted = qos._to_native()
     assert converted.depth == 3
     assert converted.deadline.nanoseconds == 4000
-    assert QoSProfile._from_native(converted).max_blocking_time.nanoseconds == 17000000
+    assert Qos._from_native(converted).max_blocking_time().nanoseconds == 17000000
     with pytest.raises(InvalidArgumentError):
-        QoSProfile(depth=0, history=HistoryPolicy.UNKNOWN)._to_native()
+        Qos().set_history(HistoryPolicy(HistoryKind.UNKNOWN, 0))
     with pytest.raises(InvalidArgumentError):
-        QoSProfile(depth=0)
+        Qos.keep_last(0)
     with pytest.raises(InvalidStateError):
         QosDuration.infinite().nanoseconds
-    assert QoSProfile(depth=0, history=HistoryPolicy.KEEP_ALL)._to_native().depth == 0
+    keep_all = Qos()
+    keep_all.set_history(HistoryPolicy(HistoryKind.KEEP_ALL, 0))
+    assert keep_all._to_native().depth == 0
 
 
 def test_real_topic_receive_private_instance_and_dispatch_close_barrier():

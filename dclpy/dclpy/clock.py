@@ -15,7 +15,7 @@ class ClockType(Enum):
     ROS = _native.ClockType.ROS_TIME
 
 
-class Time:
+class TimePoint:
     def __init__(self, nanoseconds: int = 0, *, clock_type: ClockType = ClockType.SYSTEM) -> None:
         if type(nanoseconds) is not int:
             raise TypeError("nanoseconds must be an int")
@@ -23,7 +23,7 @@ class Time:
         self.clock_type = clock_type
 
     @classmethod
-    def _from_native(cls, value: Any) -> "Time":
+    def _from_native(cls, value: Any) -> "TimePoint":
         return cls(value.nanoseconds, clock_type=ClockType(value.clock_type))
 
     def _to_native(self) -> Any:
@@ -33,15 +33,12 @@ class Time:
         return value
 
     def __eq__(self, other: object) -> bool:
-        if not isinstance(other, Time):
+        if not isinstance(other, TimePoint):
             return NotImplemented
         return self.nanoseconds == other.nanoseconds and self.clock_type == other.clock_type
 
     def __repr__(self) -> str:
         return f"TimePoint(nanoseconds={self.nanoseconds}, clock_type={self.clock_type!r})"
-
-
-TimePoint = Time
 
 
 class Clock:
@@ -79,7 +76,7 @@ class Clock:
 
     def set_ros_time(self, time: TimePoint) -> None:
         self._check_open()
-        if not isinstance(time, Time):
+        if not isinstance(time, TimePoint):
             raise TypeError("time must be a TimePoint")
         if time.clock_type is not ClockType.ROS:
             raise TypeError("ROS time override requires a ROS clock TimePoint")

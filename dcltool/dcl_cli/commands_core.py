@@ -415,25 +415,25 @@ def _ros_param_value_to_python(pv: Any) -> tuple[str, Any]:
 def _ros_param_value_to_param(name: str, pv: Any) -> dclpy.Parameter:
     t = int(pv.type)
     if t == int(dclpy.ParameterType.NOT_SET):
-        return dclpy.Parameter(name, None, type_=dclpy.ParameterType.NOT_SET)
+        return dclpy.Parameter(name, None, parameter_type=dclpy.ParameterType.NOT_SET)
     if t == int(dclpy.ParameterType.BOOL):
-        return dclpy.Parameter(name, bool(pv.bool_value), type_=dclpy.ParameterType.BOOL)
+        return dclpy.Parameter(name, bool(pv.bool_value), parameter_type=dclpy.ParameterType.BOOL)
     if t == int(dclpy.ParameterType.INTEGER):
-        return dclpy.Parameter(name, int(pv.integer_value), type_=dclpy.ParameterType.INTEGER)
+        return dclpy.Parameter(name, int(pv.integer_value), parameter_type=dclpy.ParameterType.INTEGER)
     if t == int(dclpy.ParameterType.DOUBLE):
-        return dclpy.Parameter(name, float(pv.double_value), type_=dclpy.ParameterType.DOUBLE)
+        return dclpy.Parameter(name, float(pv.double_value), parameter_type=dclpy.ParameterType.DOUBLE)
     if t == int(dclpy.ParameterType.STRING):
-        return dclpy.Parameter(name, str(pv.string_value), type_=dclpy.ParameterType.STRING)
+        return dclpy.Parameter(name, str(pv.string_value), parameter_type=dclpy.ParameterType.STRING)
     if t == int(dclpy.ParameterType.BYTE_ARRAY):
-        return dclpy.Parameter(name, bytes(pv.byte_array_value), type_=dclpy.ParameterType.BYTE_ARRAY)
+        return dclpy.Parameter(name, bytes(pv.byte_array_value), parameter_type=dclpy.ParameterType.BYTE_ARRAY)
     if t == int(dclpy.ParameterType.BOOL_ARRAY):
-        return dclpy.Parameter(name, [bool(x) for x in pv.bool_array_value], type_=dclpy.ParameterType.BOOL_ARRAY)
+        return dclpy.Parameter(name, [bool(x) for x in pv.bool_array_value], parameter_type=dclpy.ParameterType.BOOL_ARRAY)
     if t == int(dclpy.ParameterType.INTEGER_ARRAY):
-        return dclpy.Parameter(name, [int(x) for x in pv.integer_array_value], type_=dclpy.ParameterType.INTEGER_ARRAY)
+        return dclpy.Parameter(name, [int(x) for x in pv.integer_array_value], parameter_type=dclpy.ParameterType.INTEGER_ARRAY)
     if t == int(dclpy.ParameterType.DOUBLE_ARRAY):
-        return dclpy.Parameter(name, [float(x) for x in pv.double_array_value], type_=dclpy.ParameterType.DOUBLE_ARRAY)
+        return dclpy.Parameter(name, [float(x) for x in pv.double_array_value], parameter_type=dclpy.ParameterType.DOUBLE_ARRAY)
     if t == int(dclpy.ParameterType.STRING_ARRAY):
-        return dclpy.Parameter(name, [str(x) for x in pv.string_array_value], type_=dclpy.ParameterType.STRING_ARRAY)
+        return dclpy.Parameter(name, [str(x) for x in pv.string_array_value], parameter_type=dclpy.ParameterType.STRING_ARRAY)
     raise UnsupportedError(f"Unsupported remote parameter type id {t}")
 
 

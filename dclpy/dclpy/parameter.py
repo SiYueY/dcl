@@ -85,14 +85,12 @@ class Parameter:
         value: Any = None,
         *,
         parameter_type: ParameterType | None = None,
-        type_: ParameterType | None = None,
     ) -> None:
         if not isinstance(name, str):
             raise InvalidArgumentError("Parameter name must be a string")
-        resolved_type = parameter_type if parameter_type is not None else type_
         self._native = _native._Parameter()
         self._native.name = name
-        self._native.value = _make_value(value, resolved_type)
+        self._native.value = _make_value(value, parameter_type)
 
     @classmethod
     def _from_native(cls, value: _native._Parameter) -> Parameter:
@@ -196,25 +194,25 @@ def _param_to_ros_msg(param: Parameter, msg_mod: Any) -> Any:
 def _ros_value_to_param(name: str, pv: Any) -> Parameter:
     t = int(pv.type)
     if t == int(ParameterType.NOT_SET):
-        return Parameter(name, None, type_=ParameterType.NOT_SET)
+        return Parameter(name, None, parameter_type=ParameterType.NOT_SET)
     if t == int(ParameterType.BOOL):
-        return Parameter(name, bool(pv.bool_value), type_=ParameterType.BOOL)
+        return Parameter(name, bool(pv.bool_value), parameter_type=ParameterType.BOOL)
     if t == int(ParameterType.INTEGER):
-        return Parameter(name, int(pv.integer_value), type_=ParameterType.INTEGER)
+        return Parameter(name, int(pv.integer_value), parameter_type=ParameterType.INTEGER)
     if t == int(ParameterType.DOUBLE):
-        return Parameter(name, float(pv.double_value), type_=ParameterType.DOUBLE)
+        return Parameter(name, float(pv.double_value), parameter_type=ParameterType.DOUBLE)
     if t == int(ParameterType.STRING):
-        return Parameter(name, str(pv.string_value), type_=ParameterType.STRING)
+        return Parameter(name, str(pv.string_value), parameter_type=ParameterType.STRING)
     if t == int(ParameterType.BYTE_ARRAY):
-        return Parameter(name, bytes(pv.byte_array_value), type_=ParameterType.BYTE_ARRAY)
+        return Parameter(name, bytes(pv.byte_array_value), parameter_type=ParameterType.BYTE_ARRAY)
     if t == int(ParameterType.BOOL_ARRAY):
-        return Parameter(name, [bool(x) for x in pv.bool_array_value], type_=ParameterType.BOOL_ARRAY)
+        return Parameter(name, [bool(x) for x in pv.bool_array_value], parameter_type=ParameterType.BOOL_ARRAY)
     if t == int(ParameterType.INTEGER_ARRAY):
-        return Parameter(name, [int(x) for x in pv.integer_array_value], type_=ParameterType.INTEGER_ARRAY)
+        return Parameter(name, [int(x) for x in pv.integer_array_value], parameter_type=ParameterType.INTEGER_ARRAY)
     if t == int(ParameterType.DOUBLE_ARRAY):
-        return Parameter(name, [float(x) for x in pv.double_array_value], type_=ParameterType.DOUBLE_ARRAY)
+        return Parameter(name, [float(x) for x in pv.double_array_value], parameter_type=ParameterType.DOUBLE_ARRAY)
     if t == int(ParameterType.STRING_ARRAY):
-        return Parameter(name, [str(x) for x in pv.string_array_value], type_=ParameterType.STRING_ARRAY)
+        return Parameter(name, [str(x) for x in pv.string_array_value], parameter_type=ParameterType.STRING_ARRAY)
     raise InvalidArgumentError(f"Unsupported ROS ParameterValue type id: {t}")
 
 
@@ -293,8 +291,9 @@ class AsyncParametersClient:
 
     def __init__(self, node: Any, remote_node_name: str) -> None:
         from rcl_interfaces_dclpy import msg as rcl_msg, srv as rcl_srv
-        from .qos import qos_profile_parameters
+        from .qos import Qos
 
+        params_qos = Qos.ros2_parameters()
         self._node = node
         self.context = node.context
         self._closed = False
@@ -302,24 +301,24 @@ class AsyncParametersClient:
         self._rcl_msg = rcl_msg
         self._rcl_srv = rcl_srv
         self._list_client = node.create_client(
-            rcl_srv.ListParameters, f"{self._remote}/list_parameters", qos_profile=qos_profile_parameters
+            rcl_srv.ListParameters, f"{self._remote}/list_parameters", qos_profile=params_qos
         )
         self._get_client = node.create_client(
-            rcl_srv.GetParameters, f"{self._remote}/get_parameters", qos_profile=qos_profile_parameters
+            rcl_srv.GetParameters, f"{self._remote}/get_parameters", qos_profile=params_qos
         )
         self._get_types_client = node.create_client(
-            rcl_srv.GetParameterTypes, f"{self._remote}/get_parameter_types", qos_profile=qos_profile_parameters
+            rcl_srv.GetParameterTypes, f"{self._remote}/get_parameter_types", qos_profile=params_qos
         )
         self._set_client = node.create_client(
-            rcl_srv.SetParameters, f"{self._remote}/set_parameters", qos_profile=qos_profile_parameters
+            rcl_srv.SetParameters, f"{self._remote}/set_parameters", qos_profile=params_qos
         )
         self._set_atomic_client = node.create_client(
             rcl_srv.SetParametersAtomically,
             f"{self._remote}/set_parameters_atomically",
-            qos_profile=qos_profile_parameters,
+            qos_profile=params_qos,
         )
         self._describe_client = node.create_client(
-            rcl_srv.DescribeParameters, f"{self._remote}/describe_parameters", qos_profile=qos_profile_parameters
+            rcl_srv.DescribeParameters, f"{self._remote}/describe_parameters", qos_profile=params_qos
         )
 
     @property
@@ -414,17 +413,17 @@ class AsyncParametersClient:
         return self.context.shutdown_info()
 
 
-class ParameterEventPublisher:
+class _ParameterEventPublisher:
     """Publishes rcl_interfaces/msg/ParameterEvent on /parameter_events for a Node."""
 
     def __init__(self, node: Any) -> None:
         from rcl_interfaces_dclpy import msg as rcl_msg
-        from .qos import qos_profile_parameter_events
+        from .qos import Qos
 
         self._node = node
         self._rcl_msg = rcl_msg
         self._pub = node.create_publisher(
-            rcl_msg.ParameterEvent, "/parameter_events", qos_profile_parameter_events
+            rcl_msg.ParameterEvent, "/parameter_events", Qos.ros2_parameter_events()
         )
 
     def publish_change_set(self, changes: ParameterChangeSet) -> None:
@@ -452,13 +451,14 @@ class ParameterEventPublisher:
         self._pub.close()
 
 
-class ParameterServices:
+class _ParameterServices:
     """Expose a DCLPY Node's ParameterStore over the six standard ROS 2 parameter services."""
 
     def __init__(self, node: Any) -> None:
         from rcl_interfaces_dclpy import msg as rcl_msg, srv as rcl_srv
-        from .qos import qos_profile_parameters
+        from .qos import Qos
 
+        params_qos = Qos.ros2_parameters()
         self._node = node
         self._rcl_msg = rcl_msg
         existing = getattr(node, "_parameter_services", None)
@@ -473,37 +473,37 @@ class ParameterServices:
                 rcl_srv.ListParameters,
                 f"{fqn}/list_parameters",
                 self._on_list,
-                qos_profile=qos_profile_parameters,
+                qos_profile=params_qos,
             ),
             node.create_service(
                 rcl_srv.GetParameters,
                 f"{fqn}/get_parameters",
                 self._on_get,
-                qos_profile=qos_profile_parameters,
+                qos_profile=params_qos,
             ),
             node.create_service(
                 rcl_srv.GetParameterTypes,
                 f"{fqn}/get_parameter_types",
                 self._on_get_types,
-                qos_profile=qos_profile_parameters,
+                qos_profile=params_qos,
             ),
             node.create_service(
                 rcl_srv.SetParameters,
                 f"{fqn}/set_parameters",
                 self._on_set,
-                qos_profile=qos_profile_parameters,
+                qos_profile=params_qos,
             ),
             node.create_service(
                 rcl_srv.SetParametersAtomically,
                 f"{fqn}/set_parameters_atomically",
                 self._on_set_atomic,
-                qos_profile=qos_profile_parameters,
+                qos_profile=params_qos,
             ),
             node.create_service(
                 rcl_srv.DescribeParameters,
                 f"{fqn}/describe_parameters",
                 self._on_describe,
-                qos_profile=qos_profile_parameters,
+                qos_profile=params_qos,
             ),
         ]
 

@@ -154,9 +154,8 @@ class ToolSession:
 
     def close(self) -> None:
         try:
-            if self.executor.state != dclpy.ExecutorState.STOPPED:
-                self.executor.request_shutdown()
-                self.executor.shutdown(timeout=5.0)
+            self.executor.request_shutdown()
+            self.executor.shutdown(timeout=5.0)
         except Exception:
             pass
         try:

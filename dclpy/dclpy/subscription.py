@@ -9,7 +9,7 @@ from ._entity import Entity
 from .event import Event, EventType
 from .exceptions import (ContextShutdownError, EntityClosedError, InterruptedError,
                          ResourceExhaustedError)
-from .qos import Qos, QoSProfile, _profile
+from .qos import Qos, _profile
 
 
 class Subscription(Entity):
@@ -21,7 +21,7 @@ class Subscription(Entity):
         message_type: type,
         topic: str,
         callback: Callable[..., Any],
-        qos: Qos | QoSProfile | int,
+        qos: Qos | int,
         *,
         with_message_info: bool = False,
     ) -> None:
@@ -67,10 +67,6 @@ class Subscription(Entity):
     def actual_qos(self) -> Qos:
         self._check_open()
         return Qos._from_native(self._native.actual_qos())
-
-    def get_actual_qos(self) -> QoSProfile:
-        self._check_open()
-        return QoSProfile._from_native(self._native.actual_qos())
 
     def matched_publisher_count(self) -> int:
         self._check_open()

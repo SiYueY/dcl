@@ -33,9 +33,9 @@ def test_explicit_empty_array_and_snapshot():
     result = parameter.value
     result.append(4)
     assert parameter.value == [1, 2]
-    assert Parameter("empty", [], type_=ParameterType.INTEGER_ARRAY).value == []
+    assert Parameter("empty", [], parameter_type=ParameterType.INTEGER_ARRAY).value == []
     with pytest.raises(InvalidArgumentError):
-        Parameter("wrong", True, type_=ParameterType.INTEGER)
+        Parameter("wrong", True, parameter_type=ParameterType.INTEGER)
 
 
 def test_node_atomic_parameter_change_set_and_validation():

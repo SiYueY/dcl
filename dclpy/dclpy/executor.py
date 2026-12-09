@@ -1,4 +1,4 @@
 """Canonical submodule re-exporting SingleThreadedExecutor (matches executor.pyi)."""
-from .executors import ExecutorState, SingleThreadedExecutor
+from .executors import SingleThreadedExecutor
 
-__all__ = ["SingleThreadedExecutor", "ExecutorState"]
+__all__ = ["SingleThreadedExecutor"]

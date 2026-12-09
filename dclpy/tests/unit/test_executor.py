@@ -4,7 +4,8 @@ import time
 
 import pytest
 
-from dclpy import Context, Node, Future, SingleThreadedExecutor, ExecutorState
+from dclpy import Context, Node, Future, SingleThreadedExecutor
+from dclpy.executors import ExecutorState
 from dclpy.exceptions import BusyError, DclpyTimeoutError, ExecutorStoppedError
 from std_msgs_dclpy.msg import String
 

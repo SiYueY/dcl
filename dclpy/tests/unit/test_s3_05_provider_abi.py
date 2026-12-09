@@ -8,8 +8,8 @@ import pytest
 
 import dclpy
 from dclpy import _dclpy
-from dclpy.exceptions import NotFoundError, TypeMismatchError
-from dclpy.interfaces import InterfaceKind, resolve_rosidl_type
+from dclpy.exceptions import NotFoundError
+from dclpy.interfaces import InterfaceKind
 
 
 def _make_capsule(ptr: int, name: bytes):
@@ -159,15 +159,46 @@ def test_old_abi_and_missing_measure_sample_rejected():
         reg.message(FakeBadCompatMsg)
 
 
-def test_rosidl_auto_discovery_for_std_msgs():
-    import std_msgs.msg as ros_std_msgs
-
-    resolved = resolve_rosidl_type(ros_std_msgs.String)
+def test_canonical_interface_resolution_and_revoked_legacy_api_boundary():
+    resolved = dclpy.resolve_interface("std_msgs/msg/String")
     assert hasattr(resolved, "__dclpy_message_binding__")
-    assert resolved is dclpy.resolve_interface("std_msgs/msg/String")
 
-    class UnknownClass:
-        pass
+    with pytest.raises(NotFoundError):
+        dclpy.resolve_interface("nonexistent_pkg/msg/Unknown")
 
-    with pytest.raises(TypeMismatchError):
-        resolve_rosidl_type(UnknownClass)
+    # Revoked legacy compatibility shims must not exist on public modules or classes
+    for legacy_name in (
+        "QoSProfile",
+        "ReliabilityPolicy",
+        "DurabilityPolicy",
+        "LivelinessPolicy",
+        "ParameterServices",
+        "Time",
+        "ExecutorState",
+        "resolve_rosidl_type",
+    ):
+        assert not hasattr(dclpy, legacy_name), f"Revoked legacy symbol still exposed: dclpy.{legacy_name}"
+
+    import dclpy.qos as qos_mod
+    for legacy_qos in (
+        "QoSProfile",
+        "ReliabilityPolicy",
+        "DurabilityPolicy",
+        "LivelinessPolicy",
+        "qos_profile_parameters",
+        "qos_profile_parameter_events",
+        "qos_profile_action_status_default",
+        "qos_profile_system_default",
+    ):
+        assert not hasattr(qos_mod, legacy_qos), f"Revoked legacy QoS symbol still exposed: {legacy_qos}"
+    for legacy_attr in ("KEEP_LAST", "KEEP_ALL", "SYSTEM_DEFAULT", "UNKNOWN"):
+        assert not hasattr(dclpy.HistoryPolicy, legacy_attr)
+
+    assert not hasattr(dclpy.Publisher, "get_actual_qos")
+    assert not hasattr(dclpy.Subscription, "get_actual_qos")
+    assert not hasattr(dclpy.Node, "destroy_node")
+    assert not hasattr(dclpy.interfaces, "resolve_rosidl_type")
+    with pytest.raises(TypeError):
+        dclpy.Parameter("legacy", 1, type_=dclpy.ParameterType.INTEGER)
+    with pytest.raises(TypeError):
+        dclpy.check_qos_compatibility(10, dclpy.Qos.keep_last(10))
