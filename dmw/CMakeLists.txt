@@ -8,6 +8,14 @@ include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)
 include(CTest)
 
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    set(_dmw_is_top_level ON)
+else()
+    set(_dmw_is_top_level OFF)
+endif()
+
+option(DMW_BUILD_TESTS "Build DMW tests" ${_dmw_is_top_level})
+option(DMW_INSTALL "Generate install rules for DMW" ${_dmw_is_top_level})
 option(DMW_ENABLE_DDS_INTEGRATION_TESTS "Run tests that require Fast DDS transports" OFF)
 option(DMW_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(DMW_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
@@ -15,8 +23,9 @@ option(DMW_TSAN_LEGACY_CLOCK_FALLBACK "Use interceptable libstdc++ timed waits i
 
 # Keep lock-rank tracking ODR-consistent across libdmw and internal tests
 # (which compile with -UNDEBUG even under RelWithDebInfo/Release).
-if(BUILD_TESTING OR CMAKE_BUILD_TYPE STREQUAL "Debug")
-    add_compile_definitions(DMW_ENABLE_LOCK_RANK_CHECKS)
+set(_dmw_lock_rank_checks OFF)
+if((DMW_BUILD_TESTS AND BUILD_TESTING) OR CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set(_dmw_lock_rank_checks ON)
 endif()
 
 if(DMW_ENABLE_SANITIZERS AND DMW_ENABLE_TSAN)
@@ -153,6 +162,9 @@ add_library(dmw::fastdds_binding ALIAS fastdds_binding)
 target_compile_features(dmw PUBLIC cxx_std_17)
 target_compile_definitions(dmw PRIVATE DMW_BUILDING_LIBRARY DMW_ROS2_ENABLED=${dmw_ros2_enabled})
 target_compile_definitions(dmw PRIVATE DMW_RMW_GID_SIZE=${dmw_rmw_gid_size})
+if(_dmw_lock_rank_checks)
+    target_compile_definitions(dmw PRIVATE DMW_ENABLE_LOCK_RANK_CHECKS)
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(dmw PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
@@ -182,44 +194,49 @@ target_include_directories(fastdds_binding
 )
 target_link_libraries(fastdds_binding INTERFACE dmw fastrtps fastcdr)
 
-install(
-    TARGETS dmw fastdds_binding
-    EXPORT dmwTargets
-    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-)
-install(
-    DIRECTORY include/
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-)
-install(
-    EXPORT dmwTargets
-    FILE dmwTargets.cmake
-    NAMESPACE dmw::
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/dmw
-)
+if(DMW_INSTALL)
+    install(
+        TARGETS dmw fastdds_binding
+        EXPORT dmwTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+    install(
+        DIRECTORY include/
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    )
+    install(
+        EXPORT dmwTargets
+        FILE dmwTargets.cmake
+        NAMESPACE dmw::
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/dmw
+    )
 
-configure_package_config_file(
-    cmake/dmwConfig.cmake.in
-    ${CMAKE_CURRENT_BINARY_DIR}/dmwConfig.cmake
-    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/dmw
-)
-write_basic_package_version_file(
-    ${CMAKE_CURRENT_BINARY_DIR}/dmwConfigVersion.cmake
-    VERSION ${PROJECT_VERSION}
-    COMPATIBILITY SameMajorVersion
-)
-install(
-    FILES
+    configure_package_config_file(
+        cmake/dmwConfig.cmake.in
         ${CMAKE_CURRENT_BINARY_DIR}/dmwConfig.cmake
+        INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/dmw
+    )
+    write_basic_package_version_file(
         ${CMAKE_CURRENT_BINARY_DIR}/dmwConfigVersion.cmake
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/dmw
-)
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMajorVersion
+    )
+    install(
+        FILES
+            ${CMAKE_CURRENT_BINARY_DIR}/dmwConfig.cmake
+            ${CMAKE_CURRENT_BINARY_DIR}/dmwConfigVersion.cmake
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/dmw
+    )
+endif()
 
-if(BUILD_TESTING)
+if(DMW_BUILD_TESTS AND BUILD_TESTING)
     # Internal tests include profile-dependent implementation headers.
     add_compile_definitions(DMW_RMW_GID_SIZE=${dmw_rmw_gid_size})
+    if(_dmw_lock_rank_checks)
+        add_compile_definitions(DMW_ENABLE_LOCK_RANK_CHECKS)
+    endif()
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         add_compile_options(-UNDEBUG)
     endif()

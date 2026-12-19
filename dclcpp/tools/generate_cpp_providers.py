@@ -898,7 +898,14 @@ dclcpp::Result<std::size_t> measure_ros_sample(const Sample& sample) {
     (src_root / f"{package.name}_dcl.cpp").write_text("\n".join(cpp))
 
 
-def generate(packages: list[str], prefixes: list[Path], destination: Path) -> None:
+def generate(
+    packages: list[str],
+    prefixes: list[Path],
+    destination: Path,
+    package_dirs: dict[str, Path] | None = None,
+    no_install: bool = False,
+) -> None:
+    package_dirs = package_dirs or {}
     loaded: dict[str, Package] = {}
     visiting: set[str] = set()
     order: list[Package] = []
@@ -908,10 +915,16 @@ def generate(packages: list[str], prefixes: list[Path], destination: Path) -> No
             raise ValueError(f"Cyclic ROSIDL package dependency involving {name}")
         if name in loaded:
             return
-        directory = next(
-            (prefix / "share" / name for prefix in prefixes if (prefix / "share" / name).is_dir()),
-            None,
-        )
+        override = package_dirs.get(name)
+        if override is not None:
+            if not override.is_dir():
+                raise ValueError(f"Package override directory does not exist for {name}: {override}")
+            directory = override
+        else:
+            directory = next(
+                (prefix / "share" / name for prefix in prefixes if (prefix / "share" / name).is_dir()),
+                None,
+            )
         if directory is None:
             raise ValueError(f"No installed ROSIDL package {name} in prefixes")
         visiting.add(name)
@@ -930,6 +943,12 @@ def generate(packages: list[str], prefixes: list[Path], destination: Path) -> No
         "# Generated DCLCPP standard C++ ROSIDL providers. Do not hand edit.",
         "include(GNUInstallDirs)",
     ]
+    if not no_install:
+        cmake.extend([
+            "if(NOT DEFINED DCLCPP_INSTALL)",
+            "    set(DCLCPP_INSTALL ON)",
+            "endif()",
+        ])
     for pkg in order:
         emit_package(pkg, loaded, destination)
         name = pkg.name
@@ -952,7 +971,17 @@ def generate(packages: list[str], prefixes: list[Path], destination: Path) -> No
 
         cmake.extend([
             f"if(NOT TARGET {alias})",
-            f"find_package({name} CONFIG REQUIRED)",
+            f"if(NOT TARGET {name}::{name}__rosidl_generator_cpp AND NOT TARGET {name}__rosidl_generator_cpp)",
+            f"    find_package({name} CONFIG REQUIRED)",
+            "endif()",
+            f"set(_dclcpp_gen_cpp_target {name}::{name}__rosidl_generator_cpp)",
+            f"if(NOT TARGET ${{_dclcpp_gen_cpp_target}} AND TARGET {name}__rosidl_generator_cpp)",
+            f"    set(_dclcpp_gen_cpp_target {name}__rosidl_generator_cpp)",
+            "endif()",
+            f"set(_dclcpp_ts_fastrtps_target {name}::{name}__rosidl_typesupport_fastrtps_cpp)",
+            f"if(NOT TARGET ${{_dclcpp_ts_fastrtps_target}} AND TARGET {name}__rosidl_typesupport_fastrtps_cpp)",
+            f"    set(_dclcpp_ts_fastrtps_target {name}__rosidl_typesupport_fastrtps_cpp)",
+            "endif()",
             f"add_library({tgt} SHARED src/{name}_dcl.cpp)",
             f"add_library({alias} ALIAS {tgt})",
             f"set_target_properties({tgt} PROPERTIES",
@@ -972,21 +1001,32 @@ def generate(packages: list[str], prefixes: list[Path], destination: Path) -> No
             "    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>",
             ")",
             f"target_link_libraries({tgt}",
-            "    PUBLIC " + " ".join(pub_deps),
-            "    PRIVATE " + " ".join(priv_deps),
+            "    PUBLIC " + " ".join(
+                "${_dclcpp_gen_cpp_target}" if d == f"{name}::{name}__rosidl_generator_cpp" else d
+                for d in pub_deps
+            ),
+            "    PRIVATE " + " ".join(
+                "${_dclcpp_ts_fastrtps_target}" if d == f"{name}::{name}__rosidl_typesupport_fastrtps_cpp" else d
+                for d in priv_deps
+            ),
             ")",
             f"target_compile_options({tgt} PRIVATE -Wall -Wextra -Wpedantic -Werror)",
-            f"install(TARGETS {tgt}",
-            "    EXPORT dclcppTargets",
-            "    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}",
-            "    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}",
-            "    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}",
-            ")",
-            f"install(DIRECTORY ${{CMAKE_CURRENT_LIST_DIR}}/include/{name}_dcl",
-            "    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}",
-            ")",
-            "endif()",
         ])
+        if not no_install:
+            cmake.extend([
+                "if(DCLCPP_INSTALL)",
+                f"install(TARGETS {tgt}",
+                "    EXPORT dclcppTargets",
+                "    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}",
+                "    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}",
+                "    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}",
+                ")",
+                f"install(DIRECTORY ${{CMAKE_CURRENT_LIST_DIR}}/include/{name}_dcl",
+                "    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}",
+                ")",
+                "endif()",
+            ])
+        cmake.append("endif()")
 
     (destination / "CMakeLists.txt").write_text("\n".join(cmake) + "\n")
     (destination / "manifest.json").write_text(
@@ -1004,10 +1044,38 @@ def generate(packages: list[str], prefixes: list[Path], destination: Path) -> No
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", action="append", required=True)
-    parser.add_argument("--prefix", type=Path, action="append", required=True)
+    parser.add_argument("--prefix", type=Path, action="append", default=[])
+    parser.add_argument(
+        "--package-dir",
+        action="append",
+        default=[],
+        metavar="NAME=PATH",
+        help="Override share/<NAME> lookup with an explicit ROSIDL directory",
+    )
+    parser.add_argument(
+        "--no-install",
+        action="store_true",
+        help="Omit install() rules in generated CMakeLists.txt",
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    generate(args.package, args.prefix, args.output)
+    package_dirs: dict[str, Path] = {}
+    for entry in args.package_dir:
+        if "=" not in entry:
+            parser.error(f"Invalid --package-dir value (expected NAME=PATH): {entry}")
+        name, path_str = entry.split("=", 1)
+        if not name or not path_str:
+            parser.error(f"Invalid --package-dir value (expected NAME=PATH): {entry}")
+        package_dirs[name] = Path(path_str)
+    if not args.prefix and not package_dirs:
+        parser.error("At least one --prefix or --package-dir is required")
+    generate(
+        args.package,
+        args.prefix,
+        args.output,
+        package_dirs=package_dirs,
+        no_install=args.no_install,
+    )
 
 
 if __name__ == "__main__":

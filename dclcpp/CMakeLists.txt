@@ -8,8 +8,25 @@ include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)
 include(CTest)
 
-find_package(dmw 1.0.0 CONFIG REQUIRED)
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    set(_dclcpp_is_top_level ON)
+else()
+    set(_dclcpp_is_top_level OFF)
+endif()
+
+option(DCLCPP_BUILD_TESTS "Build DCLCPP tests" ${_dclcpp_is_top_level})
+option(DCLCPP_INSTALL "Generate install rules for DCLCPP" ${_dclcpp_is_top_level})
+set(DCLCPP_EXTRA_PROVIDER_PACKAGES "" CACHE STRING
+    "Additional ROSIDL packages to generate C++ DCL providers for")
+
+if(NOT TARGET dmw::dmw)
+    find_package(dmw 1.0.0 CONFIG REQUIRED)
+endif()
 find_package(rcl_interfaces CONFIG REQUIRED)
+
+set(DCLCPP_PROVIDER_GENERATOR "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_cpp_providers.py"
+    CACHE FILEPATH "Path to DCLCPP C++ ROSIDL provider generator script" FORCE)
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/DclcppProviders.cmake")
 
 add_library(dclcpp SHARED
     src/entity.cpp
@@ -73,6 +90,14 @@ if(DCLCPP_BUILD_STANDARD_PROVIDERS)
             list(APPEND _dclcpp_prefix_args "--prefix" "${_p}")
         endif()
     endforeach()
+    set(_dclcpp_extra_pkg_args "")
+    foreach(_pkg IN LISTS DCLCPP_EXTRA_PROVIDER_PACKAGES)
+        list(APPEND _dclcpp_extra_pkg_args "--package" "${_pkg}")
+    endforeach()
+    set(_dclcpp_no_install_arg "")
+    if(NOT DCLCPP_INSTALL)
+        set(_dclcpp_no_install_arg "--no-install")
+    endif()
     set(_dclcpp_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/generated_providers")
     execute_process(
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_cpp_providers.py"
@@ -83,7 +108,9 @@ if(DCLCPP_BUILD_STANDARD_PROVIDERS)
             --package std_srvs
             --package example_interfaces
             --package rcl_interfaces
+            ${_dclcpp_extra_pkg_args}
             ${_dclcpp_prefix_args}
+            ${_dclcpp_no_install_arg}
             --output "${_dclcpp_gen_dir}"
         RESULT_VARIABLE _dclcpp_gen_rc
     )
@@ -94,42 +121,46 @@ if(DCLCPP_BUILD_STANDARD_PROVIDERS)
     set(DCLCPP_HAS_STANDARD_PROVIDERS TRUE)
 endif()
 
-install(TARGETS dclcpp
-    EXPORT dclcppTargets
-    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-)
+if(DCLCPP_INSTALL)
+    install(TARGETS dclcpp
+        EXPORT dclcppTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
 
-install(DIRECTORY include/dclcpp
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-)
+    install(DIRECTORY include/dclcpp
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    )
 
-install(EXPORT dclcppTargets
-    FILE dclcppTargets.cmake
-    NAMESPACE dclcpp::
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/dclcpp
-)
+    install(EXPORT dclcppTargets
+        FILE dclcppTargets.cmake
+        NAMESPACE dclcpp::
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/dclcpp
+    )
 
-configure_package_config_file(
-    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/dclcppConfig.cmake.in
-    ${CMAKE_CURRENT_BINARY_DIR}/dclcppConfig.cmake
-    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/dclcpp
-)
+    configure_package_config_file(
+        ${CMAKE_CURRENT_SOURCE_DIR}/cmake/dclcppConfig.cmake.in
+        ${CMAKE_CURRENT_BINARY_DIR}/dclcppConfig.cmake
+        INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/dclcpp
+    )
 
-write_basic_package_version_file(
-    ${CMAKE_CURRENT_BINARY_DIR}/dclcppConfigVersion.cmake
-    VERSION ${PROJECT_VERSION}
-    COMPATIBILITY SameMajorVersion
-)
+    write_basic_package_version_file(
+        ${CMAKE_CURRENT_BINARY_DIR}/dclcppConfigVersion.cmake
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMajorVersion
+    )
 
-install(FILES
-    ${CMAKE_CURRENT_BINARY_DIR}/dclcppConfig.cmake
-    ${CMAKE_CURRENT_BINARY_DIR}/dclcppConfigVersion.cmake
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/dclcpp
-)
+    install(FILES
+        ${CMAKE_CURRENT_BINARY_DIR}/dclcppConfig.cmake
+        ${CMAKE_CURRENT_BINARY_DIR}/dclcppConfigVersion.cmake
+        ${CMAKE_CURRENT_SOURCE_DIR}/cmake/DclcppProviders.cmake
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_cpp_providers.py
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/dclcpp
+    )
+endif()
 
-if(BUILD_TESTING)
+if(DCLCPP_BUILD_TESTS AND BUILD_TESTING)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         add_compile_options(-UNDEBUG)
     endif()

@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: Apache-2.0
+
+cmake_minimum_required(VERSION 3.16)
+
+project(dcl VERSION 1.0.0 LANGUAGES CXX)
+
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    set(_dcl_is_top_level ON)
+else()
+    set(_dcl_is_top_level OFF)
+endif()
+
+option(DCL_BUILD_DMW "Build DMW communication runtime" ON)
+option(DCL_BUILD_DCLCPP "Build DCLCPP C++ client library" ON)
+option(DCL_BUILD_DCLPY "Build DCLPY Python client library" OFF)
+option(DCL_BUILD_TESTS "Build DCL unit and integration tests" ${_dcl_is_top_level})
+option(DCL_INSTALL "Generate install rules for DCL" ${_dcl_is_top_level})
+
+if(NOT DEFINED DMW_BUILD_TESTS)
+    set(DMW_BUILD_TESTS ${DCL_BUILD_TESTS} CACHE BOOL "Build DMW tests")
+endif()
+if(NOT DEFINED DMW_INSTALL)
+    set(DMW_INSTALL ${DCL_INSTALL} CACHE BOOL "Generate install rules for DMW")
+endif()
+if(NOT DEFINED DCLCPP_BUILD_TESTS)
+    set(DCLCPP_BUILD_TESTS ${DCL_BUILD_TESTS} CACHE BOOL "Build DCLCPP tests")
+endif()
+if(NOT DEFINED DCLCPP_INSTALL)
+    set(DCLCPP_INSTALL ${DCL_INSTALL} CACHE BOOL "Generate install rules for DCLCPP")
+endif()
+
+if(DCL_BUILD_DMW)
+    add_subdirectory(dmw)
+endif()
+if(DCL_BUILD_DCLCPP)
+    add_subdirectory(dclcpp)
+endif()
+if(DCL_BUILD_DCLPY)
+    add_subdirectory(dclpy)
+endif()
