@@ -1,0 +1,18 @@
+@PACKAGE_INIT@
+set(_dclcpp_thirdparty_libdir "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_LIBDIR@/dclcpp/thirdparty")
+set(_dclcpp_thirdparty_includedir "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@/dclcpp/thirdparty")
+foreach(_dclcpp_library fastrtps fastcdr)
+  if(NOT TARGET dclcpp::${_dclcpp_library})
+    add_library(dclcpp::${_dclcpp_library} SHARED IMPORTED)
+    set_target_properties(dclcpp::${_dclcpp_library} PROPERTIES
+      IMPORTED_LOCATION "${_dclcpp_thirdparty_libdir}/lib${_dclcpp_library}.so"
+      INTERFACE_INCLUDE_DIRECTORIES "${_dclcpp_thirdparty_includedir}/${_dclcpp_library}")
+  endif()
+endforeach()
+include("${CMAKE_CURRENT_LIST_DIR}/dclcppTargets.cmake")
+set(dclcpp_INCLUDE_DIRS
+  "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@"
+  "${_dclcpp_thirdparty_includedir}/fastrtps"
+  "${_dclcpp_thirdparty_includedir}/fastcdr")
+set(dclcpp_LIBRARIES dclcpp::dclcpp)
+check_required_components(dclcpp)

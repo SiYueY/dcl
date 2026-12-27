@@ -1,0 +1,12 @@
+#pragma once
+
+#define DCLCPP_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
+#define DCLCPP_VERSION_MINOR @PROJECT_VERSION_MINOR@
+#define DCLCPP_VERSION_PATCH @PROJECT_VERSION_PATCH@
+#define DCLCPP_VERSION "@PROJECT_VERSION@"
+
+namespace dclcpp {
+
+inline constexpr const char* kVersion = DCLCPP_VERSION;
+
+}  // namespace dclcpp
